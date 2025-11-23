@@ -737,11 +737,10 @@ static NTSTATUS McpProcessRequest(
 
     paramsObject = PhGetJsonObject(RequestJsonObject, "params");
 
-    // Step 4: Find tool handler - convert method string to UTF-8.
-    tool = NULL; // Initialize to NULL in case allocation fails
+    // Step 4: Convert method string to UTF-8 for comparison.
+    PSTR utf8Method = NULL;
     {
         int utf8Length = WideCharToMultiByte(CP_UTF8, 0, PhGetString(methodString), (int)(methodString->Length / sizeof(WCHAR)), NULL, 0, NULL, NULL);
-        PSTR utf8Method = NULL;
 
         if (utf8Length > 0)
             utf8Method = PhAllocate(utf8Length + 1);
@@ -759,65 +758,161 @@ static NTSTATUS McpProcessRequest(
             if (WideCharToMultiByte(CP_UTF8, 0, PhGetString(methodString), (int)(methodString->Length / sizeof(WCHAR)), utf8Method, utf8Length, NULL, NULL) > 0)
             {
                 utf8Method[utf8Length] = 0;
-                tool = McpFindTool(utf8Method);
             }
-            PhFree(utf8Method);
         }
     }
 
-    if (!tool)
+    // Step 5: Handle MCP protocol methods.
+    if (utf8Method && _stricmp(utf8Method, "initialize") == 0)
     {
-        if (!isNotification)
+        // Handle initialize request - return server capabilities.
+        resultObject = PhCreateJsonObject();
+        if (resultObject)
         {
-            builtResponse = McpCreateErrorResponse(-32601, "Method not found", idObject);
-        }
-        status = STATUS_INVALID_PARAMETER;
-    }
-    else
-    {
-        // Step 5: Call tool handler.
-        status = tool->Handler(paramsObject, &resultObject);
-
-        // Build response (only if not a notification).
-        if (!isNotification)
-        {
-            // Step 1: Create response object with NULL check
-            builtResponse = PhCreateJsonObject();
-            if (!builtResponse)
+            PVOID capabilities = PhCreateJsonObject();
+            if (capabilities)
             {
-                if (resultObject)
-                    PhFreeJsonObject(resultObject);
-                status = STATUS_NO_MEMORY;
-                goto ReturnResponse;
+                PVOID tools = PhCreateJsonObject();
+                if (tools)
+                {
+                    PhAddJsonObjectValue(capabilities, "tools", tools);
+                }
+                PVOID experimental = PhCreateJsonObject();
+                if (experimental)
+                {
+                    PhAddJsonObjectValue(capabilities, "experimental", experimental);
+                }
+                PhAddJsonObjectValue(resultObject, "capabilities", capabilities);
             }
-
-            PhAddJsonObject(builtResponse, "jsonrpc", "2.0");
-            if (NT_SUCCESS(status))
+            PhAddJsonObject(resultObject, "protocolVersion", "2024-11-05");
+            PVOID serverInfo = PhCreateJsonObject();
+            if (serverInfo)
             {
-                PhAddJsonObjectValue(builtResponse, "result", resultObject);
+                PhAddJsonObject(serverInfo, "name", "System Informer MCP Server");
+                PhAddJsonObject(serverInfo, "version", "1.0.0");
+                PhAddJsonObjectValue(resultObject, "serverInfo", serverInfo);
+            }
+        }
+        status = resultObject ? STATUS_SUCCESS : STATUS_NO_MEMORY;
+    }
+    else if (utf8Method && _stricmp(utf8Method, "tools/list") == 0)
+    {
+        // Handle tools/list request - return list of registered tools.
+        resultObject = PhCreateJsonObject();
+        if (resultObject)
+        {
+            PVOID toolsArray = PhCreateJsonArray();
+            if (toolsArray)
+            {
+                ULONG i;
+                for (i = 0; i < McpToolCount; i++)
+                {
+                    PVOID toolObject = PhCreateJsonObject();
+                    if (toolObject)
+                    {
+                        PhAddJsonObject(toolObject, "name", McpToolTable[i].Name);
+                        PhAddJsonObject(toolObject, "description", McpToolTable[i].Description);
+                        PhAddJsonObjectValue(toolsArray, NULL, toolObject);
+                    }
+                }
+                PhAddJsonObjectValue(resultObject, "tools", toolsArray);
+            }
+        }
+        status = resultObject ? STATUS_SUCCESS : STATUS_NO_MEMORY;
+    }
+    else if (utf8Method && _stricmp(utf8Method, "tools/call") == 0)
+    {
+        // Handle tools/call request - extract tool name from params and call handler.
+        if (!paramsObject)
+        {
+            if (!isNotification)
+                builtResponse = McpCreateErrorResponse(-32602, "Invalid params", idObject);
+            status = STATUS_INVALID_PARAMETER;
+        }
+        else
+        {
+            PVOID nameObject = PhGetJsonObject(paramsObject, "name");
+            PPH_STRING nameString = NULL;
+            
+            if (nameObject)
+                nameString = PhGetJsonObjectString(nameObject);
+            
+            if (!nameString || nameString->Length == 0)
+            {
+                if (!isNotification)
+                    builtResponse = McpCreateErrorResponse(-32602, "Invalid params: missing 'name'", idObject);
+                status = STATUS_INVALID_PARAMETER;
+                if (nameString)
+                    PhDereferenceObject(nameString);
             }
             else
             {
-                CHAR errorMessage[64];
-                PVOID errorObject;
-
-                // Step 2: Create error object with NULL check
-                errorObject = PhCreateJsonObject();
-                if (!errorObject)
+                // Convert tool name to UTF-8 and find handler.
+                int nameUtf8Length = WideCharToMultiByte(CP_UTF8, 0, PhGetString(nameString), (int)(nameString->Length / sizeof(WCHAR)), NULL, 0, NULL, NULL);
+                PSTR nameUtf8 = NULL;
+                
+                if (nameUtf8Length > 0)
+                    nameUtf8 = PhAllocate(nameUtf8Length + 1);
+                
+                if (nameUtf8)
                 {
-                    PhFreeJsonObject(builtResponse);
-                    if (resultObject)
-                        PhFreeJsonObject(resultObject);
-                    status = STATUS_NO_MEMORY;
-                    goto ReturnResponse;
+                    if (WideCharToMultiByte(CP_UTF8, 0, PhGetString(nameString), (int)(nameString->Length / sizeof(WCHAR)), nameUtf8, nameUtf8Length, NULL, NULL) > 0)
+                    {
+                        nameUtf8[nameUtf8Length] = 0;
+                        tool = McpFindTool(nameUtf8);
+                    }
+                    PhFree(nameUtf8);
                 }
-
-                PhAddJsonObjectInt64(errorObject, "code", status);
-                sprintf_s(errorMessage, sizeof(errorMessage), "Tool execution failed (status 0x%08X)", (ULONG)status);
-                PhAddJsonObject(errorObject, "message", errorMessage);
-                PhAddJsonObjectValue(builtResponse, "error", errorObject);
+                
+                PhDereferenceObject(nameString);
+                
+                if (!tool)
+                {
+                    if (!isNotification)
+                        builtResponse = McpCreateErrorResponse(-32601, "Tool not found", idObject);
+                    status = STATUS_INVALID_PARAMETER;
+                }
+                else
+                {
+                    // Extract arguments from params.
+                    PVOID arguments = PhGetJsonObject(paramsObject, "arguments");
+                    status = tool->Handler(arguments, &resultObject);
+                }
             }
-            // Increment reference count before reusing the id object.
+        }
+    }
+    else
+    {
+        // Step 6: Try to find tool handler by direct method name (backward compatibility).
+        tool = NULL;
+        if (utf8Method)
+        {
+            tool = McpFindTool(utf8Method);
+        }
+
+        if (!tool)
+        {
+            if (!isNotification)
+            {
+                builtResponse = McpCreateErrorResponse(-32601, "Method not found", idObject);
+            }
+            status = STATUS_INVALID_PARAMETER;
+        }
+        else
+        {
+            // Call tool handler.
+            status = tool->Handler(paramsObject, &resultObject);
+        }
+    }
+
+    // Step 7: Build response if we have a result (for initialize, tools/list, or successful tool calls).
+    if (resultObject && !isNotification && !builtResponse)
+    {
+        builtResponse = PhCreateJsonObject();
+        if (builtResponse)
+        {
+            PhAddJsonObject(builtResponse, "jsonrpc", "2.0");
+            PhAddJsonObjectValue(builtResponse, "result", resultObject);
             if (idObject)
             {
                 json_object_get(idObject);
@@ -827,16 +922,72 @@ static NTSTATUS McpProcessRequest(
             {
                 PhAddJsonObjectValue(builtResponse, "id", json_object_new_null());
             }
+            status = STATUS_SUCCESS;
         }
-        else if (resultObject)
+        else
         {
-            // No response will be sent; free the serialized result.
             PhFreeJsonObject(resultObject);
-            resultObject = NULL;
+            status = STATUS_NO_MEMORY;
         }
+    }
+    else if (tool && !isNotification && !builtResponse)
+    {
+        // Step 8: Build response for tool calls that didn't produce a result object yet.
+        builtResponse = PhCreateJsonObject();
+        if (!builtResponse)
+        {
+            if (resultObject)
+                PhFreeJsonObject(resultObject);
+            status = STATUS_NO_MEMORY;
+            goto ReturnResponse;
+        }
+
+        PhAddJsonObject(builtResponse, "jsonrpc", "2.0");
+        if (NT_SUCCESS(status))
+        {
+            if (resultObject)
+                PhAddJsonObjectValue(builtResponse, "result", resultObject);
+        }
+        else
+        {
+            CHAR errorMessage[64];
+            PVOID errorObject;
+
+            errorObject = PhCreateJsonObject();
+            if (!errorObject)
+            {
+                PhFreeJsonObject(builtResponse);
+                if (resultObject)
+                    PhFreeJsonObject(resultObject);
+                status = STATUS_NO_MEMORY;
+                goto ReturnResponse;
+            }
+
+            PhAddJsonObjectInt64(errorObject, "code", status);
+            sprintf_s(errorMessage, sizeof(errorMessage), "Tool execution failed (status 0x%08X)", (ULONG)status);
+            PhAddJsonObject(errorObject, "message", errorMessage);
+            PhAddJsonObjectValue(builtResponse, "error", errorObject);
+        }
+        if (idObject)
+        {
+            json_object_get(idObject);
+            PhAddJsonObjectValue(builtResponse, "id", idObject);
+        }
+        else
+        {
+            PhAddJsonObjectValue(builtResponse, "id", json_object_new_null());
+        }
+    }
+    else if (resultObject && isNotification)
+    {
+        // No response will be sent for notifications; free the serialized result.
+        PhFreeJsonObject(resultObject);
+        resultObject = NULL;
     }
 
 ReturnResponse:
+    if (utf8Method)
+        PhFree(utf8Method);
     if (methodString)
         PhDereferenceObject(methodString);
 
