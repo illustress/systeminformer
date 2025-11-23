@@ -970,22 +970,43 @@ BOOLEAN PhGetPackageApplicationIds(
     if (!PhPackageImportsInitialized())
         return FALSE;
 
+#ifdef _MSC_VER
+    typedef ULONG (WINAPI *POPEN_PACKAGE_INFO_BY_FULL_NAME_FOR_USER)(_In_opt_ PSID, _In_ PCWSTR, _In_ ULONG, _Out_ PACKAGE_INFO_REFERENCE*);
+    typedef ULONG (WINAPI *PGET_PACKAGE_APPLICATION_IDS)(_In_ PACKAGE_INFO_REFERENCE, _Inout_ PULONG, _Out_opt_ PBYTE, _Out_opt_ PULONG);
+    typedef VOID (WINAPI *PCLOSE_PACKAGE_INFO)(_In_ PACKAGE_INFO_REFERENCE);
+    status = ((POPEN_PACKAGE_INFO_BY_FULL_NAME_FOR_USER)OpenPackageInfoByFullNameForUser_I)(
+        NULL,
+        PackageFullName,
+        0,
+        &packageHandle
+        );
+#else
     status = OpenPackageInfoByFullNameForUser_I(
         NULL,
         PackageFullName,
         0,
         &packageHandle
         );
+#endif
 
     if (status != ERROR_SUCCESS)
         return FALSE;
 
+#ifdef _MSC_VER
+    status = ((PGET_PACKAGE_APPLICATION_IDS)GetPackageApplicationIds_I)(
+        packageHandle,
+        &bufferLength,
+        NULL,
+        NULL
+        );
+#else
     status = GetPackageApplicationIds_I(
         packageHandle,
         &bufferLength,
         NULL,
         NULL
         );
+#endif
 
     if (status != ERROR_INSUFFICIENT_BUFFER)
         goto CleanupExit;
@@ -993,12 +1014,21 @@ BOOLEAN PhGetPackageApplicationIds(
     buffer = PhAllocate(bufferLength);
     memset(buffer, 0, bufferLength);
 
+#ifdef _MSC_VER
+    status = ((PGET_PACKAGE_APPLICATION_IDS)GetPackageApplicationIds_I)(
+        packageHandle,
+        &bufferLength,
+        buffer,
+        &bufferCount
+        );
+#else
     status = GetPackageApplicationIds_I(
         packageHandle,
         &bufferLength,
         buffer,
         &bufferCount
         );
+#endif
 
     if (status != ERROR_SUCCESS)
         goto CleanupExit;
@@ -1007,7 +1037,11 @@ BOOLEAN PhGetPackageApplicationIds(
 
 CleanupExit:
 
+#ifdef _MSC_VER
+    ((PCLOSE_PACKAGE_INFO)ClosePackageInfo_I)(packageHandle);
+#else
     ClosePackageInfo_I(packageHandle);
+#endif
 
     if (success)
     {

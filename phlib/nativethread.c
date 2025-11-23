@@ -1697,7 +1697,11 @@ NTSTATUS PhGetThreadStackLimits(
 
     if (isWow64)
     {
+#ifdef _MSC_VER
+        NT_TIB32 ntTib32 = { 0 };
+#else
         typeof(RTL_FIELD_TYPE(TEB32, NtTib)) ntTib32 = { 0 };
+#endif
 
         status = PhReadVirtualMemory(
             ProcessHandle,
@@ -1713,7 +1717,11 @@ NTSTATUS PhGetThreadStackLimits(
     else
 #endif
     {
+#ifdef _MSC_VER
+        NT_TIB ntTib = { 0 };
+#else
         typeof(RTL_FIELD_TYPE(TEB, NtTib)) ntTib = { 0 };
+#endif
 
         status = PhReadVirtualMemory(
             ProcessHandle,
@@ -1759,7 +1767,11 @@ NTSTATUS PhGetThreadStackSize(
 
     if (isWow64)
     {
+#ifdef _MSC_VER
+        NT_TIB32 ntTib32 = { 0 };
+#else
         typeof(RTL_FIELD_TYPE(TEB32, NtTib)) ntTib32 = { 0 };
+#endif
 
         status = PhReadVirtualMemory(
             ProcessHandle,
@@ -1775,7 +1787,11 @@ NTSTATUS PhGetThreadStackSize(
     else
 #endif
     {
+#ifdef _MSC_VER
+        NT_TIB ntTib = { 0 };
+#else
         typeof(RTL_FIELD_TYPE(TEB, NtTib)) ntTib = { 0 };
+#endif
 
         status = PhReadVirtualMemory(
             ProcessHandle,

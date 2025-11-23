@@ -210,59 +210,49 @@ BOOLEAN PhIsChainedToMicrosoft(
         return FALSE;
     }
 
+#ifdef _MSC_VER
+    typedef HCERTSTORE (WINAPI *PCERT_OPEN_STORE)(_In_ LPCSTR, _In_ DWORD, _In_opt_ HCRYPTPROV_LEGACY, _In_ DWORD, _In_opt_ const VOID*);
+    typedef BOOL (WINAPI *PCERT_ADD_STORE_TO_COLLECTION)(_In_ HCERTSTORE, _In_opt_ HCERTSTORE, _In_ DWORD, _In_ DWORD);
+    typedef BOOL (WINAPI *PCERT_GET_CERTIFICATE_CHAIN)(_In_opt_ HCERTCHAINENGINE, _In_ PCCERT_CONTEXT, _In_opt_ FILETIME*, _In_opt_ HCERTSTORE, _In_opt_ PCERT_CHAIN_PARA, _In_ DWORD, _In_opt_ LPVOID, _Out_ PCCERT_CHAIN_CONTEXT*);
+    typedef BOOL (WINAPI *PCERT_VERIFY_CERTIFICATE_CHAIN_POLICY)(_In_ LPCSTR, _In_ PCCERT_CHAIN_CONTEXT, _In_ PCERT_CHAIN_POLICY_PARA, _Out_ PCERT_CHAIN_POLICY_STATUS);
+    typedef VOID (WINAPI *PCERT_FREE_CERTIFICATE_CHAIN)(_In_ PCCERT_CHAIN_CONTEXT);
+    typedef BOOL (WINAPI *PCERT_CLOSE_STORE)(_In_ HCERTSTORE, _In_ DWORD);
+    if (cryptStoreHandle = ((PCERT_OPEN_STORE)CertOpenStore_I)(CERT_STORE_PROV_COLLECTION, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, 0, 0))
+    {
+        if (((PCERT_ADD_STORE_TO_COLLECTION)CertAddStoreToCollection_I)(cryptStoreHandle, SiblingStore, 0, 0))
+        {
+            if (((PCERT_GET_CERTIFICATE_CHAIN)CertGetCertificateChain_I)(
+                HCCE_CURRENT_USER,
+                Certificate,
+                0,
+                cryptStoreHandle,
+                &chainPara,
+                0,
+                0,
+                &chainContext
+                ))
+            {
+                if (((PCERT_VERIFY_CERTIFICATE_CHAIN_POLICY)CertVerifyCertificateChainPolicy_I)(
+                    CERT_CHAIN_POLICY_MICROSOFT_ROOT,
+                    chainContext,
+                    &policyPara,
+                    &policyStatus
+                    ))
+                {
+                    status = (policyStatus.dwError == ERROR_SUCCESS);
+                }
+
+                ((PCERT_FREE_CERTIFICATE_CHAIN)CertFreeCertificateChain_I)(chainContext);
+            }
+        }
+
+        ((PCERT_CLOSE_STORE)CertCloseStore_I)(cryptStoreHandle, 0);
+    }
+#else
     if (cryptStoreHandle = CertOpenStore_I(CERT_STORE_PROV_COLLECTION, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, 0, 0))
     {
         if (CertAddStoreToCollection_I(cryptStoreHandle, SiblingStore, 0, 0))
         {
-            //if (IncludeMicrosoftTestRootCerts)
-            //{
-            //    PVOID wintrust = PhGetLoaderEntryDllBaseZ(L"wintrust.dll");
-            //    ULONG resourceLength;
-            //    PVOID resourceBuffer;
-            //
-            //    policyPara.dwFlags = MICROSOFT_ROOT_CERT_CHAIN_POLICY_ENABLE_TEST_ROOT_FLAG;
-            //
-            //    if (PhLoadResource(wintrust, MAKEINTRESOURCE(1), L"MSTESTROOT", &resourceLength, &resourceBuffer))
-            //    {
-            //        CERT_BLOB certificateBlob = { resourceLength, resourceBuffer };
-            //        HCERTSTORE siblingStore = NULL;
-            //
-            //        if (CryptQueryObject(
-            //            CERT_QUERY_OBJECT_BLOB,
-            //            &certificateBlob,
-            //            CERT_QUERY_CONTENT_FLAG_CERT,
-            //            CERT_QUERY_FORMAT_FLAG_ALL,
-            //            0, 0, 0, 0,
-            //            &siblingStore,
-            //            0,
-            //            0
-            //            ))
-            //        {
-            //            CertAddStoreToCollection(cryptStoreHandle, siblingStore, 0, 0);
-            //        }
-            //    }
-            //
-            //    if (PhLoadResource(wintrust, MAKEINTRESOURCE(2), L"MSTESTROOT", &resourceLength, &resourceBuffer))
-            //    {
-            //        CERT_BLOB certificateBlob = { resourceLength, resourceBuffer };
-            //        HCERTSTORE siblingStore = NULL;
-            //
-            //        if (CryptQueryObject(
-            //            CERT_QUERY_OBJECT_BLOB,
-            //            &certificateBlob,
-            //            CERT_QUERY_CONTENT_FLAG_CERT,
-            //            CERT_QUERY_FORMAT_FLAG_ALL,
-            //            0, 0, 0, 0,
-            //            &siblingStore,
-            //            0,
-            //            0
-            //            ))
-            //        {
-            //            CertAddStoreToCollection(cryptStoreHandle, siblingStore, 0, 0);
-            //        }
-            //    }
-            //}
-
             if (CertGetCertificateChain_I(
                 HCCE_CURRENT_USER,
                 Certificate,
@@ -290,6 +280,7 @@ BOOLEAN PhIsChainedToMicrosoft(
 
         CertCloseStore_I(cryptStoreHandle, 0);
     }
+#endif
 
     return status;
 }
@@ -336,7 +327,11 @@ NTSTATUS PhpGetSignaturesFromStateData(
         while (sgnr = PhGetCryptProviderSignerFromChain(provData, i, FALSE, 0))
         {
             if (sgnr->csCertChain != 0)
+#ifdef _MSC_VER
+                signatures[index++] = (PCERT_CONTEXT)((PCCERT_CONTEXT (WINAPI *)(PCCERT_CONTEXT))CertDuplicateCertificateContext_I)(sgnr->pasCertChain[0].pCert);
+#else
                 signatures[index++] = (PCERT_CONTEXT)CertDuplicateCertificateContext_I(sgnr->pasCertChain[0].pCert);
+#endif
 
             i++;
         }
@@ -650,7 +645,11 @@ VERIFY_RESULT PhpVerifyFileFromCatalog(
             verifyResult = PhpVerifyFile(Information, WTD_CHOICE_CATALOG, &catalogInfo, &DriverActionVerify, &verInfo, &signatures, &numberOfSignatures);
 
             if (verInfo.pcSignerCertContext)
+#ifdef _MSC_VER
+                ((VOID (WINAPI *)(PCCERT_CONTEXT))CertFreeCertificateContext_I)(verInfo.pcSignerCertContext);
+#else
                 CertFreeCertificateContext_I(verInfo.pcSignerCertContext);
+#endif
         }
 
         CryptCATAdminReleaseCatalogContext(catAdminHandle, catInfoHandle, 0);
@@ -776,7 +775,11 @@ VOID PhFreeVerifySignatures(
     if (Signatures)
     {
         for (ULONG i = 0; i < NumberOfSignatures; i++)
+#ifdef _MSC_VER
+            ((VOID (WINAPI *)(PCCERT_CONTEXT))CertFreeCertificateContext_I)(Signatures[i]);
+#else
             CertFreeCertificateContext_I(Signatures[i]);
+#endif
 
         PhFree(Signatures);
     }
@@ -791,6 +794,25 @@ PPH_STRING PhpGetCertNameString(
 
     // CertNameToStr doesn't give us the correct buffer size unless we don't provide a buffer at
     // all.
+#ifdef _MSC_VER
+    typedef DWORD (WINAPI *PCERT_NAME_TO_STR)(_In_ DWORD, _In_ PCERT_NAME_BLOB, _In_ DWORD, _Out_opt_ LPWSTR, _In_ DWORD);
+    bufferSize = ((PCERT_NAME_TO_STR)CertNameToStr_I)(
+        X509_ASN_ENCODING,
+        Blob,
+        CERT_X500_NAME_STR,
+        NULL,
+        0
+        );
+
+    string = PhCreateStringEx(NULL, bufferSize * sizeof(WCHAR));
+    ((PCERT_NAME_TO_STR)CertNameToStr_I)(
+        X509_ASN_ENCODING,
+        Blob,
+        CERT_X500_NAME_STR,
+        string->Buffer,
+        bufferSize
+        );
+#else
     bufferSize = CertNameToStr_I(
         X509_ASN_ENCODING,
         Blob,
@@ -807,6 +829,7 @@ PPH_STRING PhpGetCertNameString(
         string->Buffer,
         bufferSize
         );
+#endif
 
     if (string->Length > sizeof(UNICODE_NULL))
         string->Length -= sizeof(UNICODE_NULL);
@@ -903,8 +926,14 @@ NTSTATUS PhGetSystemComponentFromCertificate(
     ULONG usageLength = sizeof(usageBuffer);
     PCERT_ENHKEY_USAGE usage = (PCERT_ENHKEY_USAGE)usageBuffer;
 
+#ifdef _MSC_VER
+    typedef BOOL (WINAPI *PCERT_GET_ENHANCED_KEY_USAGE)(_In_ PCCERT_CONTEXT, _In_ DWORD, _Out_opt_ PCERT_ENHKEY_USAGE, _Inout_ PULONG);
+    if (!((PCERT_GET_ENHANCED_KEY_USAGE)CertGetEnhancedKeyUsage_I)(Certificate, CERT_FIND_EXT_ONLY_ENHKEY_USAGE_FLAG, usage, &usageLength))
+        return PhGetLastWin32ErrorAsNtStatus();
+#else
     if (!CertGetEnhancedKeyUsage_I(Certificate, CERT_FIND_EXT_ONLY_ENHKEY_USAGE_FLAG, usage, &usageLength))
         return PhGetLastWin32ErrorAsNtStatus();
+#endif
 
     for (ULONG i = 0; i < usage->cUsageIdentifier; i++)
     {
@@ -1465,7 +1494,11 @@ VERIFY_RESULT PhVerifyFileSignatureInfo(
 
     if (certificateContext && CertFreeCertificateContext_I)
     {
+#ifdef _MSC_VER
+        ((VOID (WINAPI *)(PCCERT_CONTEXT))CertFreeCertificateContext_I)(certificateContext);
+#else
         CertFreeCertificateContext_I(certificateContext);
+#endif
     }
 
     return verifyResult;

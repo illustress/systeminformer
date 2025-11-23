@@ -898,11 +898,20 @@ VOID PhInitializeCapabilitySidCache(
             if (!PhStringRefToUnicodeString(&namePart, &capabilityName))
                 continue;
 
+#ifdef _MSC_VER
+            typedef NTSTATUS (NTAPI *PRTL_DERIVE_CAPABILITY_SIDS_FROM_NAME)(_Inout_ PUNICODE_STRING, _Out_ PSID, _Out_ PSID);
+            if (NT_SUCCESS(((PRTL_DERIVE_CAPABILITY_SIDS_FROM_NAME)RtlDeriveCapabilitySidsFromName_Import())(
+                &capabilityName,
+                capabilityGroupSid,
+                capabilitySid
+                )))
+#else
             if (NT_SUCCESS(RtlDeriveCapabilitySidsFromName_Import()(
                 &capabilityName,
                 capabilityGroupSid,
                 capabilitySid
                 )))
+#endif
             {
                 PH_CAPABILITY_ENTRY entry;
 

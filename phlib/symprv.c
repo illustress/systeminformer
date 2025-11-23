@@ -597,12 +597,23 @@ BOOLEAN PhpRegisterSymbolProvider(
         {
             PH_LOCK_SYMBOLS();
 
+#ifdef _MSC_VER
+            typedef DWORD (WINAPI *PSYM_GET_OPTIONS)(VOID);
+            typedef DWORD (WINAPI *PSYM_SET_OPTIONS)(_In_ DWORD);
+            ((PSYM_SET_OPTIONS)SymSetOptions_I)(
+                ((PSYM_GET_OPTIONS)SymGetOptions_I)() |
+                SYMOPT_AUTO_PUBLICS | SYMOPT_CASE_INSENSITIVE | SYMOPT_DEFERRED_LOADS |
+                SYMOPT_FAIL_CRITICAL_ERRORS | SYMOPT_INCLUDE_32BIT_MODULES |
+                SYMOPT_LOAD_LINES | SYMOPT_OMAP_FIND_NEAREST | SYMOPT_UNDNAME // | SYMOPT_DEBUG
+                );
+#else
             SymSetOptions_I(
                 SymGetOptions_I() |
                 SYMOPT_AUTO_PUBLICS | SYMOPT_CASE_INSENSITIVE | SYMOPT_DEFERRED_LOADS |
                 SYMOPT_FAIL_CRITICAL_ERRORS | SYMOPT_INCLUDE_32BIT_MODULES |
                 SYMOPT_LOAD_LINES | SYMOPT_OMAP_FIND_NEAREST | SYMOPT_UNDNAME // | SYMOPT_DEBUG
                 );
+#endif
 
             PH_UNLOCK_SYMBOLS();
         }
@@ -619,10 +630,23 @@ BOOLEAN PhpRegisterSymbolProvider(
         {
             PH_LOCK_SYMBOLS();
 
+#ifdef _MSC_VER
+            typedef BOOL (WINAPI *PSYM_INITIALIZEW)(_In_ HANDLE, _In_opt_ PCWSTR, _In_ BOOL);
+            ((PSYM_INITIALIZEW)SymInitializeW_I)(SymbolProvider->ProcessHandle, NULL, FALSE);
+#else
             SymInitializeW_I(SymbolProvider->ProcessHandle, NULL, FALSE);
+#endif
 
             if (SymRegisterCallbackW64_I)
+#ifdef _MSC_VER
+            {
+                typedef BOOL (CALLBACK *PSYM_CALLBACK)(_In_ HANDLE, _In_ ULONG, _In_opt_ ULONG64, _In_opt_ ULONG64);
+                typedef BOOL (WINAPI *PSYM_REGISTER_CALLBACKW64)(_In_ HANDLE, _In_ PSYM_CALLBACK, _In_ ULONG64);
+                ((PSYM_REGISTER_CALLBACKW64)SymRegisterCallbackW64_I)(SymbolProvider->ProcessHandle, (PSYM_CALLBACK)PhpSymbolCallbackFunction, (ULONG64)SymbolProvider);
+            }
+#else
                 SymRegisterCallbackW64_I(SymbolProvider->ProcessHandle, PhpSymbolCallbackFunction, (ULONG64)SymbolProvider);
+#endif
 
             PH_UNLOCK_SYMBOLS();
 
@@ -653,7 +677,12 @@ VOID PhpUnregisterSymbolProvider(
         {
             PH_LOCK_SYMBOLS();
 
-            SymCleanup_I(SymbolProvider->ProcessHandle);
+    #ifdef _MSC_VER
+        typedef BOOL (WINAPI *PSYM_CLEANUP)(_In_ HANDLE);
+        ((PSYM_CLEANUP)SymCleanup_I)(SymbolProvider->ProcessHandle);
+#else
+        SymCleanup_I(SymbolProvider->ProcessHandle);
+#endif
 
             PH_UNLOCK_SYMBOLS();
         }
@@ -707,12 +736,22 @@ BOOLEAN PhGetLineFromAddress(
 
     PH_LOCK_SYMBOLS();
 
+#ifdef _MSC_VER
+    typedef BOOL (WINAPI *PSYM_GET_LINE_FROM_ADDRW64)(_In_ HANDLE, _In_ DWORD64, _Out_opt_ PDWORD, _Out_ IMAGEHLP_LINEW64*);
+    result = ((PSYM_GET_LINE_FROM_ADDRW64)SymGetLineFromAddrW64_I)(
+        SymbolProvider->ProcessHandle,
+        (ULONG64)Address,
+        &displacement,
+        &line
+        );
+#else
     result = SymGetLineFromAddrW64_I(
         SymbolProvider->ProcessHandle,
         (ULONG64)Address,
         &displacement,
         &line
         );
+#endif
 
     PH_UNLOCK_SYMBOLS();
 
@@ -958,6 +997,31 @@ PPH_STRING PhGetSymbolFromAddress(
     // will not write to the symbolInfo structure if it fails. We've already zeroed the structure,
     // so we can deal with it.
 
+#ifdef _MSC_VER
+    typedef BOOL (WINAPI *PSYM_FROM_ADDRW)(_In_ HANDLE, _In_ DWORD64, _Out_opt_ PDWORD64, _Out_ PSYMBOL_INFOW);
+    ((PSYM_FROM_ADDRW)SymFromAddrW_I)(
+        SymbolProvider->ProcessHandle,
+        (ULONG64)Address,
+        &displacement,
+        symbolInfo
+        );
+    nameLength = symbolInfo->NameLen;
+
+    if (nameLength + 1 > PH_MAX_SYMBOL_NAME_LEN)
+    {
+        PhFree(symbolInfo);
+        symbolInfo = PhAllocateZero(FIELD_OFFSET(SYMBOL_INFOW, Name[nameLength + sizeof(UNICODE_NULL)]));
+        symbolInfo->SizeOfStruct = sizeof(SYMBOL_INFOW);
+        symbolInfo->MaxNameLen = nameLength + sizeof(UNICODE_NULL);
+
+        ((PSYM_FROM_ADDRW)SymFromAddrW_I)(
+            SymbolProvider->ProcessHandle,
+            (ULONG64)Address,
+            &displacement,
+            symbolInfo
+            );
+    }
+#else
     SymFromAddrW_I(
         SymbolProvider->ProcessHandle,
         (ULONG64)Address,
@@ -980,6 +1044,7 @@ PPH_STRING PhGetSymbolFromAddress(
             symbolInfo
             );
     }
+#endif
 
     PH_UNLOCK_SYMBOLS();
 
@@ -1106,11 +1171,20 @@ BOOLEAN PhGetSymbolFromName(
 
     PH_LOCK_SYMBOLS();
 
+#ifdef _MSC_VER
+    typedef BOOL (WINAPI *PSYM_FROM_NAMEW)(_In_ HANDLE, _In_ PCWSTR, _Out_ PSYMBOL_INFOW);
+    result = ((PSYM_FROM_NAMEW)SymFromNameW_I)(
+        SymbolProvider->ProcessHandle,
+        Name,
+        symbolInfo
+        );
+#else
     result = SymFromNameW_I(
         SymbolProvider->ProcessHandle,
         Name,
         symbolInfo
         );
+#endif
 
     PH_UNLOCK_SYMBOLS();
 
@@ -1187,6 +1261,19 @@ BOOLEAN PhLoadModuleSymbolProvider(
 
     PH_LOCK_SYMBOLS();
 
+#ifdef _MSC_VER
+    typedef ULONG64 (WINAPI *PSYM_LOAD_MODULE_EXW)(_In_ HANDLE, _In_opt_ HANDLE, _In_opt_ PCWSTR, _In_opt_ PCWSTR, _In_ DWORD64, _In_ DWORD, _In_opt_ PMODLOAD_DATA, _In_ DWORD);
+    baseAddress = ((PSYM_LOAD_MODULE_EXW)SymLoadModuleExW_I)(
+        SymbolProvider->ProcessHandle,
+        NULL,
+        NULL,
+        NULL,
+        (ULONG64)BaseAddress,
+        Size,
+        NULL,
+        0
+        );
+#else
     baseAddress = SymLoadModuleExW_I(
         SymbolProvider->ProcessHandle,
         NULL,
@@ -1197,6 +1284,7 @@ BOOLEAN PhLoadModuleSymbolProvider(
         NULL,
         0
         );
+#endif
 
     PH_UNLOCK_SYMBOLS();
 
@@ -1252,6 +1340,19 @@ BOOLEAN PhLoadFileNameSymbolProvider(
 
     PH_LOCK_SYMBOLS();
 
+#ifdef _MSC_VER
+    typedef ULONG64 (WINAPI *PSYM_LOAD_MODULE_EXW)(_In_ HANDLE, _In_opt_ HANDLE, _In_opt_ PCWSTR, _In_opt_ PCWSTR, _In_ DWORD64, _In_ DWORD, _In_opt_ PMODLOAD_DATA, _In_ DWORD);
+    baseAddress = ((PSYM_LOAD_MODULE_EXW)SymLoadModuleExW_I)(
+        SymbolProvider->ProcessHandle,
+        NULL,
+        FileName->Buffer,
+        NULL,
+        (ULONG64)BaseAddress,
+        Size,
+        NULL,
+        0
+        );
+#else
     baseAddress = SymLoadModuleExW_I(
         SymbolProvider->ProcessHandle,
         NULL,
@@ -1262,6 +1363,7 @@ BOOLEAN PhLoadFileNameSymbolProvider(
         NULL,
         0
         );
+#endif
 
     PH_UNLOCK_SYMBOLS();
 
@@ -1495,10 +1597,19 @@ VOID PhSetOptionsSymbolProvider(
 
     PH_LOCK_SYMBOLS();
 
+#ifdef _MSC_VER
+    typedef DWORD (WINAPI *PSYM_GET_OPTIONS)(VOID);
+    typedef DWORD (WINAPI *PSYM_SET_OPTIONS)(_In_ DWORD);
+    options = ((PSYM_GET_OPTIONS)SymGetOptions_I)();
+    options &= ~mask;
+    options |= value;
+    ((PSYM_SET_OPTIONS)SymSetOptions_I)(options);
+#else
     options = SymGetOptions_I();
     options &= ~mask;
     options |= value;
     SymSetOptions_I(options);
+#endif
 
     PH_UNLOCK_SYMBOLS();
 }
@@ -1515,7 +1626,12 @@ VOID PhSetSearchPathSymbolProvider(
 
     PH_LOCK_SYMBOLS();
 
+#ifdef _MSC_VER
+    typedef BOOL (WINAPI *PSYM_SET_SEARCH_PATHW)(_In_ HANDLE, _In_opt_ PCWSTR);
+    ((PSYM_SET_SEARCH_PATHW)SymSetSearchPathW_I)(SymbolProvider->ProcessHandle, Path);
+#else
     SymSetSearchPathW_I(SymbolProvider->ProcessHandle, Path);
+#endif
 
     PH_UNLOCK_SYMBOLS();
 }
@@ -1920,7 +2036,14 @@ ULONG64 __stdcall PhGetModuleBase64(
 #endif
 
     if (base == 0 && SymGetModuleBase64_I)
+#ifdef _MSC_VER
+    {
+        typedef DWORD64 (WINAPI *PSYM_GET_MODULE_BASE64)(_In_ HANDLE, _In_ DWORD64);
+        base = ((PSYM_GET_MODULE_BASE64)SymGetModuleBase64_I)(hProcess, dwAddr);
+    }
+#else
         base = SymGetModuleBase64_I(hProcess, dwAddr);
+#endif
 
     return base;
 }
@@ -1946,7 +2069,14 @@ PVOID __stdcall PhFunctionTableAccess64(
 #endif
 
     if (!entry && SymFunctionTableAccess64_I)
+#ifdef _MSC_VER
+    {
+        typedef PVOID (WINAPI *PSYM_FUNCTION_TABLE_ACCESS64)(_In_ HANDLE, _In_ DWORD64);
+        entry = ((PSYM_FUNCTION_TABLE_ACCESS64)SymFunctionTableAccess64_I)(hProcess, AddrBase);
+    }
+#else
         entry = SymFunctionTableAccess64_I(hProcess, AddrBase);
+#endif
 
     return entry;
 }
@@ -2008,6 +2138,21 @@ BOOLEAN PhStackWalk(
 
     if (PhSymbolProviderInlineContextSupported())
     {
+#ifdef _MSC_VER
+        typedef BOOL (WINAPI *PSTACK_WALK_EX)(_In_ DWORD, _In_ HANDLE, _In_ HANDLE, _Inout_ LPSTACKFRAME_EX, _Inout_ PVOID, _In_opt_ PREAD_PROCESS_MEMORY_ROUTINE64, _In_opt_ PFUNCTION_TABLE_ACCESS_ROUTINE64, _In_opt_ PGET_MODULE_BASE_ROUTINE64, _In_opt_ PTRANSLATE_ADDRESS_ROUTINE64, _In_ DWORD);
+        result = ((PSTACK_WALK_EX)StackWalkEx_I)(
+            MachineType,
+            ProcessHandle,
+            ThreadHandle,
+            StackFrame,
+            ContextRecord,
+            ReadMemoryRoutine,
+            FunctionTableAccessRoutine,
+            GetModuleBaseRoutine,
+            TranslateAddress,
+            SYM_STKWALK_DEFAULT
+            );
+#else
         result = StackWalkEx_I(
             MachineType,
             ProcessHandle,
@@ -2020,9 +2165,24 @@ BOOLEAN PhStackWalk(
             TranslateAddress,
             SYM_STKWALK_DEFAULT
             );
+#endif
     }
     else if (StackWalk64_I)
     {
+#ifdef _MSC_VER
+        typedef BOOL (WINAPI *PSTACK_WALK64)(_In_ DWORD, _In_ HANDLE, _In_ HANDLE, _Inout_ LPSTACKFRAME64, _Inout_ PVOID, _In_opt_ PREAD_PROCESS_MEMORY_ROUTINE64, _In_opt_ PFUNCTION_TABLE_ACCESS_ROUTINE64, _In_opt_ PGET_MODULE_BASE_ROUTINE64, _In_opt_ PTRANSLATE_ADDRESS_ROUTINE64);
+        result = ((PSTACK_WALK64)StackWalk64_I)(
+            MachineType,
+            ProcessHandle,
+            ThreadHandle,
+            (LPSTACKFRAME64)StackFrame,
+            ContextRecord,
+            ReadMemoryRoutine,
+            FunctionTableAccessRoutine,
+            GetModuleBaseRoutine,
+            TranslateAddress
+            );
+#else
         result = StackWalk64_I(
             MachineType,
             ProcessHandle,
@@ -2034,6 +2194,7 @@ BOOLEAN PhStackWalk(
             GetModuleBaseRoutine,
             TranslateAddress
             );
+#endif
     }
 
     PH_UNLOCK_SYMBOLS();
@@ -2060,6 +2221,18 @@ HRESULT PhWriteMiniDumpProcess(
         return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
     }
 
+#ifdef _MSC_VER
+    typedef BOOL (WINAPI *PMINI_DUMP_WRITE_DUMP)(_In_ HANDLE, _In_ DWORD, _In_ HANDLE, _In_ MINIDUMP_TYPE, _In_opt_ PMINIDUMP_EXCEPTION_INFORMATION, _In_opt_ PMINIDUMP_USER_STREAM_INFORMATION, _In_opt_ PMINIDUMP_CALLBACK_INFORMATION);
+    if (!((PMINI_DUMP_WRITE_DUMP)MiniDumpWriteDump_I)(
+        ProcessHandle,
+        HandleToUlong(ProcessId),
+        FileHandle,
+        DumpType,
+        ExceptionParam,
+        UserStreamParam,
+        CallbackParam
+        ))
+#else
     if (!MiniDumpWriteDump_I(
         ProcessHandle,
         HandleToUlong(ProcessId),
@@ -2069,6 +2242,7 @@ HRESULT PhWriteMiniDumpProcess(
         UserStreamParam,
         CallbackParam
         ))
+#endif
     {
         return (HRESULT)PhGetLastError();
     }
@@ -2649,12 +2823,22 @@ PPH_STRING PhUndecorateSymbolName(
 
     PH_LOCK_SYMBOLS();
 
+#ifdef _MSC_VER
+    typedef DWORD (WINAPI *PUN_DECORATE_SYMBOL_NAMEW)(_In_ PCWSTR, _Out_opt_ PWSTR, _In_ DWORD, _In_ DWORD);
+    result = ((PUN_DECORATE_SYMBOL_NAMEW)UnDecorateSymbolNameW_I)(
+        DecoratedName,
+        undecoratedBuffer,
+        PAGE_SIZE,
+        UNDNAME_COMPLETE
+        );
+#else
     result = UnDecorateSymbolNameW_I(
         DecoratedName,
         undecoratedBuffer,
         PAGE_SIZE,
         UNDNAME_COMPLETE
         );
+#endif
 
     PH_UNLOCK_SYMBOLS();
 
@@ -2746,6 +2930,16 @@ BOOLEAN PhEnumerateSymbols(
 
     PH_LOCK_SYMBOLS();
 
+#ifdef _MSC_VER
+    typedef BOOL (WINAPI *PSYM_ENUM_SYMBOLSW)(_In_ HANDLE, _In_ ULONG64, _In_opt_ PCWSTR, _In_ PSYM_ENUMERATESYMBOLS_CALLBACKW, _In_opt_ PVOID);
+    result = ((PSYM_ENUM_SYMBOLSW)SymEnumSymbolsW_I)(
+        ProcessHandle,
+        (ULONG64)BaseOfDll,
+        Mask,
+        PhEnumerateSymbolsCallback,
+        &enumContext
+        );
+#else
     result = SymEnumSymbolsW_I(
         ProcessHandle,
         (ULONG64)BaseOfDll,
@@ -2753,6 +2947,7 @@ BOOLEAN PhEnumerateSymbols(
         PhEnumerateSymbolsCallback,
         &enumContext
         );
+#endif
 
     PH_UNLOCK_SYMBOLS();
 
@@ -2900,6 +3095,32 @@ PPH_STRING PhGetSymbolFromInlineContext(
 
     PH_LOCK_SYMBOLS();
 
+#ifdef _MSC_VER
+    typedef BOOL (WINAPI *PSYM_FROM_INLINE_CONTEXTW)(_In_ HANDLE, _In_ ULONG64, _In_ ULONG, _Out_opt_ PULONG64, _Out_ PSYMBOL_INFOW);
+    ((PSYM_FROM_INLINE_CONTEXTW)SymFromInlineContextW_I)(
+        SymbolProvider->ProcessHandle,
+        (ULONG64)StackFrame->PcAddress,
+        StackFrame->InlineFrameContext,
+        &displacement,
+        symbolInfo
+        );
+    nameLength = symbolInfo->NameLen;
+
+    if (nameLength + 1 > PH_MAX_SYMBOL_NAME_LEN)
+    {
+        PhFree(symbolInfo);
+        symbolInfo = PhAllocateZero(FIELD_OFFSET(SYMBOL_INFOW, Name) + nameLength * sizeof(WCHAR) + sizeof(UNICODE_NULL));
+        symbolInfo->SizeOfStruct = sizeof(SYMBOL_INFOW);
+        symbolInfo->MaxNameLen = nameLength + 1;
+
+        ((PSYM_FROM_INLINE_CONTEXTW)SymFromInlineContextW_I)(
+            SymbolProvider->ProcessHandle,
+            (ULONG64)StackFrame->PcAddress,
+            StackFrame->InlineFrameContext,
+            &displacement,
+            symbolInfo
+            );
+#else
     SymFromInlineContextW_I(
         SymbolProvider->ProcessHandle,
         (ULONG64)StackFrame->PcAddress,
@@ -2923,6 +3144,7 @@ PPH_STRING PhGetSymbolFromInlineContext(
             &displacement,
             symbolInfo
             );
+#endif
     }
 
     PH_UNLOCK_SYMBOLS();
@@ -3043,6 +3265,17 @@ BOOLEAN PhGetLineFromInlineContext(
 
     PH_LOCK_SYMBOLS();
 
+#ifdef _MSC_VER
+    typedef BOOL (WINAPI *PSYM_GET_LINE_FROM_INLINE_CONTEXTW)(_In_ HANDLE, _In_ ULONG64, _In_ ULONG, _In_ ULONG64, _Out_opt_ PULONG, _Out_ IMAGEHLP_LINEW64*);
+    result = ((PSYM_GET_LINE_FROM_INLINE_CONTEXTW)SymGetLineFromInlineContextW_I)(
+        SymbolProvider->ProcessHandle,
+        (ULONG64)StackFrame->PcAddress,
+        StackFrame->InlineFrameContext,
+        (ULONG64)BaseAddress,
+        &displacement,
+        &line
+        );
+#else
     result = SymGetLineFromInlineContextW_I(
         SymbolProvider->ProcessHandle,
         (ULONG64)StackFrame->PcAddress,
@@ -3051,6 +3284,7 @@ BOOLEAN PhGetLineFromInlineContext(
         &displacement,
         &line
         );
+#endif
 
     PH_UNLOCK_SYMBOLS();
 

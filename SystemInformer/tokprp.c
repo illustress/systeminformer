@@ -4303,7 +4303,14 @@ PPH_STRING PhpGetTokenAppContainerRegistryPath(
     if (NT_SUCCESS(PhImpersonateToken(NtCurrentThread(), TokenHandle)))
     {
         if (GetAppContainerRegistryLocation_Import())
+        {
+#ifdef _MSC_VER
+            typedef HRESULT (WINAPI *PGET_APP_CONTAINER_REGISTRY_LOCATION)(_In_ REGSAM, _Out_ PHKEY);
+            ((PGET_APP_CONTAINER_REGISTRY_LOCATION)GetAppContainerRegistryLocation_Import())(KEY_READ, &registryHandle);
+#else
             GetAppContainerRegistryLocation_Import()(KEY_READ, &registryHandle);
+#endif
+        }
 
         PhRevertImpersonationToken(NtCurrentThread());
     }
@@ -4403,9 +4410,23 @@ INT_PTR CALLBACK PhpTokenContainerPageProc(
                 if (NT_SUCCESS(PhGetTokenAppContainerSid(tokenHandle, &tokenAppContainer)))
                 {
                     if (RtlGetAppContainerSidType_Import())
+                    {
+#ifdef _MSC_VER
+                        typedef NTSTATUS (NTAPI *PRTL_GET_APP_CONTAINER_SID_TYPE)(_In_ PSID, _Out_ APPCONTAINER_SID_TYPE *);
+                        ((PRTL_GET_APP_CONTAINER_SID_TYPE)RtlGetAppContainerSidType_Import())(tokenAppContainer.AppContainer.Sid, &appContainerSidType);
+#else
                         RtlGetAppContainerSidType_Import()(tokenAppContainer.AppContainer.Sid, &appContainerSidType);
+#endif
+                    }
                     if (RtlGetAppContainerParent_Import())
+                    {
+#ifdef _MSC_VER
+                        typedef NTSTATUS (NTAPI *PRTL_GET_APP_CONTAINER_PARENT)(_In_ PSID, _Out_ PSID *);
+                        ((PRTL_GET_APP_CONTAINER_PARENT)RtlGetAppContainerParent_Import())(tokenAppContainer.AppContainer.Sid, &appContainerSidParent);
+#else
                         RtlGetAppContainerParent_Import()(tokenAppContainer.AppContainer.Sid, &appContainerSidParent);
+#endif
+                    }
 
                     appContainerName = PhGetAppContainerName(tokenAppContainer.AppContainer.Sid);
                     appContainerSidString = PhSidToStringSid(tokenAppContainer.AppContainer.Sid);

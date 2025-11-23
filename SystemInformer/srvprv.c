@@ -135,9 +135,18 @@ static HANDLE PhNonPollEventHandle = NULL;
 static RTL_STATIC_LIST_HEAD(PhpNonPollServiceListHead);
 static RTL_STATIC_LIST_HEAD(PhpNonPollServicePendingListHead);
 static SLIST_HEADER PhpServiceQueryDataListHead;
+#ifdef _MSC_VER
+typedef DWORD (WINAPI *PNOTIFY_SERVICE_STATUS_CHANGE_W)(_In_ SC_HANDLE, _In_ DWORD, _Inout_ PSERVICE_NOTIFY);
+typedef DWORD (WINAPI *PSUBSCRIBE_SERVICE_CHANGE_NOTIFICATIONS)(_In_ SC_HANDLE, _In_ DWORD, _In_ PVOID, _In_opt_ PVOID, _Out_ PVOID*);
+typedef DWORD (WINAPI *PUNSUBSCRIBE_SERVICE_CHANGE_NOTIFICATIONS)(_In_ PVOID);
+static PNOTIFY_SERVICE_STATUS_CHANGE_W NotifyServiceStatusChange_I = NULL;
+static PSUBSCRIBE_SERVICE_CHANGE_NOTIFICATIONS SubscribeServiceChangeNotifications_I = NULL;
+static PUNSUBSCRIBE_SERVICE_CHANGE_NOTIFICATIONS UnsubscribeServiceChangeNotifications_I = NULL;
+#else
 static typeof(&NotifyServiceStatusChangeW) NotifyServiceStatusChange_I = NULL;
 static typeof(&SubscribeServiceChangeNotifications) SubscribeServiceChangeNotifications_I = NULL;
 static typeof(&UnsubscribeServiceChangeNotifications) UnsubscribeServiceChangeNotifications_I = NULL;
+#endif
 
 BOOLEAN PhServiceProviderInitialization(
     VOID

@@ -2098,14 +2098,37 @@ PPH_STRING PhDnsReverseLookupNameFromAddress(
     }
 }
 
+#ifdef _MSC_VER
+typedef DNS_STATUS (WINAPI *PDNS_QUERY_W)(_In_ PCWSTR, _In_ WORD, _In_ ULONG, _In_opt_ PVOID, _Out_opt_ PDNS_RECORDW *, _Out_opt_ PVOID *);
+static PDNS_QUERY_W DnsQuery_W_I = NULL;
+#if defined(PHNT_DNSQUERY_FUTURE)
+typedef DNS_STATUS (WINAPI *PDNS_QUERY_EX)(_In_ PDNS_QUERY_REQUEST, _Out_opt_ PDNS_QUERY_RESULT, _In_opt_ PDNS_QUERY_CALLBACK, _In_opt_ PVOID, _Out_opt_ PHANDLE);
+typedef VOID (WINAPI *PDNS_CANCEL_QUERY)(_In_ HANDLE);
+static PDNS_QUERY_EX DnsQueryEx_I = NULL;
+static PDNS_CANCEL_QUERY DnsCancelQuery_I = NULL;
+#endif
+typedef DNS_STATUS (WINAPI *PDNS_EXTRACT_RECORDS_FROM_MESSAGE_W)(_In_ PVOID, _In_ USHORT, _Out_ PDNS_RECORDW *);
+static PDNS_EXTRACT_RECORDS_FROM_MESSAGE_W DnsExtractRecordsFromMessage_W_I = NULL;
+#else
 static typeof(&DnsQuery_W) DnsQuery_W_I = NULL;
 #if defined(PHNT_DNSQUERY_FUTURE)
 static typeof(&DnsQueryEx) DnsQueryEx_I = NULL;
 static typeof(&DnsCancelQuery) DnsCancelQuery_I = NULL;
 #endif
 static typeof(&DnsExtractRecordsFromMessage_W) DnsExtractRecordsFromMessage_W_I = NULL;
+#endif
+#ifdef _MSC_VER
+typedef BOOL (WINAPI *PDNS_WRITE_QUESTION_TO_BUFFER_W)(_Inout_ PVOID, _Inout_ PULONG, _In_ PCWSTR, _In_ USHORT, _In_ USHORT, _In_ BOOLEAN);
+static PDNS_WRITE_QUESTION_TO_BUFFER_W DnsWriteQuestionToBuffer_W_I = NULL;
+#else
 static typeof(&DnsWriteQuestionToBuffer_W) DnsWriteQuestionToBuffer_W_I = NULL;
+#endif
+#ifdef _MSC_VER
+typedef VOID (WINAPI *PDNS_FREE)(_In_opt_ PVOID, _In_ DNS_FREE_TYPE);
+static PDNS_FREE DnsFree_I = NULL;
+#else
 static typeof(&DnsFree) DnsFree_I = NULL;
+#endif
 
 static BOOLEAN PhDnsApiInitialized(
     VOID

@@ -72,6 +72,29 @@ static PPH_HASHTABLE WindowCallbackHashTable = NULL;
 static PH_QUEUED_LOCK WindowCallbackListLock = PH_QUEUED_LOCK_INIT;
 static ULONG WindowCallbackFlsIndex = FLS_OUT_OF_INDEXES;
 
+#ifdef _MSC_VER
+typedef HTHEME (WINAPI *POPEN_THEME_DATA_FOR_DPI)(_In_opt_ HWND, _In_ PCWSTR, _In_ LONG);
+typedef HTHEME (WINAPI *POPEN_THEME_DATA)(_In_opt_ HWND, _In_ PCWSTR);
+typedef HRESULT (WINAPI *PCLOSE_THEME_DATA)(_In_ HTHEME);
+typedef HRESULT (WINAPI *PSET_WINDOW_THEME)(_In_ HWND, _In_opt_ LPCWSTR, _In_opt_ LPCWSTR);
+typedef BOOL (WINAPI *PIS_THEME_ACTIVE)(VOID);
+typedef BOOL (WINAPI *PIS_THEME_PART_DEFINED)(_In_ HTHEME, _In_ int, _In_ int);
+typedef HRESULT (WINAPI *PGET_THEME_COLOR)(_In_ HTHEME, _In_ int, _In_ int, _In_ int, _Out_ COLORREF *);
+typedef HRESULT (WINAPI *PGET_THEME_INT)(_In_ HTHEME, _In_ int, _In_ int, _In_ int, _Out_ int *);
+typedef HRESULT (WINAPI *PGET_THEME_PART_SIZE)(_In_ HTHEME, _In_opt_ HDC, _In_ int, _In_ int, _In_opt_ LPCRECT, _In_ enum THEMESIZE, _Out_ PSIZE);
+typedef HRESULT (WINAPI *PDRAW_THEME_BACKGROUND)(_In_ HTHEME, _In_ HDC, _In_ int, _In_ int, _In_ LPCRECT, _In_opt_ LPCRECT);
+static POPEN_THEME_DATA_FOR_DPI OpenThemeDataForDpi_I = NULL;
+static POPEN_THEME_DATA OpenThemeData_I = NULL;
+static PCLOSE_THEME_DATA CloseThemeData_I = NULL;
+static PSET_WINDOW_THEME SetWindowTheme_I = NULL;
+static PIS_THEME_ACTIVE IsThemeActive_I = NULL;
+static PIS_THEME_PART_DEFINED IsThemePartDefined_I = NULL;
+static _GetThemeClass GetThemeClass_I = NULL;
+static PGET_THEME_COLOR GetThemeColor_I = NULL;
+static PGET_THEME_INT GetThemeInt_I = NULL;
+static PGET_THEME_PART_SIZE GetThemePartSize_I = NULL;
+static PDRAW_THEME_BACKGROUND DrawThemeBackground_I = NULL;
+#else
 static typeof(&OpenThemeDataForDpi) OpenThemeDataForDpi_I = NULL;
 static typeof(&OpenThemeData) OpenThemeData_I = NULL;
 static typeof(&CloseThemeData) CloseThemeData_I = NULL;
@@ -83,14 +106,31 @@ static typeof(&GetThemeColor) GetThemeColor_I = NULL;
 static typeof(&GetThemeInt) GetThemeInt_I = NULL;
 static typeof(&GetThemePartSize) GetThemePartSize_I = NULL;
 static typeof(&DrawThemeBackground) DrawThemeBackground_I = NULL;
+#endif
 static _AllowDarkModeForWindow AllowDarkModeForWindow_I = NULL; // Win10-RS5 (uxtheme.dll ordinal 133)
 static _IsDarkModeAllowedForWindow IsDarkModeAllowedForWindow_I = NULL; // Win10-RS5 (uxtheme.dll ordinal 137)
+#ifdef _MSC_VER
+typedef HRESULT (WINAPI *PGET_DPI_FOR_MONITOR)(_In_ HMONITOR, _In_ MONITOR_DPI_TYPE, _Out_ PUINT, _Out_ PUINT);
+typedef UINT (WINAPI *PGET_DPI_FOR_WINDOW)(_In_ HWND);
+typedef UINT (WINAPI *PGET_DPI_FOR_SYSTEM)(VOID);
+static PGET_DPI_FOR_MONITOR GetDpiForMonitor_I = NULL; // win81+
+static PGET_DPI_FOR_WINDOW GetDpiForWindow_I = NULL; // win10rs1+
+static PGET_DPI_FOR_SYSTEM GetDpiForSystem_I = NULL; // win10rs1+
+#else
 static typeof(&GetDpiForMonitor) GetDpiForMonitor_I = NULL; // win81+
 static typeof(&GetDpiForWindow) GetDpiForWindow_I = NULL; // win10rs1+
 static typeof(&GetDpiForSystem) GetDpiForSystem_I = NULL; // win10rs1+
+#endif
 //static _GetDpiForSession GetDpiForSession_I = NULL; // ordinal 2713
+#ifdef _MSC_VER
+typedef int (WINAPI *PGET_SYSTEM_METRICS_FOR_DPI)(_In_ int, _In_ UINT);
+typedef BOOL (WINAPI *PSYSTEM_PARAMETERS_INFO_FOR_DPI)(_In_ UINT, _In_ UINT, _Inout_opt_ PVOID, _In_ UINT, _In_ UINT);
+static PGET_SYSTEM_METRICS_FOR_DPI GetSystemMetricsForDpi_I = NULL;
+static PSYSTEM_PARAMETERS_INFO_FOR_DPI SystemParametersInfoForDpi_I = NULL;
+#else
 static typeof(&GetSystemMetricsForDpi) GetSystemMetricsForDpi_I = NULL;
 static typeof(&SystemParametersInfoForDpi) SystemParametersInfoForDpi_I = NULL;
+#endif
 static _CreateMRUList CreateMRUList_I = NULL;
 static _AddMRUString AddMRUString_I = NULL;
 static _EnumMRUList EnumMRUList_I = NULL;
@@ -432,6 +472,19 @@ HTHEME PhOpenThemeData(
     _In_ LONG WindowDpi
     )
 {
+#ifdef _MSC_VER
+    typedef HTHEME (WINAPI *POPEN_THEME_DATA_FOR_DPI)(_In_opt_ HWND, _In_ PCWSTR, _In_ LONG);
+    typedef HTHEME (WINAPI *POPEN_THEME_DATA)(_In_opt_ HWND, _In_ PCWSTR);
+    if (OpenThemeDataForDpi_I && WindowDpi)
+    {
+        return ((POPEN_THEME_DATA_FOR_DPI)OpenThemeDataForDpi_I)(WindowHandle, ClassList, WindowDpi);
+    }
+
+    if (OpenThemeData_I)
+    {
+        return ((POPEN_THEME_DATA)OpenThemeData_I)(WindowHandle, ClassList);
+    }
+#else
     if (OpenThemeDataForDpi_I && WindowDpi)
     {
         return OpenThemeDataForDpi_I(WindowHandle, ClassList, WindowDpi);
@@ -441,6 +494,7 @@ HTHEME PhOpenThemeData(
     {
         return OpenThemeData_I(WindowHandle, ClassList);
     }
+#endif
 
     return NULL;
 }
@@ -574,7 +628,12 @@ BOOLEAN PhDrawThemeText(
     _In_ LPCRECT Rect
     )
 {
+#ifdef _MSC_VER
+    typedef HRESULT (WINAPI *PDRAW_THEME_TEXT)(_In_ HTHEME, _In_ HDC, _In_ int, _In_ int, _In_ LPCWSTR, _In_ int, _In_ DWORD, _In_ DWORD, _In_ LPCRECT);
+    static PDRAW_THEME_TEXT DrawThemeText_I = NULL;
+#else
     static typeof(&DrawThemeText) DrawThemeText_I = NULL;
+#endif
 
     if (!DrawThemeText_I)
         DrawThemeText_I = PhGetModuleProcAddress(L"uxtheme.dll", "DrawThemeText");
@@ -597,7 +656,12 @@ BOOLEAN PhDrawThemeTextEx(
     _In_opt_ const PVOID Options // DTTOPTS*
     )
 {
+#ifdef _MSC_VER
+    typedef HRESULT (WINAPI *PDRAW_THEME_TEXT_EX)(_In_ HTHEME, _In_ HDC, _In_ int, _In_ int, _In_ LPCWSTR, _In_ int, _In_ DWORD, _Inout_ LPRECT, _In_opt_ const PVOID);
+    static PDRAW_THEME_TEXT_EX DrawThemeTextEx_I = NULL;
+#else
     static typeof(&DrawThemeTextEx) DrawThemeTextEx_I = NULL;
+#endif
 
     if (!DrawThemeTextEx_I)
         DrawThemeTextEx_I = PhGetModuleProcAddress(L"uxtheme.dll", "DrawThemeTextEx");
@@ -614,7 +678,12 @@ BOOLEAN PhIsThemeBackgroundPartiallyTransparent(
     _In_ LONG StateId
     )
 {
+#ifdef _MSC_VER
+    typedef BOOL (WINAPI *PIS_THEME_BACKGROUND_PARTIALLY_TRANSPARENT)(_In_ HTHEME, _In_ int, _In_ int);
+    static PIS_THEME_BACKGROUND_PARTIALLY_TRANSPARENT IsThemeBackgroundPartiallyTransparent_I = NULL;
+#else
     static typeof(&IsThemeBackgroundPartiallyTransparent) IsThemeBackgroundPartiallyTransparent_I = NULL;
+#endif
 
     if (!IsThemeBackgroundPartiallyTransparent_I)
         IsThemeBackgroundPartiallyTransparent_I = PhGetModuleProcAddress(L"uxtheme.dll", "IsThemeBackgroundPartiallyTransparent");
@@ -631,7 +700,12 @@ BOOLEAN PhDrawThemeParentBackground(
     _In_opt_ const PRECT Rect
     )
 {
+#ifdef _MSC_VER
+    typedef HRESULT (WINAPI *PDRAW_THEME_PARENT_BACKGROUND)(_In_ HWND, _In_ HDC, _In_opt_ const PRECT);
+    static PDRAW_THEME_PARENT_BACKGROUND DrawThemeParentBackground_I = NULL;
+#else
     static typeof(&DrawThemeParentBackground) DrawThemeParentBackground_I = NULL;
+#endif
 
     if (!DrawThemeParentBackground_I)
         DrawThemeParentBackground_I = PhGetModuleProcAddress(L"uxtheme.dll", "DrawThemeParentBackground");
@@ -750,11 +824,17 @@ BOOLEAN PhSetChildWindowNoActivate(
     _In_ HANDLE ThreadId
     )
 {
+#ifdef _MSC_VER
+    typedef ULONG (WINAPI* PSetChildWindowNoActivate)(_In_ HWND);
+    static PH_INITONCE initOnce = PH_INITONCE_INIT;
+    static PSetChildWindowNoActivate SetChildWindowNoActivate_I = NULL; // NtUserSetChildWindowNoActivate
+#else
     typedef ULONG (WINAPI* SetChildWindowNoActivate)(
         _In_ HWND WindowHandle
         );
     static PH_INITONCE initOnce = PH_INITONCE_INIT;
     static typeof(SetChildWindowNoActivate) SetChildWindowNoActivate_I = NULL; // NtUserSetChildWindowNoActivate
+#endif
 
     if (PhBeginInitOnce(&initOnce))
     {
@@ -2919,7 +2999,12 @@ NTSTATUS PhCreateEnvironmentBlock(
 
     *Environment = NULL;
 
+#ifdef _MSC_VER
+    typedef BOOL (WINAPI *PCREATE_ENVIRONMENT_BLOCK)(_Out_ LPVOID *, _In_opt_ HANDLE, _In_ BOOL);
+    if (((PCREATE_ENVIRONMENT_BLOCK)CreateEnvironmentBlock_Import())(Environment, TokenHandle, Inherit))
+#else
     if (CreateEnvironmentBlock_Import()(Environment, TokenHandle, Inherit))
+#endif
     {
         return STATUS_SUCCESS;
     }
@@ -2941,7 +3026,12 @@ VOID PhDestroyEnvironmentBlock(
     _In_ _Post_invalid_ PVOID Environment
     )
 {
+#ifdef _MSC_VER
+    typedef BOOL (WINAPI *PDESTROY_ENVIRONMENT_BLOCK)(_In_ LPVOID);
+    ((PDESTROY_ENVIRONMENT_BLOCK)DestroyEnvironmentBlock_Import())(Environment);
+#else
     DestroyEnvironmentBlock_Import()(Environment);
+#endif
 }
 
 _Success_(return)
@@ -2982,7 +3072,12 @@ BOOLEAN PhRegenerateUserEnvironment(
         {
             if (DestroyEnvironmentBlock_Import() && !UpdateCurrentEnvironment)
             {
+#ifdef _MSC_VER
+                typedef BOOL (WINAPI *PDESTROY_ENVIRONMENT_BLOCK)(_In_ LPVOID);
+                ((PDESTROY_ENVIRONMENT_BLOCK)DestroyEnvironmentBlock_Import())(environment);
+#else
                 DestroyEnvironmentBlock_Import()(environment);
+#endif
             }
         }
 
@@ -3025,8 +3120,14 @@ BOOLEAN PhIsImmersiveProcess(
     _In_ HANDLE ProcessHandle
     )
 {
+#ifdef _MSC_VER
+    typedef BOOL (WINAPI *PIS_IMMERSIVE_PROCESS)(_In_ HANDLE);
+    static PH_INITONCE initOnce = PH_INITONCE_INIT;
+    static PIS_IMMERSIVE_PROCESS IsImmersiveProcess_I = NULL;
+#else
     static PH_INITONCE initOnce = PH_INITONCE_INIT;
     static typeof(&IsImmersiveProcess) IsImmersiveProcess_I = NULL;
+#endif
 
     if (PhBeginInitOnce(&initOnce))
     {
@@ -3073,8 +3174,15 @@ BOOLEAN PhGetProcessDpiAwareness(
     )
 {
     static PH_INITONCE initOnce = PH_INITONCE_INIT;
+#ifdef _MSC_VER
+    typedef DPI_AWARENESS_CONTEXT (WINAPI *PGET_DPI_AWARENESS_CONTEXT_FOR_PROCESS)(_In_ HANDLE);
+    typedef BOOL (WINAPI *PARE_DPI_AWARENESS_CONTEXTS_EQUAL)(_In_ DPI_AWARENESS_CONTEXT, _In_ DPI_AWARENESS_CONTEXT);
+    static PGET_DPI_AWARENESS_CONTEXT_FOR_PROCESS GetDpiAwarenessContextForProcess_I = NULL;
+    static PARE_DPI_AWARENESS_CONTEXTS_EQUAL AreDpiAwarenessContextsEqual_I = NULL;
+#else
     static typeof(&GetDpiAwarenessContextForProcess) GetDpiAwarenessContextForProcess_I = NULL;
     static typeof(&AreDpiAwarenessContextsEqual) AreDpiAwarenessContextsEqual_I = NULL;
+#endif
     static BOOL (WINAPI* GetProcessDpiAwarenessInternal_I)(_In_ HANDLE hprocess, _Out_ PROCESS_DPI_AWARENESS* value) = NULL;
 
     if (PhBeginInitOnce(&initOnce))
@@ -3163,7 +3271,12 @@ NTSTATUS PhGetPhysicallyInstalledSystemMemory(
     )
 {
     static PH_INITONCE initOnce = PH_INITONCE_INIT;
+#ifdef _MSC_VER
+    typedef BOOL (WINAPI *PGET_PHYSICALLY_INSTALLED_SYSTEM_MEMORY)(_Out_ PULONGLONG);
+    static PGET_PHYSICALLY_INSTALLED_SYSTEM_MEMORY GetPhysicallyInstalledSystemMemory_I = NULL;
+#else
     static typeof(&GetPhysicallyInstalledSystemMemory) GetPhysicallyInstalledSystemMemory_I = NULL;
+#endif
     ULONGLONG physicallyInstalledSystemMemory = 0;
 
     if (PhBeginInitOnce(&initOnce))
@@ -3261,7 +3374,12 @@ NTSTATUS PhGetSendMessageReceiver(
     )
 {
     static PH_INITONCE initOnce = PH_INITONCE_INIT;
+#ifdef _MSC_VER
+    typedef HWND (WINAPI *PGET_SEND_MESSAGE_RECEIVER)(_In_ HANDLE);
+    static PGET_SEND_MESSAGE_RECEIVER GetSendMessageReceiver_I = NULL;
+#else
     static typeof(&GetSendMessageReceiver) GetSendMessageReceiver_I = NULL;
+#endif
     HWND windowHandle;
 
     // GetSendMessageReceiver is an undocumented function exported by
@@ -3991,7 +4109,12 @@ BOOLEAN PhSetProcessShutdownParameters(
     )
 {
     static PH_INITONCE initOnce = PH_INITONCE_INIT;
+#ifdef _MSC_VER
+    typedef BOOL (WINAPI *PSET_PROCESS_SHUTDOWN_PARAMETERS)(_In_ DWORD, _In_ DWORD);
+    static PSET_PROCESS_SHUTDOWN_PARAMETERS SetProcessShutdownParameters_I = NULL;
+#else
     static typeof(&SetProcessShutdownParameters) SetProcessShutdownParameters_I = NULL;
+#endif
 
     if (PhBeginInitOnce(&initOnce))
     {
@@ -5136,7 +5259,12 @@ ULONG_PTR PhUserQueryWindow(
     )
 {
     static PH_INITONCE initOnce = PH_INITONCE_INIT;
+#ifdef _MSC_VER
+    typedef ULONG_PTR (WINAPI *PNT_USER_QUERY_WINDOW)(_In_ HWND, _In_ WINDOWINFOCLASS);
+    static PNT_USER_QUERY_WINDOW NtUserQueryWindow_I = NULL;
+#else
     static typeof(&NtUserQueryWindow) NtUserQueryWindow_I = NULL;
+#endif
 
     if (PhBeginInitOnce(&initOnce))
     {

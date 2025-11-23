@@ -1329,7 +1329,14 @@ INT_PTR CALLBACK PhpRunAsDlgProc(
                 if (SendMessage(context->ProgramComboBoxWindowHandle, CB_GETCOMBOBOXINFO, 0, (LPARAM)&info))
                 {
                     if (SHAutoComplete_Import())
+                    {
+#ifdef _MSC_VER
+                        typedef HRESULT (WINAPI *PSHAUTO_COMPLETE)(_In_ HWND, _In_ DWORD);
+                        ((PSHAUTO_COMPLETE)SHAutoComplete_Import())(info.hwndItem, SHACF_DEFAULT);
+#else
                         SHAutoComplete_Import()(info.hwndItem, SHACF_DEFAULT);
+#endif
+                    }
                 }
             }
 
@@ -2805,7 +2812,14 @@ INT_PTR CALLBACK PhpRunFileWndProc(
                 if (SendMessage(context->ComboBoxHandle, CB_GETCOMBOBOXINFO, 0, (LPARAM)& info))
                 {
                     if (SHAutoComplete_Import() && info.hwndItem)
+                    {
+#ifdef _MSC_VER
+                        typedef HRESULT (WINAPI *PSHAUTO_COMPLETE)(_In_ HWND, _In_ DWORD);
+                        ((PSHAUTO_COMPLETE)SHAutoComplete_Import())(info.hwndItem, SHACF_DEFAULT);
+#else
                         SHAutoComplete_Import()(info.hwndItem, SHACF_DEFAULT);
+#endif
+                    }
                 }
             }
 

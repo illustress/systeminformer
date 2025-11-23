@@ -582,6 +582,20 @@ PPH_STRING PhGetAppContainerName(
     if (!PhpKernelAppCoreInitialized())
         return NULL;
 
+#ifdef _MSC_VER
+    typedef HRESULT (NTAPI *PAPP_CONTAINER_LOOKUP_MONIKER)(_In_ PSID, _Out_ PWSTR*);
+    typedef BOOL (NTAPI *PAPP_CONTAINER_FREE_MEMORY)(_Frees_ptr_opt_ PVOID);
+    result = ((PAPP_CONTAINER_LOOKUP_MONIKER)AppContainerLookupMoniker_I)(
+        AppContainerSid,
+        &packageMonikerName
+        );
+
+    if (HR_SUCCESS(result))
+    {
+        appContainerName = PhCreateString(packageMonikerName);
+        ((PAPP_CONTAINER_FREE_MEMORY)AppContainerFreeMemory_I)(packageMonikerName);
+    }
+#else
     result = AppContainerLookupMoniker_I(
         AppContainerSid,
         &packageMonikerName
@@ -592,6 +606,7 @@ PPH_STRING PhGetAppContainerName(
         appContainerName = PhCreateString(packageMonikerName);
         AppContainerFreeMemory_I(packageMonikerName);
     }
+#endif
     else // Check the local system account appcontainer mappings. (dmex)
     {
         static CONST PH_STRINGREF appcontainerMappings = PH_STRINGREF_INIT(L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppContainer\\Mappings\\");
@@ -645,10 +660,18 @@ PPH_STRING PhGetAppContainerSidFromName(
     if (!PhpKernelAppCoreInitialized())
         return NULL;
 
+#ifdef _MSC_VER
+    typedef HRESULT (NTAPI *PAPP_CONTAINER_DERIVE_SID_FROM_MONIKER)(_In_ PCWSTR, _Out_ PSID*);
+    if (HR_SUCCESS(((PAPP_CONTAINER_DERIVE_SID_FROM_MONIKER)AppContainerDeriveSidFromMoniker_I)(
+        AppContainerName,
+        &appContainerSid
+        )))
+#else
     if (HR_SUCCESS(AppContainerDeriveSidFromMoniker_I(
         AppContainerName,
         &appContainerSid
         )))
+#endif
     {
         packageSidString = PhSidToStringSid(appContainerSid);
 
