@@ -50,5 +50,12 @@ target_link_libraries(McpServer PRIVATE
     SystemInformer
     ntdll
     winhttp
+    user32
+    gdi32
+    advapi32
+    ole32
+    oleaut32
+    secur32
+    comdlg32
 )
 

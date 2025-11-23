@@ -103,7 +103,6 @@ NTSTATUS McpGetProcessDetails(
     _Out_ PMCP_PROCESS_INFO ProcessInfo
     )
 {
-    NTSTATUS status;
     PPH_PROCESS_ITEM processItem = NULL;
 
     memset(ProcessInfo, 0, sizeof(MCP_PROCESS_INFO));
