@@ -1,0 +1,50 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "title": "Thread Wait Information",
+  "description": "Information about a thread's wait state",
+  "properties": {
+    "threadId": {
+      "type": "integer",
+      "description": "Thread ID"
+    },
+    "processId": {
+      "type": "integer",
+      "description": "Process ID"
+    },
+    "threadState": {
+      "type": "integer",
+      "description": "Thread state (0=Initialized, 1=Ready, 2=Running, 3=Standby, 4=Terminated, 5=Wait, 6=Transition, 7=Unknown)"
+    },
+    "threadStateString": {
+      "type": "string",
+      "description": "Thread state as string"
+    },
+    "waitReason": {
+      "type": "integer",
+      "description": "Wait reason (KWAIT_REASON enum)"
+    },
+    "waitReasonString": {
+      "type": "string",
+      "description": "Wait reason as string"
+    },
+    "waitTime": {
+      "type": "integer",
+      "description": "Wait time in milliseconds"
+    },
+    "waitChannel": {
+      "type": ["string", "null"],
+      "description": "Wait channel (null if not available, requires KPH)"
+    },
+    "blockedObjectHandle": {
+      "type": ["string", "null"],
+      "description": "Blocked object handle as hex string (null if not available)"
+    },
+    "blockedObjectType": {
+      "type": ["string", "null"],
+      "description": "Blocked object type (null if not available)"
+    }
+  },
+  "required": ["threadId", "processId", "threadState", "waitReason", "waitTime"]
+}
+

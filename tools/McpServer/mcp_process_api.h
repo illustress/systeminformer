@@ -253,6 +253,19 @@ typedef struct _MCP_SERVICE_INFO
     HANDLE ProcessId;
     ULONG State; // SERVICE_STATE_* constants
     ULONG ServiceType; // SERVICE_*_PROCESS, etc.
+    // Optional config fields (only populated if includeConfig is true)
+    PPH_STRING Description; // NULL if not requested or unavailable
+    PPH_STRING BinaryPathName; // NULL if not requested or unavailable
+    ULONG StartType; // SERVICE_*_START_TYPE, valid only if HasStartType is TRUE
+    BOOLEAN HasStartType; // TRUE if StartType was successfully retrieved
+    ULONG ErrorControl; // SERVICE_ERROR_*, valid only if HasErrorControl is TRUE
+    BOOLEAN HasErrorControl; // TRUE if ErrorControl was successfully retrieved
+    PPH_STRING* Dependencies; // NULL-terminated array, NULL if not requested
+    ULONG DependencyCount;
+    PPH_STRING ServiceAccount; // NULL if not requested or unavailable
+    BOOLEAN DelayedAutoStart; // Valid only if HasDelayedAutoStart is TRUE
+    BOOLEAN HasDelayedAutoStart; // TRUE if DelayedAutoStart was successfully retrieved
+    PPH_STRING TriggerInfo; // NULL if not requested or unavailable
 } MCP_SERVICE_INFO, *PMCP_SERVICE_INFO;
 
 typedef struct _MCP_SERVICE_LIST
@@ -345,6 +358,7 @@ NTSTATUS McpResumeProcess(
 
 NTSTATUS McpListServicesByProcess(
     _In_ HANDLE ProcessId,
+    _In_ BOOLEAN IncludeConfig, // default false for backward compatibility
     _Out_ PMCP_SERVICE_LIST ServiceList
     );
 
@@ -579,6 +593,152 @@ VOID McpFreeProcessEventList(
 
 VOID McpFreeTokenInfo(
     _Inout_ PMCP_TOKEN_INFO TokenInfo
+    );
+
+// Performance counters structure (for list_performance_counters)
+typedef struct _MCP_PERFORMANCE_COUNTERS
+{
+    // I/O operation deltas (per second)
+    ULONGLONG ReadOpsDelta;
+    ULONGLONG WriteOpsDelta;
+    ULONGLONG OtherOpsDelta;
+    // I/O transfer deltas (per second)
+    ULONGLONG ReadBytesDelta;
+    ULONGLONG WriteBytesDelta;
+    ULONGLONG OtherBytesDelta;
+    // Memory deltas (per second)
+    ULONGLONG PageFaultsDelta;
+    ULONGLONG HardFaultsDelta;
+    ULONGLONG PrivateBytesDelta;
+    // CPU deltas (per second)
+    ULONGLONG CpuKernelDelta;
+    ULONGLONG CpuUserDelta;
+    ULONGLONG ContextSwitchesDelta;
+    // Network counters (Windows 11+)
+    ULONGLONG BytesSent;
+    ULONGLONG BytesReceived;
+    BOOLEAN NetworkCountersAvailable; // TRUE if network counters are supported on this OS
+    // Disk counters
+    ULONGLONG DiskReadBytes;
+    ULONGLONG DiskWriteBytes;
+    BOOLEAN DiskCountersAvailable; // TRUE if disk counters are available
+    // Provider status
+    BOOLEAN ProviderInitialized;
+    ULONG UpdateIntervalMs;
+} MCP_PERFORMANCE_COUNTERS, *PMCP_PERFORMANCE_COUNTERS;
+
+// Thread wait information structure (for query_thread_waits)
+typedef struct _MCP_THREAD_WAIT_INFO
+{
+    HANDLE ThreadId;
+    HANDLE ProcessId;
+    ULONG ThreadState; // KTHREAD_STATE
+    ULONG WaitReason; // KWAIT_REASON
+    ULONG WaitTime; // milliseconds
+    PPH_STRING WaitChannel; // NULL if not available
+    PPH_STRING BlockedObjectHandle; // NULL if not available
+    PPH_STRING BlockedObjectType; // NULL if not available
+} MCP_THREAD_WAIT_INFO, *PMCP_THREAD_WAIT_INFO;
+
+typedef struct _MCP_THREAD_WAIT_LIST
+{
+    PMCP_THREAD_WAIT_INFO Waits;
+    ULONG Count;
+} MCP_THREAD_WAIT_LIST, *PMCP_THREAD_WAIT_LIST;
+
+// Memory usage information structure (for query_memory_usage)
+typedef struct _MCP_MEMORY_REGION_USAGE_INFO
+{
+    PVOID BaseAddress;
+    ULONGLONG Size;
+    ULONG Type;
+    ULONG Protection;
+} MCP_MEMORY_REGION_USAGE_INFO, *PMCP_MEMORY_REGION_USAGE_INFO;
+
+typedef struct _MCP_MEMORY_USAGE_INFO
+{
+    ULONGLONG WorkingSetSize;
+    ULONGLONG PeakWorkingSetSize;
+    ULONGLONG PrivatePages; // count
+    ULONGLONG ShareablePages; // count
+    ULONGLONG SharedPages; // count
+    ULONGLONG PrivatePagesSize; // bytes
+    ULONGLONG ShareablePagesSize; // bytes
+    ULONGLONG SharedPagesSize; // bytes
+    ULONGLONG PrivateCommitUsage;
+    ULONGLONG SharedCommitUsage;
+    PMCP_MEMORY_REGION_USAGE_INFO TopRegions; // NULL if not requested
+    ULONG TopRegionCount;
+} MCP_MEMORY_USAGE_INFO, *PMCP_MEMORY_USAGE_INFO;
+
+// APC information structure (for enumerate_apc_queue - Phase 2)
+typedef struct _MCP_APC_INFO
+{
+    HANDLE ThreadId;
+    HANDLE ProcessId;
+    ULONG ApcType; // 0=User, 1=Kernel, 2=Normal, 3=Special
+    PVOID RoutineAddress;
+    PVOID NormalRoutineAddress; // NULL if not normal APC
+    BOOLEAN IsPending;
+    BOOLEAN IsInserted;
+} MCP_APC_INFO, *PMCP_APC_INFO;
+
+typedef struct _MCP_APC_LIST
+{
+    PMCP_APC_INFO Apcs;
+    ULONG Count;
+} MCP_APC_LIST, *PMCP_APC_LIST;
+
+// Extend MCP_SERVICE_INFO with optional config fields
+// Note: These fields are only populated if includeConfig is true
+// (fields added to existing structure, see below)
+
+// API functions for new tools
+NTSTATUS McpListPerformanceCounters(
+    _In_ HANDLE ProcessId,
+    _Out_ PMCP_PERFORMANCE_COUNTERS Counters
+    );
+
+NTSTATUS McpQueryThreadWaits(
+    _In_ HANDLE ProcessId,
+    _In_opt_ HANDLE ThreadId,
+    _Out_ PMCP_THREAD_WAIT_LIST WaitList
+    );
+
+NTSTATUS McpListProcessModulesBySignature(
+    _In_opt_ PPH_STRING ModuleHash,
+    _In_opt_ PPH_STRING CompanyName,
+    _In_opt_ PPH_STRING ModuleName,
+    _In_opt_ HANDLE ProcessIdFilter,
+    _Out_ PMCP_MODULE_SEARCH_RESULT SearchResult
+    );
+
+NTSTATUS McpQueryMemoryUsage(
+    _In_ HANDLE ProcessId,
+    _In_ BOOLEAN IncludeTopRegions,
+    _In_ ULONG TopRegionCount, // max 50
+    _In_ ULONGLONG MinRegionSize, // min 64KB
+    _Out_ PMCP_MEMORY_USAGE_INFO MemoryUsage
+    );
+
+NTSTATUS McpEnumerateApcQueue(
+    _In_ HANDLE ProcessId,
+    _In_opt_ HANDLE ThreadId,
+    _Out_ PMCP_APC_LIST ApcList
+    );
+
+
+// Free functions for new structures
+VOID McpFreeThreadWaitList(
+    _Inout_ PMCP_THREAD_WAIT_LIST WaitList
+    );
+
+VOID McpFreeMemoryUsageInfo(
+    _Inout_ PMCP_MEMORY_USAGE_INFO MemoryUsage
+    );
+
+VOID McpFreeApcList(
+    _Inout_ PMCP_APC_LIST ApcList
     );
 
 #endif

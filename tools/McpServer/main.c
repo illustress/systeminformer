@@ -23,7 +23,7 @@
 static PH_PROVIDER_THREAD McpProviderThread;
 static PH_PROVIDER_REGISTRATION McpProcessProviderRegistration;
 static BOOLEAN McpProviderRegistered = FALSE;
-static BOOLEAN McpProviderThreadStarted = FALSE;
+BOOLEAN McpProviderThreadStarted = FALSE;
 
 static NTSTATUS McpInitializeProcessProvider(
     VOID

@@ -1,0 +1,42 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "title": "APC Information",
+  "description": "Information about an APC (Asynchronous Procedure Call) in a thread's queue",
+  "properties": {
+    "threadId": {
+      "type": "integer",
+      "description": "Thread ID"
+    },
+    "processId": {
+      "type": "integer",
+      "description": "Process ID"
+    },
+    "apcType": {
+      "type": "integer",
+      "description": "APC type (0=User, 1=Kernel, 2=Normal, 3=Special)"
+    },
+    "apcTypeString": {
+      "type": "string",
+      "description": "APC type as string"
+    },
+    "routineAddress": {
+      "type": "string",
+      "description": "Routine address as hex string"
+    },
+    "normalRoutineAddress": {
+      "type": ["string", "null"],
+      "description": "Normal routine address as hex string (null if not a normal APC)"
+    },
+    "isPending": {
+      "type": "boolean",
+      "description": "True if APC is pending"
+    },
+    "isInserted": {
+      "type": "boolean",
+      "description": "True if APC is inserted in queue"
+    }
+  },
+  "required": ["threadId", "processId", "apcType", "routineAddress", "isPending", "isInserted"]
+}
+
