@@ -1,0 +1,58 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "title": "Stack Trace Information",
+  "description": "Stack trace information for one or more threads",
+  "properties": {
+    "traces": {
+      "type": "array",
+      "description": "Array of stack traces, one per thread",
+      "items": {
+        "type": "object",
+        "properties": {
+          "threadId": {
+            "type": "integer",
+            "description": "Thread ID"
+          },
+          "frames": {
+            "type": "array",
+            "description": "Array of stack frames",
+            "items": {
+              "type": "object",
+              "properties": {
+                "address": {
+                  "type": "string",
+                  "description": "Frame address (hex string)"
+                },
+                "symbolName": {
+                  "type": ["string", "null"],
+                  "description": "Resolved symbol name, or null if not resolved"
+                },
+                "moduleName": {
+                  "type": ["string", "null"],
+                  "description": "Module name containing this address, or null if not resolved"
+                },
+                "offset": {
+                  "type": "integer",
+                  "description": "Offset from symbol base"
+                }
+              },
+              "required": ["address", "offset"]
+            }
+          },
+          "frameCount": {
+            "type": "integer",
+            "description": "Number of frames captured"
+          },
+          "errorStatus": {
+            "type": "integer",
+            "description": "NTSTATUS error code (0 if successful)"
+          }
+        },
+        "required": ["threadId", "frames", "frameCount", "errorStatus"]
+      }
+    }
+  },
+  "required": ["traces"]
+}
+

@@ -17,6 +17,9 @@
 #include <kphuser.h>
 #include <guisup.h>
 #include <phbasesup.h>
+#include <mapimg.h>
+#include <lsasup.h>
+#include <phconfig.h>
 
 #include "mcp_process_api.h"
 
@@ -2698,5 +2701,1755 @@ VOID McpFreeModuleSearchResult(
     PhFree(SearchResult->Matches);
     SearchResult->Matches = NULL;
     SearchResult->Count = 0;
+}
+
+// Module export query wrapper
+NTSTATUS McpQueryModuleExports(
+    _In_ HANDLE ProcessId,
+    _In_ PVOID BaseAddress,
+    _In_opt_ PPH_STRING ModulePath,
+    _Out_ PMCP_MODULE_EXPORT_LIST ExportList
+    )
+{
+    NTSTATUS status;
+    HANDLE processHandle = NULL;
+    PPH_STRING resolvedModulePath = NULL;
+    PH_MAPPED_IMAGE mappedImage;
+    PH_REMOTE_MAPPED_IMAGE remoteMappedImage;
+    PH_MAPPED_IMAGE_EXPORTS exports;
+    BOOLEAN useRemoteImage = FALSE;
+    BOOLEAN mappedImageInitialized = FALSE;
+    BOOLEAN remoteImageInitialized = FALSE;
+    PMCP_MODULE_EXPORT_INFO exportInfos = NULL;
+    ULONG exportCapacity = 0;
+    ULONG i;
+
+    memset(ExportList, 0, sizeof(MCP_MODULE_EXPORT_LIST));
+    memset(&mappedImage, 0, sizeof(mappedImage));
+    memset(&remoteMappedImage, 0, sizeof(remoteMappedImage));
+    memset(&exports, 0, sizeof(exports));
+
+    // Step 1: Open process with PROCESS_QUERY_INFORMATION | PROCESS_VM_READ
+    status = PhOpenProcess(
+        &processHandle,
+        PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
+        ProcessId
+        );
+    if (!NT_SUCCESS(status))
+        return status;
+
+    // Step 2: Resolve module path if not provided
+    if (!ModulePath)
+    {
+        // Option A: Try to find in module list
+        {
+            MCP_MODULE_LIST moduleList;
+            ULONG j;
+
+            memset(&moduleList, 0, sizeof(moduleList));
+            status = McpListModules(ProcessId, &moduleList);
+            if (NT_SUCCESS(status))
+            {
+                for (j = 0; j < moduleList.Count; j++)
+                {
+                    if (moduleList.Modules[j].BaseAddress == BaseAddress)
+                    {
+                        if (moduleList.Modules[j].FileName)
+                        {
+                            PhReferenceObject(moduleList.Modules[j].FileName);
+                            resolvedModulePath = moduleList.Modules[j].FileName;
+                        }
+                        break;
+                    }
+                }
+                McpFreeModuleList(&moduleList);
+            }
+        }
+
+        // Option B: Use PhGetProcessMappedFileName if still not found
+        if (!resolvedModulePath)
+        {
+            status = PhGetProcessMappedFileName(processHandle, BaseAddress, &resolvedModulePath);
+            if (!NT_SUCCESS(status))
+            {
+                resolvedModulePath = NULL;
+            }
+        }
+    }
+    else
+    {
+        PhReferenceObject(ModulePath);
+        resolvedModulePath = ModulePath;
+    }
+
+    // Step 3: If modulePath is available, use PhLoadMappedImageEx (preferred)
+    if (resolvedModulePath)
+    {
+        PH_STRINGREF modulePathRef = resolvedModulePath->sr;
+
+        status = PhLoadMappedImageEx(&modulePathRef, NULL, &mappedImage);
+        if (NT_SUCCESS(status))
+        {
+            mappedImageInitialized = TRUE;
+            useRemoteImage = FALSE;
+        }
+        else
+        {
+            // File-based loading failed, fall back to remote parsing
+            useRemoteImage = TRUE;
+        }
+    }
+    else
+    {
+        // No path available, use remote-memory parsing
+        useRemoteImage = TRUE;
+    }
+
+    // Step 4: If using remote image, initialize and load
+    if (useRemoteImage)
+    {
+        MEMORY_BASIC_INFORMATION memoryInfo;
+        SIZE_T returnLength;
+
+        // Get memory region size
+        status = NtQueryVirtualMemory(
+            processHandle,
+            BaseAddress,
+            MemoryBasicInformation,
+            &memoryInfo,
+            sizeof(memoryInfo),
+            &returnLength
+            );
+        if (!NT_SUCCESS(status))
+        {
+            if (resolvedModulePath)
+                PhDereferenceObject(resolvedModulePath);
+            NtClose(processHandle);
+            return status;
+        }
+
+        status = PhInitializeRemoteMappedImage(&remoteMappedImage, NULL, NULL);
+        if (!NT_SUCCESS(status))
+        {
+            if (resolvedModulePath)
+                PhDereferenceObject(resolvedModulePath);
+            NtClose(processHandle);
+            return status;
+        }
+        remoteImageInitialized = TRUE;
+
+        status = PhLoadRemoteMappedImagePageSize(
+            &remoteMappedImage,
+            processHandle,
+            BaseAddress,
+            memoryInfo.RegionSize
+            );
+        if (!NT_SUCCESS(status))
+        {
+            PhUnloadRemoteMappedImage(&remoteMappedImage);
+            if (resolvedModulePath)
+                PhDereferenceObject(resolvedModulePath);
+            NtClose(processHandle);
+            return status;
+        }
+
+        // For remote images, we need to manually parse exports
+        // Get export directory entry
+        {
+            PIMAGE_DATA_DIRECTORY exportDataDirectory = NULL;
+            PVOID exportDirectoryBuffer = NULL;
+            ULONG exportDirectorySize = 0;
+            PIMAGE_EXPORT_DIRECTORY exportDirectory = NULL;
+            PULONG addressTable = NULL;
+            PULONG namePointerTable = NULL;
+            PUSHORT ordinalTable = NULL;
+            ULONG addressTableSize = 0;
+            ULONG nameTableSize = 0;
+            ULONG ordinalTableSize = 0;
+
+            status = PhGetRemoteMappedImageDataEntry(
+                &remoteMappedImage,
+                IMAGE_DIRECTORY_ENTRY_EXPORT,
+                &exportDataDirectory
+                );
+            if (!NT_SUCCESS(status) || !exportDataDirectory || exportDataDirectory->VirtualAddress == 0)
+            {
+                PhUnloadRemoteMappedImage(&remoteMappedImage);
+                if (resolvedModulePath)
+                    PhDereferenceObject(resolvedModulePath);
+                NtClose(processHandle);
+                return STATUS_INVALID_IMAGE_FORMAT;
+            }
+
+            // Read export directory
+            status = PhGetRemoteMappedImageDirectoryEntry(
+                &remoteMappedImage,
+                IMAGE_DIRECTORY_ENTRY_EXPORT,
+                &exportDirectoryBuffer,
+                &exportDirectorySize
+                );
+            if (!NT_SUCCESS(status))
+            {
+                PhUnloadRemoteMappedImage(&remoteMappedImage);
+                if (resolvedModulePath)
+                    PhDereferenceObject(resolvedModulePath);
+                NtClose(processHandle);
+                return status;
+            }
+
+            exportDirectory = (PIMAGE_EXPORT_DIRECTORY)exportDirectoryBuffer;
+
+            // Allocate arrays for export info
+            exportCapacity = exportDirectory->NumberOfFunctions;
+            if (exportCapacity == 0)
+            {
+                PhFree(exportDirectoryBuffer);
+                PhUnloadRemoteMappedImage(&remoteMappedImage);
+                if (resolvedModulePath)
+                    PhDereferenceObject(resolvedModulePath);
+                NtClose(processHandle);
+                ExportList->Count = 0;
+                return STATUS_SUCCESS;
+            }
+
+            exportInfos = PhAllocate(exportCapacity * sizeof(MCP_MODULE_EXPORT_INFO));
+            if (!exportInfos)
+            {
+                PhFree(exportDirectoryBuffer);
+                PhUnloadRemoteMappedImage(&remoteMappedImage);
+                if (resolvedModulePath)
+                    PhDereferenceObject(resolvedModulePath);
+                NtClose(processHandle);
+                return STATUS_NO_MEMORY;
+            }
+            memset(exportInfos, 0, exportCapacity * sizeof(MCP_MODULE_EXPORT_INFO));
+
+            // Read address table
+            addressTableSize = exportDirectory->NumberOfFunctions * sizeof(ULONG);
+            addressTable = PhAllocate(addressTableSize);
+            if (!addressTable)
+            {
+                PhFree(exportInfos);
+                PhFree(exportDirectoryBuffer);
+                PhUnloadRemoteMappedImage(&remoteMappedImage);
+                if (resolvedModulePath)
+                    PhDereferenceObject(resolvedModulePath);
+                NtClose(processHandle);
+                return STATUS_NO_MEMORY;
+            }
+
+            status = PhReadVirtualMemory(
+                processHandle,
+                PTR_ADD_OFFSET(BaseAddress, exportDirectory->AddressOfFunctions),
+                addressTable,
+                addressTableSize,
+                NULL
+                );
+            if (!NT_SUCCESS(status))
+            {
+                PhFree(addressTable);
+                PhFree(exportInfos);
+                PhFree(exportDirectoryBuffer);
+                PhUnloadRemoteMappedImage(&remoteMappedImage);
+                if (resolvedModulePath)
+                    PhDereferenceObject(resolvedModulePath);
+                NtClose(processHandle);
+                return status;
+            }
+
+            // Read name pointer table and ordinal table if available
+            if (exportDirectory->NumberOfNames > 0 && exportDirectory->AddressOfNames != 0)
+            {
+                nameTableSize = exportDirectory->NumberOfNames * sizeof(ULONG);
+                namePointerTable = PhAllocate(nameTableSize);
+                if (namePointerTable)
+                {
+                    status = PhReadVirtualMemory(
+                        processHandle,
+                        PTR_ADD_OFFSET(BaseAddress, exportDirectory->AddressOfNames),
+                        namePointerTable,
+                        nameTableSize,
+                        NULL
+                        );
+                    if (!NT_SUCCESS(status))
+                    {
+                        PhFree(namePointerTable);
+                        namePointerTable = NULL;
+                    }
+                }
+
+                if (exportDirectory->AddressOfNameOrdinals != 0)
+                {
+                    ordinalTableSize = exportDirectory->NumberOfNames * sizeof(USHORT);
+                    ordinalTable = PhAllocate(ordinalTableSize);
+                    if (ordinalTable)
+                    {
+                        status = PhReadVirtualMemory(
+                            processHandle,
+                            PTR_ADD_OFFSET(BaseAddress, exportDirectory->AddressOfNameOrdinals),
+                            ordinalTable,
+                            ordinalTableSize,
+                            NULL
+                            );
+                        if (!NT_SUCCESS(status))
+                        {
+                            PhFree(ordinalTable);
+                            ordinalTable = NULL;
+                        }
+                    }
+                }
+            }
+
+            // Populate export info array
+            {
+                ULONG exportIndex = 0;
+                ULONG nameIndex;
+
+                for (i = 0; i < exportDirectory->NumberOfFunctions; i++)
+                {
+                    ULONG rva = addressTable[i];
+                    if (rva == 0)
+                        continue; // Skip null entries
+
+                    exportInfos[exportIndex].Ordinal = (USHORT)(exportDirectory->Base + i);
+                    exportInfos[exportIndex].Address = PTR_ADD_OFFSET(BaseAddress, rva);
+
+                    // Check if this is a forwarded export
+                    if (rva >= exportDataDirectory->VirtualAddress &&
+                        rva < exportDataDirectory->VirtualAddress + exportDataDirectory->Size)
+                    {
+                        // This is a forwarded export - read the forwarded name
+                        CHAR forwardedNameBuffer[256];
+                        SIZE_T bytesRead = 0;
+
+                        status = PhReadVirtualMemory(
+                            processHandle,
+                            PTR_ADD_OFFSET(BaseAddress, rva),
+                            forwardedNameBuffer,
+                            sizeof(forwardedNameBuffer) - 1,
+                            &bytesRead
+                            );
+                        if (NT_SUCCESS(status) && bytesRead > 0)
+                        {
+                            forwardedNameBuffer[bytesRead] = 0;
+                            exportInfos[exportIndex].ForwardedName = PhConvertUtf8ToUtf16Ex(forwardedNameBuffer, bytesRead);
+                        }
+                    }
+
+                    // Find name if available
+                    if (namePointerTable && ordinalTable)
+                    {
+                        for (nameIndex = 0; nameIndex < exportDirectory->NumberOfNames; nameIndex++)
+                        {
+                            if (ordinalTable[nameIndex] == i)
+                            {
+                                ULONG nameRva = namePointerTable[nameIndex];
+                                CHAR nameBuffer[256];
+                                SIZE_T nameBytesRead = 0;
+
+                                status = PhReadVirtualMemory(
+                                    processHandle,
+                                    PTR_ADD_OFFSET(BaseAddress, nameRva),
+                                    nameBuffer,
+                                    sizeof(nameBuffer) - 1,
+                                    &nameBytesRead
+                                    );
+                                if (NT_SUCCESS(status) && nameBytesRead > 0)
+                                {
+                                    nameBuffer[nameBytesRead] = 0;
+                                    exportInfos[exportIndex].Name = PhConvertUtf8ToUtf16Ex(nameBuffer, nameBytesRead);
+                                }
+                                break;
+                            }
+                        }
+                    }
+
+                    exportIndex++;
+                }
+
+                ExportList->Exports = exportInfos;
+                ExportList->Count = exportIndex;
+            }
+
+            // Cleanup
+            if (ordinalTable)
+                PhFree(ordinalTable);
+            if (namePointerTable)
+                PhFree(namePointerTable);
+            PhFree(addressTable);
+            PhFree(exportDirectoryBuffer);
+            PhUnloadRemoteMappedImage(&remoteMappedImage);
+            if (resolvedModulePath)
+                PhDereferenceObject(resolvedModulePath);
+            NtClose(processHandle);
+            return STATUS_SUCCESS;
+        }
+    }
+
+    // Step 5: Get exports using file-based mapped image
+    status = PhGetMappedImageExports(&exports, &mappedImage);
+    if (!NT_SUCCESS(status))
+    {
+        PhUnloadMappedImage(&mappedImage);
+        if (resolvedModulePath)
+            PhDereferenceObject(resolvedModulePath);
+        NtClose(processHandle);
+        return status;
+    }
+
+    // Step 6: Allocate export info array
+    exportCapacity = exports.NumberOfEntries;
+    if (exportCapacity == 0)
+    {
+        PhUnloadMappedImage(&mappedImage);
+        if (resolvedModulePath)
+            PhDereferenceObject(resolvedModulePath);
+        NtClose(processHandle);
+        ExportList->Count = 0;
+        return STATUS_SUCCESS;
+    }
+
+    exportInfos = PhAllocate(exportCapacity * sizeof(MCP_MODULE_EXPORT_INFO));
+    if (!exportInfos)
+    {
+        PhUnloadMappedImage(&mappedImage);
+        if (resolvedModulePath)
+            PhDereferenceObject(resolvedModulePath);
+        NtClose(processHandle);
+        return STATUS_NO_MEMORY;
+    }
+    memset(exportInfos, 0, exportCapacity * sizeof(MCP_MODULE_EXPORT_INFO));
+
+    // Step 7: Iterate exports and populate array
+    {
+        ULONG exportIndex = 0;
+
+        for (i = 0; i < exports.NumberOfEntries; i++)
+        {
+            PH_MAPPED_IMAGE_EXPORT_ENTRY entry;
+            PH_MAPPED_IMAGE_EXPORT_FUNCTION function;
+
+            status = PhGetMappedImageExportEntry(&exports, i, &entry);
+            if (!NT_SUCCESS(status))
+                continue;
+
+            exportInfos[exportIndex].Ordinal = entry.Ordinal;
+            if (entry.Name)
+            {
+                exportInfos[exportIndex].Name = PhConvertUtf8ToUtf16(entry.Name);
+            }
+
+            // Get function address and check for forwarding
+            status = PhGetMappedImageExportFunction(&exports, entry.Name, entry.Ordinal, &function);
+            if (NT_SUCCESS(status))
+            {
+                exportInfos[exportIndex].Address = function.Function;
+                if (function.ForwardedName)
+                {
+                    exportInfos[exportIndex].ForwardedName = PhConvertUtf8ToUtf16(function.ForwardedName);
+                }
+            }
+            else
+            {
+                // Fallback: calculate address from RVA
+                if (exports.AddressTable && i < exports.ExportDirectory->NumberOfFunctions)
+                {
+                    ULONG rva = exports.AddressTable[i];
+                    if (rva != 0)
+                    {
+                        exportInfos[exportIndex].Address = PTR_ADD_OFFSET(BaseAddress, rva);
+                    }
+                }
+            }
+
+            exportIndex++;
+        }
+
+        ExportList->Exports = exportInfos;
+        ExportList->Count = exportIndex;
+    }
+
+    // Cleanup
+    PhUnloadMappedImage(&mappedImage);
+    if (resolvedModulePath)
+        PhDereferenceObject(resolvedModulePath);
+    NtClose(processHandle);
+
+    return STATUS_SUCCESS;
+}
+
+// Free function for module export list
+VOID McpFreeModuleExportList(
+    _Inout_ PMCP_MODULE_EXPORT_LIST ExportList
+    )
+{
+    ULONG i;
+
+    if (!ExportList || !ExportList->Exports)
+        return;
+
+    for (i = 0; i < ExportList->Count; i++)
+    {
+        if (ExportList->Exports[i].Name)
+            PhDereferenceObject(ExportList->Exports[i].Name);
+        if (ExportList->Exports[i].ForwardedName)
+            PhDereferenceObject(ExportList->Exports[i].ForwardedName);
+    }
+
+    PhFree(ExportList->Exports);
+    ExportList->Exports = NULL;
+    ExportList->Count = 0;
+}
+
+// Module import query wrapper
+NTSTATUS McpQueryModuleImports(
+    _In_ HANDLE ProcessId,
+    _In_ PVOID BaseAddress,
+    _In_opt_ PPH_STRING ModulePath,
+    _In_ BOOLEAN IncludeDelayImports,
+    _Out_ PMCP_MODULE_IMPORT_LIST ImportList
+    )
+{
+    NTSTATUS status;
+    HANDLE processHandle = NULL;
+    PPH_STRING resolvedModulePath = NULL;
+    PH_MAPPED_IMAGE mappedImage;
+    PH_MAPPED_IMAGE_IMPORTS imports;
+    BOOLEAN useRemoteImage = FALSE;
+    PMCP_MODULE_IMPORT_DLL_INFO importDllInfos = NULL;
+    ULONG importDllCapacity = 0;
+    ULONG i;
+
+    memset(ImportList, 0, sizeof(MCP_MODULE_IMPORT_LIST));
+    memset(&mappedImage, 0, sizeof(mappedImage));
+    memset(&imports, 0, sizeof(imports));
+
+    // Step 1: Open process and resolve module path (same logic as exports)
+    status = PhOpenProcess(
+        &processHandle,
+        PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
+        ProcessId
+        );
+    if (!NT_SUCCESS(status))
+        return status;
+
+    if (!ModulePath)
+    {
+        // Option A: Try to find in module list
+        {
+            MCP_MODULE_LIST moduleList;
+            ULONG j;
+
+            memset(&moduleList, 0, sizeof(moduleList));
+            status = McpListModules(ProcessId, &moduleList);
+            if (NT_SUCCESS(status))
+            {
+                for (j = 0; j < moduleList.Count; j++)
+                {
+                    if (moduleList.Modules[j].BaseAddress == BaseAddress)
+                    {
+                        if (moduleList.Modules[j].FileName)
+                        {
+                            PhReferenceObject(moduleList.Modules[j].FileName);
+                            resolvedModulePath = moduleList.Modules[j].FileName;
+                        }
+                        break;
+                    }
+                }
+                McpFreeModuleList(&moduleList);
+            }
+        }
+
+        // Option B: Use PhGetProcessMappedFileName if still not found
+        if (!resolvedModulePath)
+        {
+            status = PhGetProcessMappedFileName(processHandle, BaseAddress, &resolvedModulePath);
+            if (!NT_SUCCESS(status))
+            {
+                resolvedModulePath = NULL;
+            }
+        }
+    }
+    else
+    {
+        PhReferenceObject(ModulePath);
+        resolvedModulePath = ModulePath;
+    }
+
+    // Step 2: Map module image using file-based approach (remote parsing not yet implemented for imports)
+    if (!resolvedModulePath)
+    {
+        NtClose(processHandle);
+        return STATUS_NOT_SUPPORTED; // Remote import parsing not yet implemented
+    }
+
+    {
+        PH_STRINGREF modulePathRef = resolvedModulePath->sr;
+
+        status = PhLoadMappedImageEx(&modulePathRef, NULL, &mappedImage);
+        if (!NT_SUCCESS(status))
+        {
+            if (resolvedModulePath)
+                PhDereferenceObject(resolvedModulePath);
+            NtClose(processHandle);
+            return status;
+        }
+    }
+
+    // Step 3: Get imports using file-based mapped image
+    imports.Flags = IncludeDelayImports ? PH_MAPPED_IMAGE_DELAY_IMPORTS : 0;
+    status = PhGetMappedImageImports(&imports, &mappedImage);
+    if (!NT_SUCCESS(status))
+    {
+        PhUnloadMappedImage(&mappedImage);
+        if (resolvedModulePath)
+            PhDereferenceObject(resolvedModulePath);
+        NtClose(processHandle);
+        return status;
+    }
+
+    // Step 4: Allocate import DLL info array
+    importDllCapacity = imports.NumberOfDlls;
+    if (importDllCapacity == 0)
+    {
+        PhUnloadMappedImage(&mappedImage);
+        if (resolvedModulePath)
+            PhDereferenceObject(resolvedModulePath);
+        NtClose(processHandle);
+        ImportList->Count = 0;
+        return STATUS_SUCCESS;
+    }
+
+    importDllInfos = PhAllocate(importDllCapacity * sizeof(MCP_MODULE_IMPORT_DLL_INFO));
+    if (!importDllInfos)
+    {
+        PhUnloadMappedImage(&mappedImage);
+        if (resolvedModulePath)
+            PhDereferenceObject(resolvedModulePath);
+        NtClose(processHandle);
+        return STATUS_NO_MEMORY;
+    }
+    memset(importDllInfos, 0, importDllCapacity * sizeof(MCP_MODULE_IMPORT_DLL_INFO));
+
+    // Step 5: Iterate import DLLs
+    for (i = 0; i < imports.NumberOfDlls; i++)
+    {
+        PH_MAPPED_IMAGE_IMPORT_DLL importDll;
+        PMCP_MODULE_IMPORT_DLL_INFO dllInfo = &importDllInfos[i];
+        PMCP_MODULE_IMPORT_ENTRY_INFO entries = NULL;
+        ULONG j;
+
+        status = PhGetMappedImageImportDll(&imports, i, &importDll);
+        if (!NT_SUCCESS(status))
+            continue;
+
+        if (importDll.Name)
+        {
+            dllInfo->DllName = PhConvertUtf8ToUtf16(importDll.Name);
+        }
+
+        // Step 6: Iterate entries for this DLL
+        dllInfo->EntryCount = importDll.NumberOfEntries;
+        if (dllInfo->EntryCount > 0)
+        {
+            entries = PhAllocate(dllInfo->EntryCount * sizeof(MCP_MODULE_IMPORT_ENTRY_INFO));
+            if (entries)
+            {
+                memset(entries, 0, dllInfo->EntryCount * sizeof(MCP_MODULE_IMPORT_ENTRY_INFO));
+
+                for (j = 0; j < importDll.NumberOfEntries; j++)
+                {
+                    PH_MAPPED_IMAGE_IMPORT_ENTRY entry;
+
+                    status = PhGetMappedImageImportEntry(&importDll, j, &entry);
+                    if (NT_SUCCESS(status))
+                    {
+                        if (entry.Name)
+                        {
+                            entries[j].Name = PhConvertUtf8ToUtf16(entry.Name);
+                            entries[j].Hint = entry.NameHint;
+                        }
+                        else
+                        {
+                            entries[j].Ordinal = entry.Ordinal;
+                        }
+                    }
+                }
+
+                dllInfo->Entries = entries;
+            }
+        }
+    }
+
+    ImportList->ImportDlls = importDllInfos;
+    ImportList->Count = imports.NumberOfDlls;
+
+    // Cleanup
+    PhUnloadMappedImage(&mappedImage);
+    if (resolvedModulePath)
+        PhDereferenceObject(resolvedModulePath);
+    NtClose(processHandle);
+
+    return STATUS_SUCCESS;
+}
+
+// Free function for module import list
+VOID McpFreeModuleImportList(
+    _Inout_ PMCP_MODULE_IMPORT_LIST ImportList
+    )
+{
+    ULONG i, j;
+
+    if (!ImportList || !ImportList->ImportDlls)
+        return;
+
+    for (i = 0; i < ImportList->Count; i++)
+    {
+        if (ImportList->ImportDlls[i].DllName)
+            PhDereferenceObject(ImportList->ImportDlls[i].DllName);
+        if (ImportList->ImportDlls[i].Entries)
+        {
+            for (j = 0; j < ImportList->ImportDlls[i].EntryCount; j++)
+            {
+                if (ImportList->ImportDlls[i].Entries[j].Name)
+                    PhDereferenceObject(ImportList->ImportDlls[i].Entries[j].Name);
+            }
+            PhFree(ImportList->ImportDlls[i].Entries);
+        }
+    }
+
+    PhFree(ImportList->ImportDlls);
+    ImportList->ImportDlls = NULL;
+    ImportList->Count = 0;
+}
+
+// Static cache for process event monitoring
+static MCP_PROCESS_EVENT_CACHE McpProcessEventCache = { 0 };
+
+// Stack trace capture wrapper
+NTSTATUS McpCaptureThreadStack(
+    _In_ HANDLE ProcessId,
+    _In_opt_ HANDLE ThreadId,
+    _In_ ULONG MaxFrames,
+    _In_ BOOLEAN IncludeSymbols,
+    _Out_ PMCP_STACK_TRACE_LIST StackTraceList
+    )
+{
+    NTSTATUS status;
+    HANDLE processHandle = NULL;
+    HANDLE tokenHandle = NULL;
+    BOOLEAN hasSeDebugPrivilege = FALSE;
+    BOOLEAN isWow64Process = FALSE;
+    BOOLEAN isWow64Server = FALSE;
+    MCP_THREAD_LIST threadList;
+    PMCP_STACK_TRACE_INFO traces = NULL;
+    ULONG traceCount = 0;
+    ULONG traceCapacity = 0;
+    ULONG i;
+
+    memset(StackTraceList, 0, sizeof(MCP_STACK_TRACE_LIST));
+
+    // Step 1: Check if SeDebugPrivilege is enabled
+    status = PhOpenProcessToken(
+        NtCurrentProcess(),
+        TOKEN_QUERY,
+        &tokenHandle
+        );
+    if (NT_SUCCESS(status))
+    {
+        hasSeDebugPrivilege = PhPrivilegeCheck(tokenHandle, SE_DEBUG_PRIVILEGE);
+        NtClose(tokenHandle);
+    }
+
+    // Step 2: Open process
+    status = PhOpenProcess(
+        &processHandle,
+        PROCESS_QUERY_INFORMATION | PROCESS_SUSPEND_RESUME | PROCESS_VM_READ,
+        ProcessId
+        );
+    if (!NT_SUCCESS(status))
+        return status;
+
+    // Step 3: Detect process bitness
+    status = PhGetProcessIsWow64(processHandle, &isWow64Process);
+    if (!NT_SUCCESS(status))
+    {
+        NtClose(processHandle);
+        return status;
+    }
+
+#ifdef _WIN64
+    isWow64Server = FALSE;
+#else
+    isWow64Server = TRUE;
+#endif
+
+    // Check bitness mismatch: 32-bit server cannot walk 64-bit process
+    if (isWow64Server && !isWow64Process)
+    {
+        NtClose(processHandle);
+        return STATUS_INVALID_PARAMETER; // Bitness mismatch
+    }
+
+    // Step 4: Try KPH first if available
+    {
+        BOOLEAN kphAvailable = FALSE;
+
+        // Check if KPH is available
+        if (KphCommsIsConnected())
+        {
+            kphAvailable = TRUE;
+        }
+
+        if (kphAvailable)
+        {
+            // Use KPH for stack capture (no thread suspension needed)
+            if (ThreadId)
+            {
+                // Single thread
+                HANDLE threadHandle = NULL;
+                PVOID* backTrace = NULL;
+                ULONG capturedFrames = 0;
+
+                status = PhOpenThread(
+                    &threadHandle,
+                    THREAD_QUERY_INFORMATION,
+                    ThreadId
+                    );
+                if (NT_SUCCESS(status))
+                {
+                    backTrace = PhAllocate(MaxFrames * sizeof(PVOID));
+                    if (backTrace)
+                    {
+                        status = KphCaptureStackBackTraceThread(
+                            threadHandle,
+                            0, // FramesToSkip
+                            MaxFrames,
+                            backTrace,
+                            &capturedFrames,
+                            NULL, // BackTraceHash
+                            0 // Flags
+                            );
+
+                        if (NT_SUCCESS(status) && capturedFrames > 0)
+                        {
+                            traceCapacity = 1;
+                            traces = PhAllocate(sizeof(MCP_STACK_TRACE_INFO));
+                            if (traces)
+                            {
+                                PMCP_STACK_FRAME_INFO frames = NULL;
+
+                                frames = PhAllocate(capturedFrames * sizeof(MCP_STACK_FRAME_INFO));
+                                if (frames)
+                                {
+                                    ULONG j;
+
+                                    memset(frames, 0, capturedFrames * sizeof(MCP_STACK_FRAME_INFO));
+
+                                    for (j = 0; j < capturedFrames; j++)
+                                    {
+                                        frames[j].Address = backTrace[j];
+
+                                        // Symbol resolution if requested
+                                        if (IncludeSymbols)
+                                        {
+                                            // TODO: Implement symbol resolution using PhGetSymbolFromAddress
+                                            // For now, just store the address
+                                        }
+                                    }
+
+                                    traces[0].ThreadId = ThreadId;
+                                    traces[0].Frames = frames;
+                                    traces[0].FrameCount = capturedFrames;
+                                    traces[0].ErrorStatus = STATUS_SUCCESS;
+                                    traceCount = 1;
+                                }
+                                else
+                                {
+                                    PhFree(traces);
+                                    traces = NULL;
+                                    status = STATUS_NO_MEMORY;
+                                }
+                            }
+                            else
+                            {
+                                status = STATUS_NO_MEMORY;
+                            }
+                        }
+
+                        PhFree(backTrace);
+                    }
+
+                    NtClose(threadHandle);
+                }
+            }
+            else
+            {
+                // All threads - enumerate and capture for each
+                memset(&threadList, 0, sizeof(threadList));
+                status = McpListThreads(ProcessId, &threadList);
+                if (NT_SUCCESS(status) && threadList.Count > 0)
+                {
+                    traceCapacity = threadList.Count;
+                    traces = PhAllocate(traceCapacity * sizeof(MCP_STACK_TRACE_INFO));
+                    if (traces)
+                    {
+                        memset(traces, 0, traceCapacity * sizeof(MCP_STACK_TRACE_INFO));
+
+                        for (i = 0; i < threadList.Count; i++)
+                        {
+                            HANDLE threadHandle = NULL;
+                            PVOID* backTrace = NULL;
+                            ULONG capturedFrames = 0;
+
+                            status = PhOpenThread(
+                                &threadHandle,
+                                THREAD_QUERY_INFORMATION,
+                                threadList.Threads[i].ThreadId
+                                );
+                            if (NT_SUCCESS(status))
+                            {
+                                backTrace = PhAllocate(MaxFrames * sizeof(PVOID));
+                                if (backTrace)
+                                {
+                                    NTSTATUS captureStatus;
+
+                                    captureStatus = KphCaptureStackBackTraceThread(
+                                        threadHandle,
+                                        0,
+                                        MaxFrames,
+                                        backTrace,
+                                        &capturedFrames,
+                                        NULL,
+                                        0
+                                        );
+
+                                    if (NT_SUCCESS(captureStatus) && capturedFrames > 0)
+                                    {
+                                        PMCP_STACK_FRAME_INFO frames = NULL;
+
+                                        frames = PhAllocate(capturedFrames * sizeof(MCP_STACK_FRAME_INFO));
+                                        if (frames)
+                                        {
+                                            ULONG j;
+
+                                            memset(frames, 0, capturedFrames * sizeof(MCP_STACK_FRAME_INFO));
+
+                                            for (j = 0; j < capturedFrames; j++)
+                                            {
+                                                frames[j].Address = backTrace[j];
+                                            }
+
+                                            traces[traceCount].ThreadId = threadList.Threads[i].ThreadId;
+                                            traces[traceCount].Frames = frames;
+                                            traces[traceCount].FrameCount = capturedFrames;
+                                            traces[traceCount].ErrorStatus = STATUS_SUCCESS;
+                                            traceCount++;
+                                        }
+                                    }
+                                    else
+                                    {
+                                        traces[traceCount].ThreadId = threadList.Threads[i].ThreadId;
+                                        traces[traceCount].ErrorStatus = captureStatus;
+                                        traceCount++;
+                                    }
+
+                                    PhFree(backTrace);
+                                }
+
+                                NtClose(threadHandle);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        status = STATUS_NO_MEMORY;
+                    }
+
+                    McpFreeThreadList(&threadList);
+                }
+            }
+
+            if (NT_SUCCESS(status))
+            {
+                StackTraceList->Traces = traces;
+                StackTraceList->Count = traceCount;
+                NtClose(processHandle);
+                return STATUS_SUCCESS;
+            }
+            // If KPH failed, fall through to user-mode stack walking
+        }
+    }
+
+    // Step 5: Fallback to user-mode stack walking (requires SeDebugPrivilege)
+    if (!hasSeDebugPrivilege)
+    {
+        NtClose(processHandle);
+        return STATUS_PRIVILEGE_NOT_HELD; // Explicit error, don't return empty frames
+    }
+
+    // User-mode stack walking with thread suspension is complex and requires dbghelp.dll
+    // For now, return not implemented (can be enhanced later)
+    NtClose(processHandle);
+    return STATUS_NOT_IMPLEMENTED; // User-mode stack walking not yet implemented
+}
+
+// Free function for stack trace list
+VOID McpFreeStackTraceList(
+    _Inout_ PMCP_STACK_TRACE_LIST StackTraceList
+    )
+{
+    ULONG i, j;
+
+    if (!StackTraceList || !StackTraceList->Traces)
+        return;
+
+    for (i = 0; i < StackTraceList->Count; i++)
+    {
+        if (StackTraceList->Traces[i].Frames)
+        {
+            for (j = 0; j < StackTraceList->Traces[i].FrameCount; j++)
+            {
+                if (StackTraceList->Traces[i].Frames[j].SymbolName)
+                    PhDereferenceObject(StackTraceList->Traces[i].Frames[j].SymbolName);
+                if (StackTraceList->Traces[i].Frames[j].ModuleName)
+                    PhDereferenceObject(StackTraceList->Traces[i].Frames[j].ModuleName);
+            }
+            PhFree(StackTraceList->Traces[i].Frames);
+        }
+    }
+
+    PhFree(StackTraceList->Traces);
+    StackTraceList->Traces = NULL;
+    StackTraceList->Count = 0;
+}
+
+// Process event monitoring wrapper
+NTSTATUS McpMonitorProcessEvents(
+    _In_opt_ PPH_STRING NameFilter,
+    _In_opt_ ULONG SessionFilter,
+    _In_ BOOLEAN HasSessionFilter, // TRUE if SessionFilter was explicitly provided
+    _In_opt_ PPH_STRING* EventTypes,
+    _In_ ULONG EventTypeCount,
+    _In_ ULONG DurationSeconds,
+    _Out_ PMCP_PROCESS_EVENT_LIST EventList
+    )
+{
+    NTSTATUS status;
+    MCP_PROCESS_LIST currentSnapshot;
+    MCP_PROCESS_LIST previousSnapshot;
+    PMCP_PROCESS_EVENT_INFO events = NULL;
+    ULONG eventCapacity = 0;
+    ULONG eventCount = 0;
+    ULONG i, j;
+    BOOLEAN wantCreate = FALSE;
+    BOOLEAN wantExit = FALSE;
+    LARGE_INTEGER startTime;
+    LARGE_INTEGER currentTime;
+    ULONG elapsedSeconds = 0;
+
+    memset(EventList, 0, sizeof(MCP_PROCESS_EVENT_LIST));
+
+    // Parse event types
+    if (EventTypes && EventTypeCount > 0)
+    {
+        for (i = 0; i < EventTypeCount; i++)
+        {
+            if (EventTypes[i])
+            {
+                if (PhEqualStringZ(PhGetString(EventTypes[i]), L"create", TRUE))
+                    wantCreate = TRUE;
+                else if (PhEqualStringZ(PhGetString(EventTypes[i]), L"exit", TRUE))
+                    wantExit = TRUE;
+            }
+        }
+    }
+    else
+    {
+        // Default to both if not specified
+        wantCreate = TRUE;
+        wantExit = TRUE;
+    }
+
+    // Get current snapshot
+    memset(&currentSnapshot, 0, sizeof(currentSnapshot));
+    status = McpListProcesses(&currentSnapshot);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    // Get previous snapshot from cache
+    memset(&previousSnapshot, 0, sizeof(previousSnapshot));
+    if (McpProcessEventCache.Initialized && McpProcessEventCache.PreviousProcessIds)
+    {
+        // Reconstruct previous snapshot from cached PIDs
+        previousSnapshot.Count = McpProcessEventCache.PreviousProcessCount;
+        if (previousSnapshot.Count > 0)
+        {
+            previousSnapshot.Processes = PhAllocate(previousSnapshot.Count * sizeof(MCP_PROCESS_INFO));
+            if (previousSnapshot.Processes)
+            {
+                for (i = 0; i < previousSnapshot.Count; i++)
+                {
+                    // Get process details for cached PID
+                    // Keep the ProcessId even if details fail, so exit events can be detected
+                    previousSnapshot.Processes[i].ProcessId = McpProcessEventCache.PreviousProcessIds[i];
+                    status = McpGetProcessDetails(McpProcessEventCache.PreviousProcessIds[i], FALSE, &previousSnapshot.Processes[i]);
+                    if (!NT_SUCCESS(status))
+                    {
+                        // Process no longer exists or inaccessible - zero everything except ProcessId
+                        // so the exit detection loop can still find it
+                        HANDLE savedPid = previousSnapshot.Processes[i].ProcessId;
+                        memset(&previousSnapshot.Processes[i], 0, sizeof(MCP_PROCESS_INFO));
+                        previousSnapshot.Processes[i].ProcessId = savedPid;
+                    }
+                }
+            }
+        }
+    }
+
+    // Allocate event array
+    // Initialize with at least a small capacity to support dynamic growth in polling loop
+    eventCapacity = currentSnapshot.Count + (previousSnapshot.Count > 0 ? previousSnapshot.Count : 0);
+    if (eventCapacity == 0)
+        eventCapacity = 16; // Minimum capacity for polling loop
+    
+    events = PhAllocate(eventCapacity * sizeof(MCP_PROCESS_EVENT_INFO));
+    if (!events)
+    {
+        McpFreeProcessList(&currentSnapshot);
+        if (previousSnapshot.Processes)
+        {
+            for (i = 0; i < previousSnapshot.Count; i++)
+                McpFreeProcessInfo(&previousSnapshot.Processes[i]);
+            PhFree(previousSnapshot.Processes);
+        }
+        return STATUS_NO_MEMORY;
+    }
+    memset(events, 0, eventCapacity * sizeof(MCP_PROCESS_EVENT_INFO));
+
+    // Compare snapshots to detect create/exit events
+    if (wantCreate)
+    {
+        // Find processes in current but not in previous (create events)
+        for (i = 0; i < currentSnapshot.Count; i++)
+        {
+            BOOLEAN found = FALSE;
+
+            if (previousSnapshot.Processes)
+            {
+                for (j = 0; j < previousSnapshot.Count; j++)
+                {
+                    if (previousSnapshot.Processes[j].ProcessId == currentSnapshot.Processes[i].ProcessId)
+                    {
+                        found = TRUE;
+                        break;
+                    }
+                }
+            }
+
+            if (!found)
+            {
+                // Apply filters
+                BOOLEAN matches = TRUE;
+
+                if (NameFilter && currentSnapshot.Processes[i].ProcessName)
+                {
+                    if (PhFindStringInStringRef(&currentSnapshot.Processes[i].ProcessName->sr, &NameFilter->sr, TRUE) == SIZE_MAX)
+                        matches = FALSE;
+                }
+
+                if (matches && HasSessionFilter)
+                {
+                    if (currentSnapshot.Processes[i].SessionId != SessionFilter)
+                        matches = FALSE;
+                }
+
+                if (matches)
+                {
+                    events[eventCount].EventType = PhCreateString(L"create");
+                    events[eventCount].ProcessId = currentSnapshot.Processes[i].ProcessId;
+                    if (currentSnapshot.Processes[i].ProcessName)
+                    {
+                        PhReferenceObject(currentSnapshot.Processes[i].ProcessName);
+                        events[eventCount].ProcessName = currentSnapshot.Processes[i].ProcessName;
+                    }
+                    events[eventCount].ParentProcessId = currentSnapshot.Processes[i].ParentProcessId;
+                    events[eventCount].CreateTime = currentSnapshot.Processes[i].CreateTime;
+                    eventCount++;
+                }
+            }
+        }
+    }
+
+    if (wantExit && previousSnapshot.Processes)
+    {
+        // Find processes in previous but not in current (exit events)
+        for (i = 0; i < previousSnapshot.Count; i++)
+        {
+            if (previousSnapshot.Processes[i].ProcessId == 0)
+                continue; // Skip invalid entries
+
+            BOOLEAN found = FALSE;
+
+            for (j = 0; j < currentSnapshot.Count; j++)
+            {
+                if (currentSnapshot.Processes[j].ProcessId == previousSnapshot.Processes[i].ProcessId)
+                {
+                    found = TRUE;
+                    break;
+                }
+            }
+
+            if (!found)
+            {
+                // Apply filters
+                BOOLEAN matches = TRUE;
+
+                if (NameFilter && previousSnapshot.Processes[i].ProcessName)
+                {
+                    if (PhFindStringInStringRef(&previousSnapshot.Processes[i].ProcessName->sr, &NameFilter->sr, TRUE) == SIZE_MAX)
+                        matches = FALSE;
+                }
+
+                if (matches && HasSessionFilter)
+                {
+                    if (previousSnapshot.Processes[i].SessionId != SessionFilter)
+                        matches = FALSE;
+                }
+
+                if (matches)
+                {
+                    events[eventCount].EventType = PhCreateString(L"exit");
+                    events[eventCount].ProcessId = previousSnapshot.Processes[i].ProcessId;
+                    if (previousSnapshot.Processes[i].ProcessName)
+                    {
+                        PhReferenceObject(previousSnapshot.Processes[i].ProcessName);
+                        events[eventCount].ProcessName = previousSnapshot.Processes[i].ProcessName;
+                    }
+                    events[eventCount].ParentProcessId = previousSnapshot.Processes[i].ParentProcessId;
+                    events[eventCount].CreateTime = previousSnapshot.Processes[i].CreateTime;
+                    eventCount++;
+                }
+            }
+        }
+    }
+
+    // If duration > 0, enter polling loop
+    if (DurationSeconds > 0)
+    {
+        PhQuerySystemTime(&startTime);
+
+        while (elapsedSeconds < DurationSeconds)
+        {
+            Sleep(1000); // Sleep 1 second
+
+            PhQuerySystemTime(&currentTime);
+            elapsedSeconds = (ULONG)((currentTime.QuadPart - startTime.QuadPart) / 10000000);
+
+            // Get new snapshot
+            {
+                MCP_PROCESS_LIST newSnapshot;
+                ULONG k, l;
+                BOOLEAN found;
+
+                memset(&newSnapshot, 0, sizeof(newSnapshot));
+                status = McpListProcesses(&newSnapshot);
+                if (NT_SUCCESS(status))
+                {
+                    // Compare newSnapshot with currentSnapshot to find new events
+                    // Find processes in newSnapshot but not in currentSnapshot (create events)
+                    if (wantCreate)
+                    {
+                        for (k = 0; k < newSnapshot.Count; k++)
+                        {
+                            found = FALSE;
+                            for (l = 0; l < currentSnapshot.Count; l++)
+                            {
+                                if (currentSnapshot.Processes[l].ProcessId == newSnapshot.Processes[k].ProcessId)
+                                {
+                                    found = TRUE;
+                                    break;
+                                }
+                            }
+
+                            if (!found)
+                            {
+                                // Apply filters
+                                BOOLEAN matches = TRUE;
+
+                                if (NameFilter && newSnapshot.Processes[k].ProcessName)
+                                {
+                                    if (PhFindStringInStringRef(&newSnapshot.Processes[k].ProcessName->sr, &NameFilter->sr, TRUE) == SIZE_MAX)
+                                        matches = FALSE;
+                                }
+
+                                if (matches && HasSessionFilter)
+                                {
+                                    if (newSnapshot.Processes[k].SessionId != SessionFilter)
+                                        matches = FALSE;
+                                }
+
+                                if (matches)
+                                {
+                                    // Grow event array if needed
+                                    if (eventCount >= eventCapacity)
+                                    {
+                                        ULONG newCapacity = eventCapacity * 2;
+                                        if (newCapacity == 0)
+                                            newCapacity = 16;
+                                        events = PhReAllocate(events, newCapacity * sizeof(MCP_PROCESS_EVENT_INFO));
+                                        if (!events)
+                                        {
+                                            McpFreeProcessList(&newSnapshot);
+                                            McpFreeProcessList(&currentSnapshot);
+                                            if (previousSnapshot.Processes)
+                                            {
+                                                for (i = 0; i < previousSnapshot.Count; i++)
+                                                    McpFreeProcessInfo(&previousSnapshot.Processes[i]);
+                                                PhFree(previousSnapshot.Processes);
+                                            }
+                                            return STATUS_NO_MEMORY;
+                                        }
+                                        memset(&events[eventCapacity], 0, (newCapacity - eventCapacity) * sizeof(MCP_PROCESS_EVENT_INFO));
+                                        eventCapacity = newCapacity;
+                                    }
+
+                                    events[eventCount].EventType = PhCreateString(L"create");
+                                    events[eventCount].ProcessId = newSnapshot.Processes[k].ProcessId;
+                                    if (newSnapshot.Processes[k].ProcessName)
+                                    {
+                                        PhReferenceObject(newSnapshot.Processes[k].ProcessName);
+                                        events[eventCount].ProcessName = newSnapshot.Processes[k].ProcessName;
+                                    }
+                                    events[eventCount].ParentProcessId = newSnapshot.Processes[k].ParentProcessId;
+                                    events[eventCount].CreateTime = newSnapshot.Processes[k].CreateTime;
+                                    eventCount++;
+                                }
+                            }
+                        }
+                    }
+
+                    // Find processes in currentSnapshot but not in newSnapshot (exit events)
+                    if (wantExit)
+                    {
+                        for (k = 0; k < currentSnapshot.Count; k++)
+                        {
+                            found = FALSE;
+                            for (l = 0; l < newSnapshot.Count; l++)
+                            {
+                                if (newSnapshot.Processes[l].ProcessId == currentSnapshot.Processes[k].ProcessId)
+                                {
+                                    found = TRUE;
+                                    break;
+                                }
+                            }
+
+                            if (!found)
+                            {
+                                // Apply filters
+                                BOOLEAN matches = TRUE;
+
+                                if (NameFilter && currentSnapshot.Processes[k].ProcessName)
+                                {
+                                    if (PhFindStringInStringRef(&currentSnapshot.Processes[k].ProcessName->sr, &NameFilter->sr, TRUE) == SIZE_MAX)
+                                        matches = FALSE;
+                                }
+
+                                if (matches && HasSessionFilter)
+                                {
+                                    if (currentSnapshot.Processes[k].SessionId != SessionFilter)
+                                        matches = FALSE;
+                                }
+
+                                if (matches)
+                                {
+                                    // Grow event array if needed
+                                    if (eventCount >= eventCapacity)
+                                    {
+                                        ULONG newCapacity = eventCapacity * 2;
+                                        if (newCapacity == 0)
+                                            newCapacity = 16;
+                                        events = PhReAllocate(events, newCapacity * sizeof(MCP_PROCESS_EVENT_INFO));
+                                        if (!events)
+                                        {
+                                            McpFreeProcessList(&newSnapshot);
+                                            McpFreeProcessList(&currentSnapshot);
+                                            if (previousSnapshot.Processes)
+                                            {
+                                                for (i = 0; i < previousSnapshot.Count; i++)
+                                                    McpFreeProcessInfo(&previousSnapshot.Processes[i]);
+                                                PhFree(previousSnapshot.Processes);
+                                            }
+                                            return STATUS_NO_MEMORY;
+                                        }
+                                        memset(&events[eventCapacity], 0, (newCapacity - eventCapacity) * sizeof(MCP_PROCESS_EVENT_INFO));
+                                        eventCapacity = newCapacity;
+                                    }
+
+                                    events[eventCount].EventType = PhCreateString(L"exit");
+                                    events[eventCount].ProcessId = currentSnapshot.Processes[k].ProcessId;
+                                    if (currentSnapshot.Processes[k].ProcessName)
+                                    {
+                                        PhReferenceObject(currentSnapshot.Processes[k].ProcessName);
+                                        events[eventCount].ProcessName = currentSnapshot.Processes[k].ProcessName;
+                                    }
+                                    events[eventCount].ParentProcessId = currentSnapshot.Processes[k].ParentProcessId;
+                                    events[eventCount].CreateTime = currentSnapshot.Processes[k].CreateTime;
+                                    eventCount++;
+                                }
+                            }
+                        }
+                    }
+
+                    // Update currentSnapshot for next iteration
+                    McpFreeProcessList(&currentSnapshot);
+                    currentSnapshot = newSnapshot;
+                }
+            }
+        }
+    }
+
+    // Update cache with current snapshot
+    {
+        HANDLE* cachedPids = NULL;
+
+        if (currentSnapshot.Count > 0)
+        {
+            cachedPids = PhAllocate(currentSnapshot.Count * sizeof(HANDLE));
+            if (cachedPids)
+            {
+                for (i = 0; i < currentSnapshot.Count; i++)
+                {
+                    cachedPids[i] = currentSnapshot.Processes[i].ProcessId;
+                }
+            }
+        }
+
+        // Free old cache
+        if (McpProcessEventCache.PreviousProcessIds)
+            PhFree(McpProcessEventCache.PreviousProcessIds);
+
+        McpProcessEventCache.PreviousProcessIds = cachedPids;
+        McpProcessEventCache.PreviousProcessCount = currentSnapshot.Count;
+        PhQuerySystemTime(&McpProcessEventCache.LastSnapshotTime);
+        McpProcessEventCache.Initialized = TRUE;
+    }
+
+    // Cleanup
+    McpFreeProcessList(&currentSnapshot);
+    if (previousSnapshot.Processes)
+    {
+        for (i = 0; i < previousSnapshot.Count; i++)
+            McpFreeProcessInfo(&previousSnapshot.Processes[i]);
+        PhFree(previousSnapshot.Processes);
+    }
+
+    EventList->Events = events;
+    EventList->Count = eventCount;
+
+    return STATUS_SUCCESS;
+}
+
+// Free function for process event list
+VOID McpFreeProcessEventList(
+    _Inout_ PMCP_PROCESS_EVENT_LIST EventList
+    )
+{
+    ULONG i;
+
+    if (!EventList || !EventList->Events)
+        return;
+
+    for (i = 0; i < EventList->Count; i++)
+    {
+        if (EventList->Events[i].EventType)
+            PhDereferenceObject(EventList->Events[i].EventType);
+        if (EventList->Events[i].ProcessName)
+            PhDereferenceObject(EventList->Events[i].ProcessName);
+    }
+
+    PhFree(EventList->Events);
+    EventList->Events = NULL;
+    EventList->Count = 0;
+}
+
+// Token info dump wrapper
+NTSTATUS McpDumpTokenInfo(
+    _In_ HANDLE ProcessId,
+    _In_ BOOLEAN IncludeGroups,
+    _In_ BOOLEAN IncludePrivileges,
+    _In_ BOOLEAN IncludeAppContainer,
+    _Out_ PMCP_TOKEN_INFO TokenInfo
+    )
+{
+    NTSTATUS status;
+    HANDLE processHandle = NULL;
+    HANDLE tokenHandle = NULL;
+    PH_TOKEN_USER tokenUser;
+    PH_TOKEN_OWNER tokenOwner;
+    PTOKEN_PRIMARY_GROUP tokenPrimaryGroup = NULL;
+    PTOKEN_GROUPS tokenGroups = NULL;
+    PTOKEN_PRIVILEGES tokenPrivileges = NULL;
+    PH_INTEGRITY_LEVEL integrityLevel;
+    PPH_STRINGREF integrityString = NULL;
+    TOKEN_ELEVATION_TYPE elevationType;
+    BOOLEAN isElevated = FALSE;
+    PTOKEN_GROUPS tokenCapabilities = NULL;
+    PMCP_TOKEN_GROUP_INFO groupInfos = NULL;
+    PMCP_TOKEN_PRIVILEGE_INFO privilegeInfos = NULL;
+    PMCP_TOKEN_CAPABILITY_INFO capabilityInfos = NULL;
+    ULONG i;
+
+    memset(TokenInfo, 0, sizeof(MCP_TOKEN_INFO));
+
+    // Step 1: Open process
+    status = PhOpenProcess(
+        &processHandle,
+        PROCESS_QUERY_INFORMATION,
+        ProcessId
+        );
+    if (!NT_SUCCESS(status))
+        return status;
+
+    // Step 2: Open process token
+    status = PhOpenProcessToken(
+        processHandle,
+        TOKEN_QUERY,
+        &tokenHandle
+        );
+    if (!NT_SUCCESS(status))
+    {
+        NtClose(processHandle);
+        return status;
+    }
+
+    // Step 3: Query basic token information (always included)
+    memset(&tokenUser, 0, sizeof(tokenUser));
+    status = PhGetTokenUser(tokenHandle, &tokenUser);
+    if (NT_SUCCESS(status))
+    {
+        TokenInfo->UserSid = PhSidToStringSid(tokenUser.User.Sid);
+        TokenInfo->UserName = PhGetSidFullName(tokenUser.User.Sid, TRUE, NULL);
+    }
+
+    memset(&tokenOwner, 0, sizeof(tokenOwner));
+    status = PhGetTokenOwner(tokenHandle, &tokenOwner);
+    if (NT_SUCCESS(status))
+    {
+        TokenInfo->OwnerSid = PhSidToStringSid(tokenOwner.Owner.Sid);
+        TokenInfo->OwnerName = PhGetSidFullName(tokenOwner.Owner.Sid, TRUE, NULL);
+    }
+
+    status = PhGetTokenPrimaryGroup(tokenHandle, &tokenPrimaryGroup);
+    if (NT_SUCCESS(status) && tokenPrimaryGroup)
+    {
+        TokenInfo->PrimaryGroupSid = PhSidToStringSid(tokenPrimaryGroup->PrimaryGroup);
+        TokenInfo->PrimaryGroupName = PhGetSidFullName(tokenPrimaryGroup->PrimaryGroup, TRUE, NULL);
+        PhFree(tokenPrimaryGroup);
+    }
+
+    status = PhGetTokenIntegrityLevelEx(tokenHandle, &integrityLevel, &integrityString);
+    if (NT_SUCCESS(status))
+    {
+            TokenInfo->IntegrityLevel = integrityLevel;
+        if (integrityString)
+        {
+            TokenInfo->IntegrityLevelString = PhCreateStringEx(integrityString->Buffer, integrityString->Length);
+        }
+    }
+
+    status = PhGetTokenElevationType(tokenHandle, &elevationType);
+    if (NT_SUCCESS(status))
+    {
+        TokenInfo->ElevationType = elevationType;
+    }
+
+    status = PhGetTokenElevation(tokenHandle, &isElevated);
+    if (NT_SUCCESS(status))
+    {
+        TokenInfo->IsElevated = isElevated;
+    }
+
+    // Step 4: Query optional token information (only if flags set)
+    if (IncludeGroups)
+    {
+        status = PhGetTokenGroups(tokenHandle, &tokenGroups);
+        if (NT_SUCCESS(status) && tokenGroups)
+        {
+            TokenInfo->GroupCount = tokenGroups->GroupCount;
+            if (TokenInfo->GroupCount > 0)
+            {
+                groupInfos = PhAllocate(TokenInfo->GroupCount * sizeof(MCP_TOKEN_GROUP_INFO));
+                if (groupInfos)
+                {
+                    for (i = 0; i < tokenGroups->GroupCount; i++)
+                    {
+                        groupInfos[i].Sid = PhSidToStringSid(tokenGroups->Groups[i].Sid);
+                        groupInfos[i].Name = PhGetSidFullName(tokenGroups->Groups[i].Sid, TRUE, NULL);
+                        groupInfos[i].Attributes = tokenGroups->Groups[i].Attributes;
+                    }
+                    TokenInfo->Groups = groupInfos;
+                }
+                else
+                {
+                    // Allocation failed, but continue with partial result
+                    TokenInfo->GroupCount = 0;
+                }
+            }
+            PhFree(tokenGroups);
+        }
+    }
+
+    if (IncludePrivileges)
+    {
+        status = PhGetTokenPrivileges(tokenHandle, &tokenPrivileges);
+        if (NT_SUCCESS(status) && tokenPrivileges)
+        {
+            TokenInfo->PrivilegeCount = tokenPrivileges->PrivilegeCount;
+            if (TokenInfo->PrivilegeCount > 0)
+            {
+                privilegeInfos = PhAllocate(TokenInfo->PrivilegeCount * sizeof(MCP_TOKEN_PRIVILEGE_INFO));
+                if (privilegeInfos)
+                {
+                    for (i = 0; i < tokenPrivileges->PrivilegeCount; i++)
+                    {
+                        PPH_STRING privilegeName = NULL;
+
+                        status = PhLookupPrivilegeName(&tokenPrivileges->Privileges[i].Luid, &privilegeName);
+                        if (NT_SUCCESS(status) && privilegeName)
+                        {
+                            privilegeInfos[i].Name = privilegeName; // Already referenced
+                        }
+                        else
+                        {
+                            // Fallback to LUID string (format as HighPart:LowPart)
+                            WCHAR luidBuffer[64];
+                            swprintf_s(luidBuffer, ARRAYSIZE(luidBuffer), L"%08x:%08x",
+                                tokenPrivileges->Privileges[i].Luid.HighPart,
+                                tokenPrivileges->Privileges[i].Luid.LowPart);
+                            privilegeInfos[i].Name = PhCreateString(luidBuffer);
+                        }
+                        privilegeInfos[i].Attributes = tokenPrivileges->Privileges[i].Attributes;
+                    }
+                    TokenInfo->Privileges = privilegeInfos;
+                }
+                else
+                {
+                    // Allocation failed, but continue with partial result
+                    TokenInfo->PrivilegeCount = 0;
+                }
+            }
+            PhFree(tokenPrivileges);
+        }
+    }
+
+    if (IncludeAppContainer)
+    {
+        // Check Windows version (Windows 8+)
+        if (WindowsVersion >= WINDOWS_8)
+        {
+            PH_TOKEN_APPCONTAINER appContainer;
+
+            status = PhGetTokenAppContainerSid(tokenHandle, &appContainer);
+            if (NT_SUCCESS(status) && appContainer.AppContainer.Sid)
+            {
+                TokenInfo->AppContainerSid = PhSidToStringSid(appContainer.AppContainer.Sid);
+            }
+
+            status = PhQueryTokenVariableSize(tokenHandle, TokenCapabilities, (PVOID*)&tokenCapabilities);
+            if (NT_SUCCESS(status) && tokenCapabilities)
+            {
+                TokenInfo->CapabilityCount = tokenCapabilities->GroupCount;
+                if (TokenInfo->CapabilityCount > 0)
+                {
+                    capabilityInfos = PhAllocate(TokenInfo->CapabilityCount * sizeof(MCP_TOKEN_CAPABILITY_INFO));
+                    if (capabilityInfos)
+                    {
+                        for (i = 0; i < tokenCapabilities->GroupCount; i++)
+                        {
+                            capabilityInfos[i].Sid = PhSidToStringSid(tokenCapabilities->Groups[i].Sid);
+                            capabilityInfos[i].Attributes = tokenCapabilities->Groups[i].Attributes;
+                        }
+                        TokenInfo->Capabilities = capabilityInfos;
+                    }
+                    else
+                    {
+                        TokenInfo->CapabilityCount = 0;
+                    }
+                }
+                PhFree(tokenCapabilities);
+            }
+        }
+        // On Windows 7 or earlier, AppContainer fields remain NULL (graceful degradation)
+    }
+
+    // Cleanup
+    NtClose(tokenHandle);
+    NtClose(processHandle);
+
+    return STATUS_SUCCESS;
+}
+
+// Free function for token info
+VOID McpFreeTokenInfo(
+    _Inout_ PMCP_TOKEN_INFO TokenInfo
+    )
+{
+    ULONG i;
+
+    if (!TokenInfo)
+        return;
+
+    if (TokenInfo->UserSid)
+        PhDereferenceObject(TokenInfo->UserSid);
+    if (TokenInfo->UserName)
+        PhDereferenceObject(TokenInfo->UserName);
+    if (TokenInfo->OwnerSid)
+        PhDereferenceObject(TokenInfo->OwnerSid);
+    if (TokenInfo->OwnerName)
+        PhDereferenceObject(TokenInfo->OwnerName);
+    if (TokenInfo->PrimaryGroupSid)
+        PhDereferenceObject(TokenInfo->PrimaryGroupSid);
+    if (TokenInfo->PrimaryGroupName)
+        PhDereferenceObject(TokenInfo->PrimaryGroupName);
+    if (TokenInfo->IntegrityLevelString)
+        PhDereferenceObject(TokenInfo->IntegrityLevelString);
+
+    if (TokenInfo->Groups)
+    {
+        for (i = 0; i < TokenInfo->GroupCount; i++)
+        {
+            if (TokenInfo->Groups[i].Sid)
+                PhDereferenceObject(TokenInfo->Groups[i].Sid);
+            if (TokenInfo->Groups[i].Name)
+                PhDereferenceObject(TokenInfo->Groups[i].Name);
+        }
+        PhFree(TokenInfo->Groups);
+    }
+
+    if (TokenInfo->Privileges)
+    {
+        for (i = 0; i < TokenInfo->PrivilegeCount; i++)
+        {
+            if (TokenInfo->Privileges[i].Name)
+                PhDereferenceObject(TokenInfo->Privileges[i].Name);
+        }
+        PhFree(TokenInfo->Privileges);
+    }
+
+    if (TokenInfo->AppContainerSid)
+        PhDereferenceObject(TokenInfo->AppContainerSid);
+
+    if (TokenInfo->Capabilities)
+    {
+        for (i = 0; i < TokenInfo->CapabilityCount; i++)
+        {
+            if (TokenInfo->Capabilities[i].Sid)
+                PhDereferenceObject(TokenInfo->Capabilities[i].Sid);
+        }
+        PhFree(TokenInfo->Capabilities);
+    }
+
+    memset(TokenInfo, 0, sizeof(MCP_TOKEN_INFO));
 }
 

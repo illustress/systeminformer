@@ -1122,3 +1122,618 @@ PVOID McpSerializeModuleSearchResult(
     return jsonArray;
 }
 
+// Serialize module export list
+PVOID McpSerializeModuleExportList(
+    _In_ PMCP_MODULE_EXPORT_LIST ExportList
+    )
+{
+    PVOID jsonArray;
+    ULONG i;
+
+    if (!ExportList)
+        return NULL;
+
+    jsonArray = PhCreateJsonArray();
+    if (!jsonArray)
+        return NULL;
+
+    for (i = 0; i < ExportList->Count; i++)
+    {
+        PVOID exportJson;
+        PMCP_MODULE_EXPORT_INFO exportInfo = &ExportList->Exports[i];
+        PPH_STRING addressString = NULL;
+
+        exportJson = PhCreateJsonObject();
+        if (!exportJson)
+        {
+            PhFreeJsonObject(jsonArray);
+            return NULL;
+        }
+
+        PhAddJsonObjectUInt64(exportJson, "ordinal", exportInfo->Ordinal);
+
+        if (exportInfo->Name)
+        {
+            if (!McpAddUtf16JsonField(exportJson, "name", exportInfo->Name))
+            {
+                PhDereferenceObject(exportJson);
+                PhFreeJsonObject(jsonArray);
+                return NULL;
+            }
+        }
+        else
+        {
+            PhAddJsonObject(exportJson, "name", NULL);
+        }
+
+        addressString = McpFormatPointer(exportInfo->Address);
+        if (addressString)
+        {
+            if (!McpAddUtf16JsonField(exportJson, "address", addressString))
+            {
+                PhDereferenceObject(addressString);
+                PhFreeJsonObject(exportJson);
+                PhFreeJsonObject(jsonArray);
+                return NULL;
+            }
+            PhDereferenceObject(addressString);
+        }
+        else
+        {
+            PhAddJsonObject(exportJson, "address", "");
+        }
+
+        if (exportInfo->ForwardedName)
+        {
+            if (!McpAddUtf16JsonField(exportJson, "forwardedName", exportInfo->ForwardedName))
+            {
+                PhDereferenceObject(exportJson);
+                PhFreeJsonObject(jsonArray);
+                return NULL;
+            }
+        }
+        else
+        {
+            PhAddJsonObject(exportJson, "forwardedName", NULL);
+        }
+
+        PhAddJsonArrayObject(jsonArray, exportJson);
+    }
+
+    return jsonArray;
+}
+
+// Serialize module import list
+PVOID McpSerializeModuleImportList(
+    _In_ PMCP_MODULE_IMPORT_LIST ImportList
+    )
+{
+    PVOID jsonObject;
+    PVOID jsonArray;
+    ULONG i;
+
+    if (!ImportList)
+        return NULL;
+
+    jsonObject = PhCreateJsonObject();
+    if (!jsonObject)
+        return NULL;
+
+    jsonArray = PhCreateJsonArray();
+    if (!jsonArray)
+    {
+        PhFreeJsonObject(jsonObject);
+        return NULL;
+    }
+
+    for (i = 0; i < ImportList->Count; i++)
+    {
+        PVOID dllJson;
+        PMCP_MODULE_IMPORT_DLL_INFO dllInfo = &ImportList->ImportDlls[i];
+        PVOID entriesArray;
+        ULONG j;
+
+        dllJson = PhCreateJsonObject();
+        if (!dllJson)
+        {
+            PhFreeJsonObject(jsonArray);
+            return NULL;
+        }
+
+        if (dllInfo->DllName)
+        {
+            if (!McpAddUtf16JsonField(dllJson, "dllName", dllInfo->DllName))
+            {
+                PhDereferenceObject(dllJson);
+                PhFreeJsonObject(jsonArray);
+                PhFreeJsonObject(jsonObject);
+                return NULL;
+            }
+        }
+        else
+        {
+            PhAddJsonObject(dllJson, "dllName", "");
+        }
+
+        entriesArray = PhCreateJsonArray();
+        if (entriesArray)
+        {
+            for (j = 0; j < dllInfo->EntryCount; j++)
+            {
+                PVOID entryJson;
+                PMCP_MODULE_IMPORT_ENTRY_INFO entry = &dllInfo->Entries[j];
+
+                entryJson = PhCreateJsonObject();
+                if (entryJson)
+                {
+                    if (entry->Name)
+                    {
+                        if (!McpAddUtf16JsonField(entryJson, "name", entry->Name))
+                        {
+                            PhDereferenceObject(entryJson);
+                            PhFreeJsonObject(entriesArray);
+                            PhFreeJsonObject(dllJson);
+                            PhFreeJsonObject(jsonArray);
+                            PhFreeJsonObject(jsonObject);
+                            return NULL;
+                        }
+                    }
+                    else
+                    {
+                        PhAddJsonObject(entryJson, "name", NULL);
+                    }
+
+                    PhAddJsonObjectUInt64(entryJson, "ordinal", entry->Ordinal);
+                    PhAddJsonObjectUInt64(entryJson, "hint", entry->Hint);
+
+                    PhAddJsonArrayObject(entriesArray, entryJson);
+                }
+            }
+        }
+
+        PhAddJsonObjectValue(dllJson, "entries", entriesArray);
+        PhAddJsonArrayObject(jsonArray, dllJson);
+    }
+
+    PhAddJsonObjectValue(jsonObject, "importDlls", jsonArray);
+    return jsonObject;
+}
+
+// Serialize stack trace list
+PVOID McpSerializeStackTraceList(
+    _In_ PMCP_STACK_TRACE_LIST StackTraceList
+    )
+{
+    PVOID jsonObject;
+    PVOID jsonArray;
+    ULONG i;
+
+    if (!StackTraceList)
+        return NULL;
+
+    jsonObject = PhCreateJsonObject();
+    if (!jsonObject)
+        return NULL;
+
+    jsonArray = PhCreateJsonArray();
+    if (!jsonArray)
+    {
+        PhFreeJsonObject(jsonObject);
+        return NULL;
+    }
+
+    for (i = 0; i < StackTraceList->Count; i++)
+    {
+        PVOID traceJson;
+        PMCP_STACK_TRACE_INFO trace = &StackTraceList->Traces[i];
+        PVOID framesArray;
+        ULONG j;
+
+        traceJson = PhCreateJsonObject();
+        if (!traceJson)
+        {
+            PhFreeJsonObject(jsonArray);
+            return NULL;
+        }
+
+        PhAddJsonObjectUInt64(traceJson, "threadId", HandleToUlong(trace->ThreadId));
+        PhAddJsonObjectUInt64(traceJson, "frameCount", trace->FrameCount);
+        PhAddJsonObjectUInt64(traceJson, "errorStatus", trace->ErrorStatus);
+
+        framesArray = PhCreateJsonArray();
+        if (framesArray && trace->Frames)
+        {
+            for (j = 0; j < trace->FrameCount; j++)
+            {
+                PVOID frameJson;
+                PMCP_STACK_FRAME_INFO frame = &trace->Frames[j];
+                PPH_STRING addressString = NULL;
+
+                frameJson = PhCreateJsonObject();
+                if (frameJson)
+                {
+                    addressString = McpFormatPointer(frame->Address);
+                    if (addressString)
+                    {
+                        if (!McpAddUtf16JsonField(frameJson, "address", addressString))
+                        {
+                            PhDereferenceObject(addressString);
+                            PhFreeJsonObject(frameJson);
+                            PhFreeJsonObject(framesArray);
+                            PhFreeJsonObject(traceJson);
+                            PhFreeJsonObject(jsonArray);
+                            return NULL;
+                        }
+                        PhDereferenceObject(addressString);
+                    }
+                    else
+                    {
+                        PhAddJsonObject(frameJson, "address", "");
+                    }
+
+                    if (frame->SymbolName)
+                    {
+                        if (!McpAddUtf16JsonField(frameJson, "symbolName", frame->SymbolName))
+                        {
+                            PhDereferenceObject(frameJson);
+                            PhFreeJsonObject(framesArray);
+                            PhFreeJsonObject(traceJson);
+                            PhFreeJsonObject(jsonArray);
+                            PhFreeJsonObject(jsonObject);
+                            return NULL;
+                        }
+                    }
+                    else
+                    {
+                        PhAddJsonObject(frameJson, "symbolName", NULL);
+                    }
+
+                    if (frame->ModuleName)
+                    {
+                        if (!McpAddUtf16JsonField(frameJson, "moduleName", frame->ModuleName))
+                        {
+                            PhDereferenceObject(frameJson);
+                            PhFreeJsonObject(framesArray);
+                            PhFreeJsonObject(traceJson);
+                            PhFreeJsonObject(jsonArray);
+                            PhFreeJsonObject(jsonObject);
+                            return NULL;
+                        }
+                    }
+                    else
+                    {
+                        PhAddJsonObject(frameJson, "moduleName", NULL);
+                    }
+
+                    PhAddJsonObjectUInt64(frameJson, "offset", frame->Offset);
+
+                    PhAddJsonArrayObject(framesArray, frameJson);
+                }
+            }
+        }
+
+        PhAddJsonObjectValue(traceJson, "frames", framesArray);
+        PhAddJsonArrayObject(jsonArray, traceJson);
+    }
+
+    PhAddJsonObjectValue(jsonObject, "traces", jsonArray);
+    return jsonObject;
+}
+
+// Serialize process event list
+PVOID McpSerializeProcessEventList(
+    _In_ PMCP_PROCESS_EVENT_LIST EventList
+    )
+{
+    PVOID jsonObject;
+    PVOID jsonArray;
+    ULONG i;
+
+    if (!EventList)
+        return NULL;
+
+    jsonObject = PhCreateJsonObject();
+    if (!jsonObject)
+        return NULL;
+
+    jsonArray = PhCreateJsonArray();
+    if (!jsonArray)
+    {
+        PhFreeJsonObject(jsonObject);
+        return NULL;
+    }
+
+    for (i = 0; i < EventList->Count; i++)
+    {
+        PVOID eventJson;
+        PMCP_PROCESS_EVENT_INFO event = &EventList->Events[i];
+
+        eventJson = PhCreateJsonObject();
+        if (!eventJson)
+        {
+            PhFreeJsonObject(jsonArray);
+            return NULL;
+        }
+
+        if (event->EventType)
+        {
+            if (!McpAddUtf16JsonField(eventJson, "eventType", event->EventType))
+            {
+                PhDereferenceObject(eventJson);
+                PhFreeJsonObject(jsonArray);
+                PhFreeJsonObject(jsonObject);
+                return NULL;
+            }
+        }
+        else
+        {
+            PhAddJsonObject(eventJson, "eventType", "");
+        }
+
+        PhAddJsonObjectUInt64(eventJson, "processId", HandleToUlong(event->ProcessId));
+
+        if (event->ProcessName)
+        {
+            if (!McpAddUtf16JsonField(eventJson, "processName", event->ProcessName))
+            {
+                PhDereferenceObject(eventJson);
+                PhFreeJsonObject(jsonArray);
+                PhFreeJsonObject(jsonObject);
+                return NULL;
+            }
+        }
+        else
+        {
+            PhAddJsonObject(eventJson, "processName", "");
+        }
+
+        PhAddJsonObjectUInt64(eventJson, "parentProcessId", HandleToUlong(event->ParentProcessId));
+        PhAddJsonObjectUInt64(eventJson, "createTime", event->CreateTime.QuadPart);
+
+        PhAddJsonArrayObject(jsonArray, eventJson);
+    }
+
+    PhAddJsonObjectValue(jsonObject, "events", jsonArray);
+    return jsonObject;
+}
+
+// Serialize token info
+PVOID McpSerializeTokenInfo(
+    _In_ PMCP_TOKEN_INFO TokenInfo
+    )
+{
+    PVOID jsonObject;
+    ULONG i;
+
+    if (!TokenInfo)
+        return NULL;
+
+    jsonObject = PhCreateJsonObject();
+    if (!jsonObject)
+        return NULL;
+
+    if (TokenInfo->UserSid)
+    {
+        if (!McpAddUtf16JsonField(jsonObject, "userSid", TokenInfo->UserSid))
+        {
+            PhFreeJsonObject(jsonObject);
+            return NULL;
+        }
+    }
+    else
+        PhAddJsonObject(jsonObject, "userSid", "");
+
+    if (TokenInfo->UserName)
+    {
+        if (!McpAddUtf16JsonField(jsonObject, "userName", TokenInfo->UserName))
+        {
+            PhFreeJsonObject(jsonObject);
+            return NULL;
+        }
+    }
+    else
+        PhAddJsonObject(jsonObject, "userName", NULL);
+
+    if (TokenInfo->OwnerSid)
+    {
+        if (!McpAddUtf16JsonField(jsonObject, "ownerSid", TokenInfo->OwnerSid))
+        {
+            PhFreeJsonObject(jsonObject);
+            return NULL;
+        }
+    }
+    else
+        PhAddJsonObject(jsonObject, "ownerSid", "");
+
+    if (TokenInfo->OwnerName)
+    {
+        if (!McpAddUtf16JsonField(jsonObject, "ownerName", TokenInfo->OwnerName))
+        {
+            PhFreeJsonObject(jsonObject);
+            return NULL;
+        }
+    }
+    else
+        PhAddJsonObject(jsonObject, "ownerName", NULL);
+
+    if (TokenInfo->PrimaryGroupSid)
+    {
+        if (!McpAddUtf16JsonField(jsonObject, "primaryGroupSid", TokenInfo->PrimaryGroupSid))
+        {
+            PhFreeJsonObject(jsonObject);
+            return NULL;
+        }
+    }
+    else
+        PhAddJsonObject(jsonObject, "primaryGroupSid", "");
+
+    if (TokenInfo->PrimaryGroupName)
+    {
+        if (!McpAddUtf16JsonField(jsonObject, "primaryGroupName", TokenInfo->PrimaryGroupName))
+        {
+            PhFreeJsonObject(jsonObject);
+            return NULL;
+        }
+    }
+    else
+        PhAddJsonObject(jsonObject, "primaryGroupName", NULL);
+
+    if (TokenInfo->Groups)
+    {
+        PVOID groupsArray = PhCreateJsonArray();
+        if (groupsArray)
+        {
+            for (i = 0; i < TokenInfo->GroupCount; i++)
+            {
+                PVOID groupJson = PhCreateJsonObject();
+                if (groupJson)
+                {
+                    if (TokenInfo->Groups[i].Sid)
+                    {
+                        if (!McpAddUtf16JsonField(groupJson, "sid", TokenInfo->Groups[i].Sid))
+                        {
+                            PhDereferenceObject(groupJson);
+                            PhFreeJsonObject(groupsArray);
+                            PhFreeJsonObject(jsonObject);
+                            return NULL;
+                        }
+                    }
+                    else
+                    {
+                        PhAddJsonObject(groupJson, "sid", "");
+                    }
+
+                    if (TokenInfo->Groups[i].Name)
+                    {
+                        if (!McpAddUtf16JsonField(groupJson, "name", TokenInfo->Groups[i].Name))
+                        {
+                            PhDereferenceObject(groupJson);
+                            PhFreeJsonObject(groupsArray);
+                            PhFreeJsonObject(jsonObject);
+                            return NULL;
+                        }
+                    }
+                    else
+                    {
+                        PhAddJsonObject(groupJson, "name", NULL);
+                    }
+
+                    PhAddJsonObjectUInt64(groupJson, "attributes", TokenInfo->Groups[i].Attributes);
+
+                    PhAddJsonArrayObject(groupsArray, groupJson);
+                }
+            }
+        }
+        PhAddJsonObjectValue(jsonObject, "groups", groupsArray);
+    }
+    else
+    {
+        PhAddJsonObject(jsonObject, "groups", NULL);
+    }
+
+    if (TokenInfo->Privileges)
+    {
+        PVOID privilegesArray = PhCreateJsonArray();
+        if (privilegesArray)
+        {
+            for (i = 0; i < TokenInfo->PrivilegeCount; i++)
+            {
+                PVOID privilegeJson = PhCreateJsonObject();
+                if (privilegeJson)
+                {
+                    if (TokenInfo->Privileges[i].Name)
+                    {
+                        if (!McpAddUtf16JsonField(privilegeJson, "name", TokenInfo->Privileges[i].Name))
+                        {
+                            PhDereferenceObject(privilegeJson);
+                            PhFreeJsonObject(privilegesArray);
+                            PhFreeJsonObject(jsonObject);
+                            return NULL;
+                        }
+                    }
+                    else
+                    {
+                        PhAddJsonObject(privilegeJson, "name", "");
+                    }
+
+                    PhAddJsonObjectUInt64(privilegeJson, "attributes", TokenInfo->Privileges[i].Attributes);
+
+                    PhAddJsonArrayObject(privilegesArray, privilegeJson);
+                }
+            }
+        }
+        PhAddJsonObjectValue(jsonObject, "privileges", privilegesArray);
+    }
+    else
+    {
+        PhAddJsonObject(jsonObject, "privileges", NULL);
+    }
+
+    PhAddJsonObjectUInt64(jsonObject, "integrityLevel", TokenInfo->IntegrityLevel.Level);
+
+    if (TokenInfo->IntegrityLevelString)
+    {
+        if (!McpAddUtf16JsonField(jsonObject, "integrityLevelString", TokenInfo->IntegrityLevelString))
+        {
+            PhFreeJsonObject(jsonObject);
+            return NULL;
+        }
+    }
+    else
+        PhAddJsonObject(jsonObject, "integrityLevelString", "");
+
+    PhAddJsonObjectUInt64(jsonObject, "elevationType", TokenInfo->ElevationType);
+    PhAddJsonObjectInt64(jsonObject, "isElevated", TokenInfo->IsElevated ? 1 : 0);
+
+    if (TokenInfo->AppContainerSid)
+    {
+        if (!McpAddUtf16JsonField(jsonObject, "appContainerSid", TokenInfo->AppContainerSid))
+        {
+            PhFreeJsonObject(jsonObject);
+            return NULL;
+        }
+    }
+    else
+        PhAddJsonObject(jsonObject, "appContainerSid", NULL);
+
+    if (TokenInfo->Capabilities)
+    {
+        PVOID capabilitiesArray = PhCreateJsonArray();
+        if (capabilitiesArray)
+        {
+            for (i = 0; i < TokenInfo->CapabilityCount; i++)
+            {
+                PVOID capabilityJson = PhCreateJsonObject();
+                if (capabilityJson)
+                {
+                    if (TokenInfo->Capabilities[i].Sid)
+                    {
+                        if (!McpAddUtf16JsonField(capabilityJson, "sid", TokenInfo->Capabilities[i].Sid))
+                        {
+                            PhDereferenceObject(capabilityJson);
+                            PhFreeJsonObject(capabilitiesArray);
+                            PhFreeJsonObject(jsonObject);
+                            return NULL;
+                        }
+                    }
+                    else
+                    {
+                        PhAddJsonObject(capabilityJson, "sid", "");
+                    }
+
+                    PhAddJsonObjectUInt64(capabilityJson, "attributes", TokenInfo->Capabilities[i].Attributes);
+
+                    PhAddJsonArrayObject(capabilitiesArray, capabilityJson);
+                }
+            }
+        }
+        PhAddJsonObjectValue(jsonObject, "capabilities", capabilitiesArray);
+    }
+    else
+    {
+        PhAddJsonObject(jsonObject, "capabilities", NULL);
+    }
+
+    return jsonObject;
+}
+

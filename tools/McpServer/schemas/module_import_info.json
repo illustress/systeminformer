@@ -1,0 +1,46 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "title": "Module Import Information",
+  "description": "Information about module imports",
+  "properties": {
+    "importDlls": {
+      "type": "array",
+      "description": "Array of imported DLLs",
+      "items": {
+        "type": "object",
+        "properties": {
+          "dllName": {
+            "type": "string",
+            "description": "Name of the imported DLL"
+          },
+          "entries": {
+            "type": "array",
+            "description": "Array of imported functions/ordinals",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": ["string", "null"],
+                  "description": "Imported function name, or null if imported by ordinal only"
+                },
+                "ordinal": {
+                  "type": "integer",
+                  "description": "Import ordinal (valid if name is null)"
+                },
+                "hint": {
+                  "type": "integer",
+                  "description": "Name hint if available"
+                }
+              },
+              "required": ["ordinal"]
+            }
+          }
+        },
+        "required": ["dllName", "entries"]
+      }
+    }
+  },
+  "required": ["importDlls"]
+}
+

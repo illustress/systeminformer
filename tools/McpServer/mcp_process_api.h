@@ -393,5 +393,193 @@ VOID McpFreeModuleSearchResult(
     _Inout_ PMCP_MODULE_SEARCH_RESULT SearchResult
     );
 
+// Module export information structures (for query_module_exports)
+typedef struct _MCP_MODULE_EXPORT_INFO
+{
+    USHORT Ordinal;
+    PPH_STRING Name; // NULL if exported by ordinal only
+    PVOID Address;
+    PPH_STRING ForwardedName; // NULL if not forwarded
+} MCP_MODULE_EXPORT_INFO, *PMCP_MODULE_EXPORT_INFO;
+
+typedef struct _MCP_MODULE_EXPORT_LIST
+{
+    PMCP_MODULE_EXPORT_INFO Exports;
+    ULONG Count;
+} MCP_MODULE_EXPORT_LIST, *PMCP_MODULE_EXPORT_LIST;
+
+// Module import information structures (for query_module_imports)
+typedef struct _MCP_MODULE_IMPORT_ENTRY_INFO
+{
+    PPH_STRING Name; // NULL if imported by ordinal only
+    USHORT Ordinal; // Valid if Name is NULL
+    USHORT Hint; // Name hint if available
+} MCP_MODULE_IMPORT_ENTRY_INFO, *PMCP_MODULE_IMPORT_ENTRY_INFO;
+
+typedef struct _MCP_MODULE_IMPORT_DLL_INFO
+{
+    PPH_STRING DllName;
+    PMCP_MODULE_IMPORT_ENTRY_INFO Entries;
+    ULONG EntryCount;
+} MCP_MODULE_IMPORT_DLL_INFO, *PMCP_MODULE_IMPORT_DLL_INFO;
+
+typedef struct _MCP_MODULE_IMPORT_LIST
+{
+    PMCP_MODULE_IMPORT_DLL_INFO ImportDlls;
+    ULONG Count;
+} MCP_MODULE_IMPORT_LIST, *PMCP_MODULE_IMPORT_LIST;
+
+// Stack trace information structures (for capture_thread_stack)
+typedef struct _MCP_STACK_FRAME_INFO
+{
+    PVOID Address;
+    PPH_STRING SymbolName; // NULL if not resolved
+    PPH_STRING ModuleName; // NULL if not resolved
+    ULONGLONG Offset; // Offset from symbol base
+} MCP_STACK_FRAME_INFO, *PMCP_STACK_FRAME_INFO;
+
+typedef struct _MCP_STACK_TRACE_INFO
+{
+    HANDLE ThreadId;
+    PMCP_STACK_FRAME_INFO Frames;
+    ULONG FrameCount;
+    NTSTATUS ErrorStatus; // STATUS_SUCCESS if capture succeeded
+} MCP_STACK_TRACE_INFO, *PMCP_STACK_TRACE_INFO;
+
+typedef struct _MCP_STACK_TRACE_LIST
+{
+    PMCP_STACK_TRACE_INFO Traces;
+    ULONG Count;
+} MCP_STACK_TRACE_LIST, *PMCP_STACK_TRACE_LIST;
+
+// Process event information structures (for monitor_process_events)
+typedef struct _MCP_PROCESS_EVENT_INFO
+{
+    PPH_STRING EventType; // "create" or "exit"
+    HANDLE ProcessId;
+    PPH_STRING ProcessName;
+    HANDLE ParentProcessId;
+    LARGE_INTEGER CreateTime;
+} MCP_PROCESS_EVENT_INFO, *PMCP_PROCESS_EVENT_INFO;
+
+typedef struct _MCP_PROCESS_EVENT_LIST
+{
+    PMCP_PROCESS_EVENT_INFO Events;
+    ULONG Count;
+} MCP_PROCESS_EVENT_LIST, *PMCP_PROCESS_EVENT_LIST;
+
+// Process event cache for state management
+typedef struct _MCP_PROCESS_EVENT_CACHE
+{
+    HANDLE* PreviousProcessIds;
+    ULONG PreviousProcessCount;
+    LARGE_INTEGER LastSnapshotTime;
+    BOOLEAN Initialized;
+} MCP_PROCESS_EVENT_CACHE, *PMCP_PROCESS_EVENT_CACHE;
+
+// Token information structures (for dump_token_info)
+typedef struct _MCP_TOKEN_GROUP_INFO
+{
+    PPH_STRING Sid;
+    PPH_STRING Name; // Optional, may be NULL
+    ULONG Attributes;
+} MCP_TOKEN_GROUP_INFO, *PMCP_TOKEN_GROUP_INFO;
+
+typedef struct _MCP_TOKEN_PRIVILEGE_INFO
+{
+    PPH_STRING Name;
+    ULONG Attributes; // SE_PRIVILEGE_ENABLED, etc.
+} MCP_TOKEN_PRIVILEGE_INFO, *PMCP_TOKEN_PRIVILEGE_INFO;
+
+typedef struct _MCP_TOKEN_CAPABILITY_INFO
+{
+    PPH_STRING Sid;
+    ULONG Attributes;
+} MCP_TOKEN_CAPABILITY_INFO, *PMCP_TOKEN_CAPABILITY_INFO;
+
+typedef struct _MCP_TOKEN_INFO
+{
+    PPH_STRING UserSid;
+    PPH_STRING UserName;
+    PPH_STRING OwnerSid;
+    PPH_STRING OwnerName;
+    PPH_STRING PrimaryGroupSid;
+    PPH_STRING PrimaryGroupName;
+    PMCP_TOKEN_GROUP_INFO Groups; // NULL if includeGroups is false
+    ULONG GroupCount;
+    PMCP_TOKEN_PRIVILEGE_INFO Privileges; // NULL if includePrivileges is false
+    ULONG PrivilegeCount;
+    PH_INTEGRITY_LEVEL IntegrityLevel;
+    PPH_STRING IntegrityLevelString;
+    TOKEN_ELEVATION_TYPE ElevationType;
+    BOOLEAN IsElevated;
+    PPH_STRING AppContainerSid; // NULL if not AppContainer or Windows < 8
+    PMCP_TOKEN_CAPABILITY_INFO Capabilities; // NULL if not AppContainer or Windows < 8
+    ULONG CapabilityCount;
+} MCP_TOKEN_INFO, *PMCP_TOKEN_INFO;
+
+// API functions for new tools
+NTSTATUS McpQueryModuleExports(
+    _In_ HANDLE ProcessId,
+    _In_ PVOID BaseAddress,
+    _In_opt_ PPH_STRING ModulePath,
+    _Out_ PMCP_MODULE_EXPORT_LIST ExportList
+    );
+
+NTSTATUS McpQueryModuleImports(
+    _In_ HANDLE ProcessId,
+    _In_ PVOID BaseAddress,
+    _In_opt_ PPH_STRING ModulePath,
+    _In_ BOOLEAN IncludeDelayImports,
+    _Out_ PMCP_MODULE_IMPORT_LIST ImportList
+    );
+
+NTSTATUS McpCaptureThreadStack(
+    _In_ HANDLE ProcessId,
+    _In_opt_ HANDLE ThreadId,
+    _In_ ULONG MaxFrames,
+    _In_ BOOLEAN IncludeSymbols,
+    _Out_ PMCP_STACK_TRACE_LIST StackTraceList
+    );
+
+NTSTATUS McpMonitorProcessEvents(
+    _In_opt_ PPH_STRING NameFilter,
+    _In_opt_ ULONG SessionFilter,
+    _In_ BOOLEAN HasSessionFilter, // TRUE if SessionFilter was explicitly provided
+    _In_opt_ PPH_STRING* EventTypes, // Array of "create" and/or "exit"
+    _In_ ULONG EventTypeCount,
+    _In_ ULONG DurationSeconds,
+    _Out_ PMCP_PROCESS_EVENT_LIST EventList
+    );
+
+NTSTATUS McpDumpTokenInfo(
+    _In_ HANDLE ProcessId,
+    _In_ BOOLEAN IncludeGroups,
+    _In_ BOOLEAN IncludePrivileges,
+    _In_ BOOLEAN IncludeAppContainer,
+    _Out_ PMCP_TOKEN_INFO TokenInfo
+    );
+
+// Free functions for new structures
+VOID McpFreeModuleExportList(
+    _Inout_ PMCP_MODULE_EXPORT_LIST ExportList
+    );
+
+VOID McpFreeModuleImportList(
+    _Inout_ PMCP_MODULE_IMPORT_LIST ImportList
+    );
+
+VOID McpFreeStackTraceList(
+    _Inout_ PMCP_STACK_TRACE_LIST StackTraceList
+    );
+
+VOID McpFreeProcessEventList(
+    _Inout_ PMCP_PROCESS_EVENT_LIST EventList
+    );
+
+VOID McpFreeTokenInfo(
+    _Inout_ PMCP_TOKEN_INFO TokenInfo
+    );
+
 #endif
 

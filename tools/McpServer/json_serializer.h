@@ -70,5 +70,25 @@ PVOID McpSerializeModuleSearchResult(
     _In_ PMCP_MODULE_SEARCH_RESULT SearchResult
     );
 
+PVOID McpSerializeModuleExportList(
+    _In_ PMCP_MODULE_EXPORT_LIST ExportList
+    );
+
+PVOID McpSerializeModuleImportList(
+    _In_ PMCP_MODULE_IMPORT_LIST ImportList
+    );
+
+PVOID McpSerializeStackTraceList(
+    _In_ PMCP_STACK_TRACE_LIST StackTraceList
+    );
+
+PVOID McpSerializeProcessEventList(
+    _In_ PMCP_PROCESS_EVENT_LIST EventList
+    );
+
+PVOID McpSerializeTokenInfo(
+    _In_ PMCP_TOKEN_INFO TokenInfo
+    );
+
 #endif
 
