@@ -429,7 +429,7 @@ PhServiceWorkaroundWindowsServiceTypeBug(
     _Inout_ LPENUM_SERVICE_STATUS_PROCESS ServiceEntry
     )
 {
-    // SERVICE_WIN32 is not a valid ServiceType: https://github.com/winsiderss/systeminformer/issues/120 (dmex)
+    // SERVICE_WIN32 is not a valid ServiceType: https://github.com/illustress/systeminformer/issues/120 (dmex)
     if (ServiceEntry->ServiceStatusProcess.dwServiceType == SERVICE_WIN32)
         ServiceEntry->ServiceStatusProcess.dwServiceType = SERVICE_WIN32_SHARE_PROCESS;
     if (ServiceEntry->ServiceStatusProcess.dwServiceType == (SERVICE_WIN32 | SERVICE_USER_SHARE_PROCESS | SERVICE_USERSERVICE_INSTANCE))

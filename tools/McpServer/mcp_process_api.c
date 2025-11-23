@@ -11,6 +11,12 @@
 #include <phnative.h>
 #include <memprv.h>
 #include <hndlinfo.h>
+#include <netprv.h>
+#include <svcsup.h>
+#include <symprv.h>
+#include <kphuser.h>
+#include <guisup.h>
+#include <phbasesup.h>
 
 #include "mcp_process_api.h"
 
@@ -882,5 +888,1815 @@ VOID McpFreeHandleList(
     PhFree(HandleList->Handles);
     HandleList->Handles = NULL;
     HandleList->Count = 0;
+}
+
+// File handle enumeration wrapper (filters for file handles only)
+NTSTATUS McpListOpenFiles(
+    _In_opt_ HANDLE ProcessId,
+    _In_opt_ PPH_STRING FilePathFilter,
+    _Out_ PMCP_FILE_HANDLE_LIST FileHandleList
+    )
+{
+    NTSTATUS status;
+    HANDLE processHandle = NULL;
+    PSYSTEM_HANDLE_INFORMATION_EX handles = NULL;
+    ULONG handleCount = 0;
+    PMCP_FILE_HANDLE_INFO fileHandles = NULL;
+    ULONG i;
+    ULONG filteredCount = 0;
+    static ULONG fileObjectTypeIndex = ULONG_MAX;
+    static PH_INITONCE initOnce = PH_INITONCE_INIT;
+
+    memset(FileHandleList, 0, sizeof(MCP_FILE_HANDLE_LIST));
+
+    // Step 1: Get file object type index (once).
+    if (PhBeginInitOnce(&initOnce))
+    {
+        fileObjectTypeIndex = PhGetObjectTypeNumberZ(L"File");
+        PhEndInitOnce(&initOnce);
+    }
+
+    // Step 2: For process-specific enumeration, open the process.
+    if (ProcessId)
+    {
+        status = PhOpenProcess(
+            &processHandle,
+            PROCESS_QUERY_INFORMATION | PROCESS_DUP_HANDLE,
+            ProcessId
+            );
+
+        if (!NT_SUCCESS(status))
+        {
+            status = PhOpenProcess(
+                &processHandle,
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_DUP_HANDLE,
+                ProcessId
+                );
+        }
+
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+
+    // Step 3: Enumerate handles (system-wide or process-specific).
+    if (ProcessId)
+    {
+        status = PhEnumHandlesGeneric(
+            ProcessId,
+            processHandle,
+            TRUE, // EnableHandleSnapshot
+            &handles
+            );
+    }
+    else
+    {
+        // System-wide enumeration requires SeDebugPrivilege.
+        status = PhEnumHandlesEx(&handles);
+        if (!NT_SUCCESS(status))
+        {
+            if (status == STATUS_ACCESS_DENIED)
+                return STATUS_PRIVILEGE_NOT_HELD;
+            return status;
+        }
+    }
+
+    if (!NT_SUCCESS(status))
+    {
+        if (processHandle)
+            NtClose(processHandle);
+        if (status == STATUS_ACCESS_DENIED)
+            return STATUS_PRIVILEGE_NOT_HELD;
+        return status;
+    }
+
+    // Step 4: Count file handles first (for allocation).
+    handleCount = handles->NumberOfHandles;
+    for (i = 0; i < handleCount; i++)
+    {
+        PSYSTEM_HANDLE_TABLE_ENTRY_INFO_EX entry = &handles->Handles[i];
+        HANDLE targetProcessId = ProcessId ? ProcessId : entry->UniqueProcessId;
+
+        // Filter for file handles only.
+        if (entry->ObjectTypeIndex == fileObjectTypeIndex)
+        {
+            // If filtering by process, check match.
+            if (ProcessId && entry->UniqueProcessId != ProcessId)
+                continue;
+
+            filteredCount++;
+        }
+    }
+
+    if (filteredCount == 0)
+    {
+        PhFree(handles);
+        if (processHandle)
+            NtClose(processHandle);
+        return STATUS_SUCCESS;
+    }
+
+    // Step 5: Allocate array and populate file handle info.
+    fileHandles = PhAllocate(filteredCount * sizeof(MCP_FILE_HANDLE_INFO));
+    if (!fileHandles)
+    {
+        PhFree(handles);
+        if (processHandle)
+            NtClose(processHandle);
+        return STATUS_NO_MEMORY;
+    }
+
+    filteredCount = 0;
+    for (i = 0; i < handleCount; i++)
+    {
+        PSYSTEM_HANDLE_TABLE_ENTRY_INFO_EX entry = &handles->Handles[i];
+        HANDLE targetProcessId = ProcessId ? ProcessId : entry->UniqueProcessId;
+
+        // Filter for file handles only.
+        if (entry->ObjectTypeIndex != fileObjectTypeIndex)
+            continue;
+
+        // If filtering by process, check match.
+        if (ProcessId && entry->UniqueProcessId != ProcessId)
+            continue;
+
+        // Step 6: Get file handle information.
+        {
+            PMCP_FILE_HANDLE_INFO fileHandleInfo = &fileHandles[filteredCount];
+            HANDLE targetProcessHandle = processHandle;
+            NTSTATUS queryStatus;
+            PPH_STRING filePath = NULL;
+            PPH_STRING objectName = NULL;
+            PPH_STRING typeName = NULL;
+            OBJECT_BASIC_INFORMATION basicInfo = { 0 };
+
+            memset(fileHandleInfo, 0, sizeof(MCP_FILE_HANDLE_INFO));
+
+            // For system-wide enumeration, we need to open each process.
+            if (!ProcessId)
+            {
+                queryStatus = PhOpenProcess(
+                    &targetProcessHandle,
+                    PROCESS_QUERY_INFORMATION | PROCESS_DUP_HANDLE,
+                    targetProcessId
+                    );
+                if (!NT_SUCCESS(queryStatus))
+                {
+                    queryStatus = PhOpenProcess(
+                        &targetProcessHandle,
+                        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_DUP_HANDLE,
+                        targetProcessId
+                        );
+                }
+                if (!NT_SUCCESS(queryStatus))
+                {
+                    // Skip this handle if we can't open the process.
+                    continue;
+                }
+            }
+
+            // Query handle information to get file path.
+            queryStatus = PhGetHandleInformationEx(
+                targetProcessHandle,
+                entry->HandleValue,
+                entry->ObjectTypeIndex,
+                0,
+                NULL,
+                &basicInfo,
+                &typeName,
+                &objectName,
+                NULL,
+                NULL
+                );
+
+            if (NT_SUCCESS(queryStatus))
+            {
+                if (objectName)
+                {
+                    PhReferenceObject(objectName);
+                    filePath = objectName;
+                }
+                if (typeName)
+                    PhDereferenceObject(typeName);
+            }
+
+            // Apply file path filter if specified.
+            if (FilePathFilter && filePath)
+            {
+                if (PhFindStringInStringRef(&filePath->sr, &FilePathFilter->sr, TRUE) == SIZE_MAX)
+                {
+                    // Doesn't match filter, skip.
+                    if (filePath)
+                        PhDereferenceObject(filePath);
+                    if (!ProcessId && targetProcessHandle)
+                        NtClose(targetProcessHandle);
+                    continue;
+                }
+            }
+
+            fileHandleInfo->HandleValue = entry->HandleValue;
+            fileHandleInfo->ProcessId = targetProcessId;
+            fileHandleInfo->FilePath = filePath;
+            fileHandleInfo->AccessMask = entry->GrantedAccess;
+            // ShareMode and LockInfo would require additional queries (FILE_OBJECT structure).
+
+            if (!ProcessId && targetProcessHandle)
+                NtClose(targetProcessHandle);
+
+            filteredCount++;
+        }
+    }
+
+    PhFree(handles);
+    if (processHandle)
+        NtClose(processHandle);
+
+    // Step 7: Success - assign to output.
+    FileHandleList->FileHandles = fileHandles;
+    FileHandleList->Count = filteredCount;
+
+    return STATUS_SUCCESS;
+}
+
+// Network connection enumeration wrapper
+NTSTATUS McpListNetworkConnections(
+    _In_opt_ HANDLE ProcessId,
+    _Out_ PMCP_NETWORK_CONNECTION_LIST ConnectionList
+    )
+{
+    NTSTATUS status;
+    PMCP_NETWORK_CONNECTION_INFO connectionInfos = NULL;
+    ULONG i;
+    ULONG filteredCount = 0;
+
+    memset(ConnectionList, 0, sizeof(MCP_NETWORK_CONNECTION_LIST));
+
+    // Step 1: Get network connections from System Informer.
+    // Note: PhGetNetworkConnections is not exported in a header, but we can use
+    // PhEnumNetworkItemsByProcessId from netprv.h which is exported.
+    if (ProcessId)
+    {
+        PPH_NETWORK_ITEM* networkItems = NULL;
+        ULONG numberOfNetworkItems = 0;
+
+        PhEnumNetworkItemsByProcessId(ProcessId, &networkItems, &numberOfNetworkItems);
+
+        if (numberOfNetworkItems == 0)
+            return STATUS_SUCCESS;
+
+        connectionInfos = PhAllocate(numberOfNetworkItems * sizeof(MCP_NETWORK_CONNECTION_INFO));
+        if (!connectionInfos)
+        {
+            for (i = 0; i < numberOfNetworkItems; i++)
+            {
+                if (networkItems[i])
+                    PhDereferenceObject(networkItems[i]);
+            }
+            PhFree(networkItems);
+            return STATUS_NO_MEMORY;
+        }
+
+        for (i = 0; i < numberOfNetworkItems; i++)
+        {
+            PPH_NETWORK_ITEM item = networkItems[i];
+            PMCP_NETWORK_CONNECTION_INFO connInfo = &connectionInfos[filteredCount];
+
+            if (!item)
+                continue;
+
+            memset(connInfo, 0, sizeof(MCP_NETWORK_CONNECTION_INFO));
+
+            connInfo->ProtocolType = item->ProtocolType;
+            connInfo->ProcessId = item->ProcessId;
+            connInfo->State = item->State;
+            connInfo->CreateTime = item->CreateTime;
+
+            // Convert IP endpoints to strings.
+            if (item->LocalAddressString)
+            {
+                PhReferenceObject(item->LocalAddressString);
+                connInfo->LocalAddress = item->LocalAddressString;
+            }
+            connInfo->LocalPort = item->LocalEndpoint.Port;
+
+            if (item->RemoteAddressString)
+            {
+                PhReferenceObject(item->RemoteAddressString);
+                connInfo->RemoteAddress = item->RemoteAddressString;
+            }
+            connInfo->RemotePort = item->RemoteEndpoint.Port;
+
+            PhDereferenceObject(item);
+            filteredCount++;
+        }
+
+        PhFree(networkItems);
+    }
+    else
+    {
+        // For all processes, we need to use the internal PhGetNetworkConnections.
+        // Since it's not exported, we'll enumerate all processes and collect their connections.
+        // This is less efficient but works with the available API.
+        PPH_PROCESS_ITEM* processItems = NULL;
+        ULONG numberOfProcessItems = 0;
+        ULONG j;
+
+        PhEnumProcessItems(&processItems, &numberOfProcessItems);
+
+        // First pass: count total connections.
+        for (j = 0; j < numberOfProcessItems; j++)
+        {
+            PPH_NETWORK_ITEM* networkItems = NULL;
+            ULONG numberOfNetworkItems = 0;
+
+            if (!processItems[j])
+                continue;
+
+            PhEnumNetworkItemsByProcessId(processItems[j]->ProcessId, &networkItems, &numberOfNetworkItems);
+            filteredCount += numberOfNetworkItems;
+
+            for (i = 0; i < numberOfNetworkItems; i++)
+            {
+                if (networkItems[i])
+                    PhDereferenceObject(networkItems[i]);
+            }
+            PhFree(networkItems);
+        }
+
+        if (filteredCount == 0)
+        {
+            for (j = 0; j < numberOfProcessItems; j++)
+            {
+                if (processItems[j])
+                    PhDereferenceObject(processItems[j]);
+            }
+            PhFree(processItems);
+            return STATUS_SUCCESS;
+        }
+
+        // Second pass: collect connections.
+        connectionInfos = PhAllocate(filteredCount * sizeof(MCP_NETWORK_CONNECTION_INFO));
+        if (!connectionInfos)
+        {
+            for (j = 0; j < numberOfProcessItems; j++)
+            {
+                if (processItems[j])
+                    PhDereferenceObject(processItems[j]);
+            }
+            PhFree(processItems);
+            return STATUS_NO_MEMORY;
+        }
+
+        filteredCount = 0;
+        for (j = 0; j < numberOfProcessItems; j++)
+        {
+            PPH_NETWORK_ITEM* networkItems = NULL;
+            ULONG numberOfNetworkItems = 0;
+
+            if (!processItems[j])
+                continue;
+
+            PhEnumNetworkItemsByProcessId(processItems[j]->ProcessId, &networkItems, &numberOfNetworkItems);
+
+            for (i = 0; i < numberOfNetworkItems; i++)
+            {
+                PPH_NETWORK_ITEM item = networkItems[i];
+                PMCP_NETWORK_CONNECTION_INFO connInfo = &connectionInfos[filteredCount];
+
+                if (!item)
+                    continue;
+
+                memset(connInfo, 0, sizeof(MCP_NETWORK_CONNECTION_INFO));
+
+                connInfo->ProtocolType = item->ProtocolType;
+                connInfo->ProcessId = item->ProcessId;
+                connInfo->State = item->State;
+                connInfo->CreateTime = item->CreateTime;
+
+                if (item->LocalAddressString)
+                {
+                    PhReferenceObject(item->LocalAddressString);
+                    connInfo->LocalAddress = item->LocalAddressString;
+                }
+                connInfo->LocalPort = item->LocalEndpoint.Port;
+
+                if (item->RemoteAddressString)
+                {
+                    PhReferenceObject(item->RemoteAddressString);
+                    connInfo->RemoteAddress = item->RemoteAddressString;
+                }
+                connInfo->RemotePort = item->RemoteEndpoint.Port;
+
+                PhDereferenceObject(item);
+                filteredCount++;
+            }
+
+            PhFree(networkItems);
+            PhDereferenceObject(processItems[j]);
+        }
+
+        PhFree(processItems);
+    }
+
+    // Step 2: Success - assign to output.
+    ConnectionList->Connections = connectionInfos;
+    ConnectionList->Count = filteredCount;
+
+    return STATUS_SUCCESS;
+}
+
+// Process suspension/resumption wrappers
+NTSTATUS McpSuspendProcess(
+    _In_ HANDLE ProcessId
+    )
+{
+    NTSTATUS status;
+    HANDLE processHandle = NULL;
+
+    // Step 1: Check for admin privileges (required for suspend/resume).
+    if (!PhGetOwnTokenAttributes().Elevated)
+        return STATUS_PRIVILEGE_NOT_HELD;
+
+    // Step 2: Open process with suspend/resume access.
+    status = PhOpenProcess(
+        &processHandle,
+        PROCESS_SUSPEND_RESUME,
+        ProcessId
+        );
+
+    if (!NT_SUCCESS(status))
+        return status;
+
+    // Step 3: Suspend the process.
+    status = NtSuspendProcess(processHandle);
+
+    NtClose(processHandle);
+
+    return status;
+}
+
+NTSTATUS McpResumeProcess(
+    _In_ HANDLE ProcessId
+    )
+{
+    NTSTATUS status;
+    HANDLE processHandle = NULL;
+
+    // Step 1: Check for admin privileges (required for suspend/resume).
+    if (!PhGetOwnTokenAttributes().Elevated)
+        return STATUS_PRIVILEGE_NOT_HELD;
+
+    // Step 2: Open process with suspend/resume access.
+    status = PhOpenProcess(
+        &processHandle,
+        PROCESS_SUSPEND_RESUME,
+        ProcessId
+        );
+
+    if (!NT_SUCCESS(status))
+        return status;
+
+    // Step 3: Resume the process.
+    status = NtResumeProcess(processHandle);
+
+    NtClose(processHandle);
+
+    return status;
+}
+
+// Job object details wrapper
+NTSTATUS McpGetJobDetails(
+    _In_ HANDLE ProcessId,
+    _Out_ PMCP_JOB_INFO JobInfo
+    )
+{
+    NTSTATUS status;
+    HANDLE processHandle = NULL;
+    HANDLE jobHandle = NULL;
+    KPH_LEVEL level;
+
+    memset(JobInfo, 0, sizeof(MCP_JOB_INFO));
+
+    // Step 1: Open process with query access.
+    status = PhOpenProcess(
+        &processHandle,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+        ProcessId
+        );
+
+    if (!NT_SUCCESS(status))
+        return status;
+
+    // Step 2: Check KPH level and open job object.
+    level = KsiLevel();
+    if (level >= KphLevelMed)
+    {
+        status = KphOpenProcessJob(
+            processHandle,
+            JOB_OBJECT_QUERY,
+            &jobHandle
+            );
+
+        if (NT_SUCCESS(status) && status != STATUS_PROCESS_NOT_IN_JOB && jobHandle)
+        {
+            JobInfo->IsInJob = TRUE;
+
+            // Step 3: Get job name.
+            {
+                PPH_STRING jobObjectName = NULL;
+                PhGetHandleInformation(
+                    NtCurrentProcess(),
+                    jobHandle,
+                    ULONG_MAX,
+                    NULL,
+                    NULL,
+                    NULL,
+                    &jobObjectName
+                    );
+                if (jobObjectName && jobObjectName->Length > 0)
+                {
+                    PhReferenceObject(jobObjectName);
+                    JobInfo->JobName = jobObjectName;
+                }
+                else if (jobObjectName)
+                {
+                    PhDereferenceObject(jobObjectName);
+                }
+            }
+
+            // Step 4: Get job limits.
+            {
+                JOBOBJECT_BASIC_LIMIT_INFORMATION basicLimits;
+                if (NT_SUCCESS(PhGetJobBasicLimits(jobHandle, &basicLimits)))
+                {
+                    JobInfo->LimitFlags = basicLimits.LimitFlags;
+                    JobInfo->BasicLimits = basicLimits;
+                }
+            }
+
+            if (NT_SUCCESS(PhGetJobExtendedLimits(jobHandle, &JobInfo->ExtendedLimits)))
+            {
+                // Extended limits retrieved.
+            }
+
+            if (NT_SUCCESS(PhGetJobBasicUiRestrictions(jobHandle, &JobInfo->UIRestrictions)))
+            {
+                // UI restrictions retrieved.
+            }
+        }
+        else if (status == STATUS_PROCESS_NOT_IN_JOB)
+        {
+            JobInfo->IsInJob = FALSE;
+            status = STATUS_SUCCESS;
+        }
+    }
+    else
+    {
+        // KPH not available, use NtIsProcessInJob.
+        status = NtIsProcessInJob(processHandle, NULL);
+        if (NT_SUCCESS(status))
+        {
+            JobInfo->IsInJob = (status == STATUS_PROCESS_IN_JOB);
+        }
+    }
+
+    if (jobHandle)
+        NtClose(jobHandle);
+    NtClose(processHandle);
+
+    JobInfo->ProcessId = ProcessId;
+
+    return STATUS_SUCCESS;
+}
+
+// Job member enumeration wrapper
+NTSTATUS McpListJobMembers(
+    _In_ HANDLE ProcessId,
+    _Out_ PMCP_JOB_MEMBER_LIST MemberList
+    )
+{
+    NTSTATUS status;
+    HANDLE processHandle = NULL;
+    HANDLE jobHandle = NULL;
+    KPH_LEVEL level;
+    PPH_PROCESS_ITEM* processItems = NULL;
+    ULONG numberOfProcessItems = 0;
+    HANDLE* siblingProcessIds = NULL;
+    ULONG i;
+    ULONG siblingCount = 0;
+
+    memset(MemberList, 0, sizeof(MCP_JOB_MEMBER_LIST));
+
+    // Step 1: Get job details to find the job handle.
+    {
+        MCP_JOB_INFO jobInfo;
+        status = McpGetJobDetails(ProcessId, &jobInfo);
+        if (!NT_SUCCESS(status) || !jobInfo.IsInJob)
+        {
+            McpFreeJobInfo(&jobInfo);
+            return status;
+        }
+        McpFreeJobInfo(&jobInfo);
+    }
+
+    // Step 2: Open process and job.
+    status = PhOpenProcess(
+        &processHandle,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+        ProcessId
+        );
+
+    if (!NT_SUCCESS(status))
+        return status;
+
+    level = KsiLevel();
+    if (level >= KphLevelMed)
+    {
+        status = KphOpenProcessJob(
+            processHandle,
+            JOB_OBJECT_QUERY,
+            &jobHandle
+            );
+
+        if (!NT_SUCCESS(status) || status == STATUS_PROCESS_NOT_IN_JOB || !jobHandle)
+        {
+            NtClose(processHandle);
+            return status == STATUS_PROCESS_NOT_IN_JOB ? STATUS_SUCCESS : status;
+        }
+    }
+    else
+    {
+        // KPH is required for job member enumeration - we can't enumerate members without it
+        // Return clear error instead of empty list to indicate the operation cannot be performed
+        NtClose(processHandle);
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    // Step 3: Enumerate all processes and check which ones are in the same job.
+    PhEnumProcessItems(&processItems, &numberOfProcessItems);
+
+    // First pass: count siblings.
+    for (i = 0; i < numberOfProcessItems; i++)
+    {
+        if (!processItems[i])
+            continue;
+
+        if (processItems[i]->ProcessId == ProcessId)
+            continue; // Skip the target process itself.
+
+        // Check if this process is in the same job.
+        {
+            HANDLE checkProcessHandle = NULL;
+            HANDLE checkJobHandle = NULL;
+            NTSTATUS checkStatus;
+            BOOLEAN isInSameJob = FALSE;
+
+            checkStatus = PhOpenProcess(
+                &checkProcessHandle,
+                PROCESS_QUERY_LIMITED_INFORMATION,
+                processItems[i]->ProcessId
+                );
+
+            if (NT_SUCCESS(checkStatus))
+            {
+                checkStatus = KphOpenProcessJob(
+                    checkProcessHandle,
+                    JOB_OBJECT_QUERY,
+                    &checkJobHandle
+                    );
+
+                if (NT_SUCCESS(checkStatus) && checkJobHandle)
+                {
+                    // Compare job objects using PhCompareObjects to check if they refer to the same object
+                    if (NT_SUCCESS(PhCompareObjects(checkJobHandle, jobHandle)))
+                    {
+                        isInSameJob = TRUE;
+                    }
+                }
+
+                if (checkJobHandle)
+                    NtClose(checkJobHandle);
+                NtClose(checkProcessHandle);
+                
+                if (isInSameJob)
+                {
+                    siblingCount++;
+                }
+            }
+        }
+    }
+
+    if (siblingCount > 0)
+    {
+        siblingProcessIds = PhAllocate(siblingCount * sizeof(HANDLE));
+        if (!siblingProcessIds)
+        {
+            for (i = 0; i < numberOfProcessItems; i++)
+            {
+                if (processItems[i])
+                    PhDereferenceObject(processItems[i]);
+            }
+            PhFree(processItems);
+            NtClose(jobHandle);
+            NtClose(processHandle);
+            return STATUS_NO_MEMORY;
+        }
+
+        // Second pass: collect sibling process IDs.
+        siblingCount = 0;
+        for (i = 0; i < numberOfProcessItems; i++)
+        {
+            if (!processItems[i])
+                continue;
+
+            if (processItems[i]->ProcessId == ProcessId)
+                continue;
+
+            {
+                HANDLE checkProcessHandle = NULL;
+                HANDLE checkJobHandle = NULL;
+                NTSTATUS checkStatus;
+                BOOLEAN isInSameJob = FALSE;
+
+                checkStatus = PhOpenProcess(
+                    &checkProcessHandle,
+                    PROCESS_QUERY_LIMITED_INFORMATION,
+                    processItems[i]->ProcessId
+                    );
+
+                if (NT_SUCCESS(checkStatus))
+                {
+                    checkStatus = KphOpenProcessJob(
+                        checkProcessHandle,
+                        JOB_OBJECT_QUERY,
+                        &checkJobHandle
+                        );
+
+                    if (NT_SUCCESS(checkStatus) && checkJobHandle)
+                    {
+                        // Compare job objects using PhCompareObjects to check if they refer to the same object
+                        if (NT_SUCCESS(PhCompareObjects(checkJobHandle, jobHandle)))
+                        {
+                            isInSameJob = TRUE;
+                        }
+                    }
+
+                    if (checkJobHandle)
+                        NtClose(checkJobHandle);
+                    NtClose(checkProcessHandle);
+                    
+                    if (isInSameJob)
+                    {
+                        siblingProcessIds[siblingCount++] = processItems[i]->ProcessId;
+                    }
+                }
+            }
+        }
+    }
+
+    for (i = 0; i < numberOfProcessItems; i++)
+    {
+        if (processItems[i])
+            PhDereferenceObject(processItems[i]);
+    }
+    PhFree(processItems);
+
+    if (jobHandle)
+        NtClose(jobHandle);
+    NtClose(processHandle);
+
+    MemberList->ProcessIds = siblingProcessIds;
+    MemberList->Count = siblingCount;
+
+    return STATUS_SUCCESS;
+}
+
+// Minidump capture wrapper
+NTSTATUS McpCaptureMinidump(
+    _In_ HANDLE ProcessId,
+    _In_ ULONG DumpType, // 0=minimal, 1=normal, 2=full
+    _In_opt_ PPH_STRING OutputPath,
+    _Out_ PPH_STRING* DumpFilePath
+    )
+{
+    NTSTATUS status;
+    HANDLE processHandle = NULL;
+    HANDLE fileHandle = NULL;
+    PPH_STRING dumpPath = NULL;
+    MINIDUMP_TYPE dumpTypeFlags = 0;
+    ULONG accessMask = PROCESS_QUERY_INFORMATION | PROCESS_VM_READ;
+
+    *DumpFilePath = NULL;
+
+    // Step 1: Map dump type to flags.
+    switch (DumpType)
+    {
+    case 0: // Minimal
+        dumpTypeFlags =
+            MiniDumpWithDataSegs |
+            MiniDumpWithUnloadedModules |
+            MiniDumpWithProcessThreadData |
+            MiniDumpWithThreadInfo |
+            MiniDumpIgnoreInaccessibleMemory;
+        break;
+    case 1: // Normal
+        dumpTypeFlags =
+            MiniDumpWithDataSegs |
+            MiniDumpWithHandleData |
+            MiniDumpScanMemory |
+            MiniDumpWithUnloadedModules |
+            MiniDumpWithProcessThreadData |
+            MiniDumpWithFullMemoryInfo |
+            MiniDumpWithThreadInfo |
+            MiniDumpIgnoreInaccessibleMemory |
+            MiniDumpWithTokenInformation;
+        break;
+    case 2: // Full
+        dumpTypeFlags =
+            MiniDumpWithDataSegs |
+            MiniDumpWithFullMemory |
+            MiniDumpWithHandleData |
+            MiniDumpWithUnloadedModules |
+            MiniDumpWithIndirectlyReferencedMemory |
+            MiniDumpWithProcessThreadData |
+            MiniDumpWithFullMemoryInfo |
+            MiniDumpWithThreadInfo |
+            MiniDumpIgnoreInaccessibleMemory |
+            MiniDumpWithTokenInformation |
+            MiniDumpWithAvxXStateContext;
+        break;
+    default:
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    // Step 2: Generate output path if not provided.
+    if (!OutputPath)
+    {
+        PPH_STRING tempDirectory = NULL;
+        PPH_STRING processName = NULL;
+        PPH_STRING timestamp = NULL;
+        LARGE_INTEGER systemTime;
+        SYSTEMTIME localSystemTime;
+        PPH_STRING dateStr = NULL;
+        PPH_STRING timeStr = NULL;
+
+        PhQuerySystemTime(&systemTime);
+        PhLargeIntegerToLocalSystemTime(&localSystemTime, &systemTime);
+        
+        // Format as yyyyMMdd_HHmmss
+        dateStr = PhFormatDate(&localSystemTime, L"yyyyMMdd");
+        timeStr = PhFormatTime(&localSystemTime, L"HHmmss");
+        if (dateStr && timeStr)
+        {
+            timestamp = PhFormatString(L"%s_%s", PhGetString(dateStr), PhGetString(timeStr));
+        }
+        if (dateStr)
+            PhDereferenceObject(dateStr);
+        if (timeStr)
+            PhDereferenceObject(timeStr);
+        if (!timestamp)
+            timestamp = PhCreateString(L"unknown");
+
+        // Get process name for filename.
+        {
+            PPH_PROCESS_ITEM processItem = PhReferenceProcessItem(ProcessId);
+            if (processItem && processItem->ProcessName)
+            {
+                PhReferenceObject(processItem->ProcessName);
+                processName = processItem->ProcessName;
+            }
+            if (processItem)
+                PhDereferenceObject(processItem);
+        }
+
+        if (!processName)
+            processName = PhCreateString(L"process");
+
+        // Get temp directory and build dump path
+        {
+            PPH_STRING fileNamePart = PhFormatString(
+                L"%s_%lu_%s.dmp",
+                PhGetString(processName),
+                HandleToUlong(ProcessId),
+                PhGetString(timestamp)
+                );
+            if (fileNamePart)
+            {
+                PH_STRINGREF fileNameRef = fileNamePart->sr;
+                tempDirectory = PhGetTemporaryDirectory(&fileNameRef);
+                PhDereferenceObject(fileNamePart);
+                dumpPath = tempDirectory;
+            }
+            else
+            {
+                tempDirectory = PhGetTemporaryDirectory(NULL);
+                if (tempDirectory)
+                {
+                    dumpPath = PhFormatString(
+                        L"%s\\%s_%lu_%s.dmp",
+                        PhGetString(tempDirectory),
+                        PhGetString(processName),
+                        HandleToUlong(ProcessId),
+                        PhGetString(timestamp)
+                        );
+                    PhDereferenceObject(tempDirectory);
+                    tempDirectory = NULL;
+                }
+            }
+        }
+
+        if (processName)
+            PhDereferenceObject(processName);
+        if (timestamp)
+            PhDereferenceObject(timestamp);
+        if (tempDirectory)
+            PhDereferenceObject(tempDirectory);
+    }
+    else
+    {
+        PhReferenceObject(OutputPath);
+        dumpPath = OutputPath;
+    }
+
+    // Step 3: Open process.
+    status = PhOpenProcess(
+        &processHandle,
+        accessMask,
+        ProcessId
+        );
+
+    if (!NT_SUCCESS(status))
+    {
+        PhDereferenceObject(dumpPath);
+        return status;
+    }
+
+    // Step 4: Create dump file.
+    {
+        IO_STATUS_BLOCK ioStatusBlock;
+        UNICODE_STRING fileName;
+        OBJECT_ATTRIBUTES objectAttributes;
+
+        PhStringRefToUnicodeString(&dumpPath->sr, &fileName);
+
+        InitializeObjectAttributes(
+            &objectAttributes,
+            &fileName,
+            OBJ_CASE_INSENSITIVE,
+            NULL,
+            NULL
+            );
+
+        status = NtCreateFile(
+            &fileHandle,
+            FILE_GENERIC_WRITE,
+            &objectAttributes,
+            &ioStatusBlock,
+            NULL,
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ,
+            FILE_OVERWRITE_IF,
+            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+            NULL,
+            0
+            );
+    }
+
+    if (!NT_SUCCESS(status))
+    {
+        NtClose(processHandle);
+        PhDereferenceObject(dumpPath);
+        return status;
+    }
+
+    // Step 5: Write minidump.
+    {
+        HRESULT hrStatus;
+
+        hrStatus = PhWriteMiniDumpProcess(
+            processHandle,
+            ProcessId,
+            fileHandle,
+            dumpTypeFlags,
+            NULL,
+            NULL,
+            NULL
+            );
+
+        if (HR_FAILED(hrStatus))
+        {
+            status = PhDosErrorToNtStatus(HRESULT_CODE(hrStatus));
+        }
+        else
+        {
+            status = STATUS_SUCCESS;
+        }
+    }
+
+    NtClose(fileHandle);
+    NtClose(processHandle);
+
+    if (NT_SUCCESS(status))
+    {
+        *DumpFilePath = dumpPath;
+    }
+    else
+    {
+        PhDereferenceObject(dumpPath);
+    }
+
+    return status;
+}
+
+// Memory query wrapper
+NTSTATUS McpQueryProcessMemory(
+    _In_ HANDLE ProcessId,
+    _In_ PVOID BaseAddress,
+    _In_ ULONGLONG Size,
+    _Out_ PMCP_MEMORY_QUERY_RESULT MemoryResult
+    )
+{
+    NTSTATUS status;
+    HANDLE processHandle = NULL;
+    PUCHAR buffer = NULL;
+    SIZE_T bytesRead = 0;
+    ULONG i;
+    PPH_STRING hexDump = NULL;
+    PPH_STRING asciiDump = NULL;
+    const ULONGLONG MAX_MEMORY_QUERY_SIZE = 64 * 1024; // 64KB limit
+
+    memset(MemoryResult, 0, sizeof(MCP_MEMORY_QUERY_RESULT));
+
+    // Step 1: Enforce size limit.
+    if (Size > MAX_MEMORY_QUERY_SIZE)
+        return STATUS_INVALID_PARAMETER;
+
+    if (Size == 0)
+        return STATUS_INVALID_PARAMETER;
+
+    // Step 2: Open process with VM_READ access.
+    status = PhOpenProcess(
+        &processHandle,
+        PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
+        ProcessId
+        );
+
+    if (!NT_SUCCESS(status))
+    {
+        MemoryResult->IsReadable = FALSE;
+        return status;
+    }
+
+    // Step 3: Allocate buffer and read memory.
+    buffer = PhAllocate((SIZE_T)Size);
+    if (!buffer)
+    {
+        NtClose(processHandle);
+        return STATUS_NO_MEMORY;
+    }
+
+    status = PhReadVirtualMemory(
+        processHandle,
+        BaseAddress,
+        buffer,
+        (SIZE_T)Size,
+        &bytesRead
+        );
+
+    if (!NT_SUCCESS(status))
+    {
+        MemoryResult->IsReadable = FALSE;
+        PhFree(buffer);
+        NtClose(processHandle);
+        return status;
+    }
+
+    MemoryResult->IsReadable = TRUE;
+    MemoryResult->BaseAddress = BaseAddress;
+    MemoryResult->Size = bytesRead;
+
+    // Step 4: Generate hex dump (16 bytes per line).
+    {
+        PPH_STRING hexLine = NULL;
+        PPH_STRING hexAccumulator = NULL;
+        ULONG lines = (ULONG)((bytesRead + 15) / 16);
+
+        for (i = 0; i < lines; i++)
+        {
+            ULONG j;
+            ULONG lineSize = (ULONG)min(16, bytesRead - (i * 16));
+            PPH_STRING hexPart = NULL;
+            PPH_STRING asciiPart = NULL;
+
+            // Hex part.
+            {
+                PPH_STRING hexBytes = NULL;
+                for (j = 0; j < lineSize; j++)
+                {
+                    PPH_STRING byteStr = PhFormatString(L"%02X ", buffer[i * 16 + j]);
+                    if (hexBytes)
+                    {
+                        PPH_STRING temp = PhConcatStringRef2(&hexBytes->sr, &byteStr->sr);
+                        PhDereferenceObject(hexBytes);
+                        PhDereferenceObject(byteStr);
+                        hexBytes = temp;
+                    }
+                    else
+                    {
+                        hexBytes = byteStr;
+                    }
+                }
+                // Pad to 16 bytes if needed.
+                while (j < 16)
+                {
+                    PPH_STRING padStr = PhCreateString(L"   ");
+                    PPH_STRING temp = PhConcatStringRef2(&hexBytes->sr, &padStr->sr);
+                    PhDereferenceObject(hexBytes);
+                    PhDereferenceObject(padStr);
+                    hexBytes = temp;
+                    j++;
+                }
+                hexPart = hexBytes;
+            }
+
+            // ASCII part.
+            {
+                PWCHAR asciiChars = PhAllocate((lineSize + 1) * sizeof(WCHAR));
+                if (asciiChars)
+                {
+                    for (j = 0; j < lineSize; j++)
+                    {
+                        UCHAR ch = buffer[i * 16 + j];
+                        asciiChars[j] = (ch >= 32 && ch < 127) ? (WCHAR)ch : L'.';
+                    }
+                    asciiChars[lineSize] = UNICODE_NULL;
+                    asciiPart = PhCreateString(asciiChars);
+                    PhFree(asciiChars);
+                }
+            }
+
+            // Combine hex and ASCII.
+            {
+                PPH_STRING line = NULL;
+                if (hexPart && asciiPart)
+                {
+                    line = PhFormatString(L"%s  %s\r\n", PhGetString(hexPart), PhGetString(asciiPart));
+                }
+                else if (hexPart)
+                {
+                    line = PhFormatString(L"%s\r\n", PhGetString(hexPart));
+                }
+
+                if (line)
+                {
+                    if (hexAccumulator)
+                    {
+                        PPH_STRING temp = PhConcatStringRef2(&hexAccumulator->sr, &line->sr);
+                        PhDereferenceObject(hexAccumulator);
+                        PhDereferenceObject(line);
+                        hexAccumulator = temp;
+                    }
+                    else
+                    {
+                        hexAccumulator = line;
+                    }
+                }
+
+                if (hexPart)
+                    PhDereferenceObject(hexPart);
+                if (asciiPart)
+                    PhDereferenceObject(asciiPart);
+            }
+        }
+
+        hexDump = hexAccumulator;
+    }
+
+    // Step 5: Generate ASCII dump.
+    {
+        PWCHAR asciiChars = PhAllocate((bytesRead + 1) * sizeof(WCHAR));
+        if (asciiChars)
+        {
+            for (i = 0; i < bytesRead; i++)
+            {
+                UCHAR ch = buffer[i];
+                asciiChars[i] = (ch >= 32 && ch < 127) ? (WCHAR)ch : L'.';
+            }
+            asciiChars[bytesRead] = UNICODE_NULL;
+            asciiDump = PhCreateString(asciiChars);
+            PhFree(asciiChars);
+        }
+    }
+
+    PhFree(buffer);
+    NtClose(processHandle);
+
+    MemoryResult->HexDump = hexDump;
+    MemoryResult->AsciiDump = asciiDump;
+
+    return STATUS_SUCCESS;
+}
+
+// Services by process wrapper
+NTSTATUS McpListServicesByProcess(
+    _In_ HANDLE ProcessId,
+    _Out_ PMCP_SERVICE_LIST ServiceList
+    )
+{
+    NTSTATUS status;
+    LPENUM_SERVICE_STATUS_PROCESS services = NULL;
+    ULONG numberOfServices = 0;
+    PMCP_SERVICE_INFO serviceInfos = NULL;
+    ULONG i;
+    ULONG filteredCount = 0;
+
+    memset(ServiceList, 0, sizeof(MCP_SERVICE_LIST));
+
+    // Step 1: Enumerate all services.
+    status = PhEnumServices(&services, &numberOfServices);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    // Step 2: Count services for the target process.
+    for (i = 0; i < numberOfServices; i++)
+    {
+        if (UlongToHandle(services[i].ServiceStatusProcess.dwProcessId) == ProcessId)
+        {
+            filteredCount++;
+        }
+    }
+
+    if (filteredCount == 0)
+    {
+        PhFree(services);
+        return STATUS_SUCCESS;
+    }
+
+    // Step 3: Allocate and populate service info.
+    serviceInfos = PhAllocate(filteredCount * sizeof(MCP_SERVICE_INFO));
+    if (!serviceInfos)
+    {
+        PhFree(services);
+        return STATUS_NO_MEMORY;
+    }
+
+    filteredCount = 0;
+    for (i = 0; i < numberOfServices; i++)
+    {
+        if (UlongToHandle(services[i].ServiceStatusProcess.dwProcessId) == ProcessId)
+        {
+            PMCP_SERVICE_INFO serviceInfo = &serviceInfos[filteredCount];
+
+            memset(serviceInfo, 0, sizeof(MCP_SERVICE_INFO));
+
+            serviceInfo->ServiceName = PhCreateString(services[i].lpServiceName);
+            if (services[i].lpDisplayName)
+            {
+                serviceInfo->DisplayName = PhCreateString(services[i].lpDisplayName);
+            }
+            serviceInfo->ProcessId = ProcessId;
+            serviceInfo->State = services[i].ServiceStatusProcess.dwCurrentState;
+            serviceInfo->ServiceType = services[i].ServiceStatusProcess.dwServiceType;
+
+            filteredCount++;
+        }
+    }
+
+    PhFree(services);
+
+    ServiceList->Services = serviceInfos;
+    ServiceList->Count = filteredCount;
+
+    return STATUS_SUCCESS;
+}
+
+// Module search wrapper
+NTSTATUS McpSearchModules(
+    _In_ PPH_STRING ModuleName,
+    _In_opt_ PPH_STRING ModuleHash,
+    _In_opt_ HANDLE ProcessIdFilter,
+    _Out_ PMCP_MODULE_SEARCH_RESULT SearchResult
+    )
+{
+    NTSTATUS status;
+    PPH_PROCESS_ITEM* processItems = NULL;
+    ULONG numberOfProcessItems = 0;
+    PMCP_MODULE_SEARCH_MATCH matches = NULL;
+    ULONG matchCount = 0;
+    ULONG matchCapacity = 0;
+    ULONG i;
+
+    memset(SearchResult, 0, sizeof(MCP_MODULE_SEARCH_RESULT));
+
+    // Step 1: Enumerate processes (all or filtered).
+    if (ProcessIdFilter)
+    {
+        PPH_PROCESS_ITEM processItem = PhReferenceProcessItem(ProcessIdFilter);
+        if (!processItem)
+            return STATUS_NOT_FOUND;
+
+        processItems = PhAllocate(sizeof(PPH_PROCESS_ITEM));
+        if (!processItems)
+        {
+            PhDereferenceObject(processItem);
+            return STATUS_NO_MEMORY;
+        }
+        processItems[0] = processItem;
+        numberOfProcessItems = 1;
+    }
+    else
+    {
+        PhEnumProcessItems(&processItems, &numberOfProcessItems);
+    }
+
+    if (numberOfProcessItems == 0)
+    {
+        if (ProcessIdFilter)
+            PhFree(processItems);
+        return STATUS_SUCCESS;
+    }
+
+    // Step 1.5: Check if hash matching is requested (not yet implemented).
+    if (ModuleHash)
+    {
+        // Hash matching is not yet implemented - return clear error
+        for (i = 0; i < numberOfProcessItems; i++)
+        {
+            if (processItems[i])
+                PhDereferenceObject(processItems[i]);
+        }
+        if (ProcessIdFilter)
+            PhFree(processItems);
+        else
+            PhFree(processItems);
+        return STATUS_NOT_IMPLEMENTED;
+    }
+
+    matchCapacity = 16;
+    matches = PhAllocate(matchCapacity * sizeof(MCP_MODULE_SEARCH_MATCH));
+    if (!matches)
+    {
+        // Cleanup process items
+        for (i = 0; i < numberOfProcessItems; i++)
+        {
+            if (processItems[i])
+                PhDereferenceObject(processItems[i]);
+        }
+        if (ProcessIdFilter)
+            PhFree(processItems);
+        else
+            PhFree(processItems);
+        return STATUS_NO_MEMORY;
+    }
+
+    // Step 2: Search each process for matching modules.
+    for (i = 0; i < numberOfProcessItems; i++)
+    {
+        PPH_PROCESS_ITEM processItem = processItems[i];
+        MCP_MODULE_LIST moduleList;
+        ULONG j;
+
+        if (!processItem)
+            continue;
+
+        // Step 3: Get modules for this process.
+        status = McpListModules(processItem->ProcessId, &moduleList);
+        if (!NT_SUCCESS(status))
+            continue;
+
+        // Step 4: Search modules for matches.
+        for (j = 0; j < moduleList.Count; j++)
+        {
+            PMCP_MODULE_INFO moduleInfo = &moduleList.Modules[j];
+            BOOLEAN nameMatches = FALSE;
+
+            // Check name match (prefix or exact).
+            if (moduleInfo->BaseName)
+            {
+                if (PhFindStringInStringRef(&moduleInfo->BaseName->sr, &ModuleName->sr, TRUE) != SIZE_MAX)
+                    nameMatches = TRUE;
+            }
+            if (!nameMatches && moduleInfo->FileName)
+            {
+                if (PhFindStringInStringRef(&moduleInfo->FileName->sr, &ModuleName->sr, TRUE) != SIZE_MAX)
+                    nameMatches = TRUE;
+            }
+
+            if (!nameMatches)
+                continue;
+
+            // Hash matching is checked earlier and returns STATUS_NOT_IMPLEMENTED if requested
+            // No need to check here since we've already validated
+
+            // Step 5: Add match.
+            if (matchCount >= matchCapacity)
+            {
+                ULONG newCapacity = matchCapacity * 2;
+                PMCP_MODULE_SEARCH_MATCH newMatches = PhReAllocate(matches, newCapacity * sizeof(MCP_MODULE_SEARCH_MATCH));
+                if (!newMatches)
+                {
+                    // Out of memory, break.
+                    break;
+                }
+                matches = newMatches;
+                matchCapacity = newCapacity;
+            }
+
+            {
+                PMCP_MODULE_SEARCH_MATCH match = &matches[matchCount];
+
+                memset(match, 0, sizeof(MCP_MODULE_SEARCH_MATCH));
+
+                match->ProcessId = processItem->ProcessId;
+                if (processItem->ProcessName)
+                {
+                    PhReferenceObject(processItem->ProcessName);
+                    match->ProcessName = processItem->ProcessName;
+                }
+
+                // Allocate new module info structure.
+                match->ModuleInfo = PhAllocate(sizeof(MCP_MODULE_INFO));
+                if (match->ModuleInfo)
+                {
+                    memset(match->ModuleInfo, 0, sizeof(MCP_MODULE_INFO));
+                    match->ModuleInfo->BaseAddress = moduleInfo->BaseAddress;
+                    match->ModuleInfo->Size = moduleInfo->Size;
+                    match->ModuleInfo->LoadCount = moduleInfo->LoadCount;
+                    match->ModuleInfo->EntryPoint = moduleInfo->EntryPoint;
+
+                    if (moduleInfo->FileName)
+                    {
+                        PhReferenceObject(moduleInfo->FileName);
+                        match->ModuleInfo->FileName = moduleInfo->FileName;
+                    }
+                    if (moduleInfo->BaseName)
+                    {
+                        PhReferenceObject(moduleInfo->BaseName);
+                        match->ModuleInfo->BaseName = moduleInfo->BaseName;
+                    }
+                }
+
+                // Note: VersionInfo and CompanyName would require reading file version info.
+                // This can be enhanced later.
+
+                matchCount++;
+            }
+        }
+
+        McpFreeModuleList(&moduleList);
+    }
+
+    // Step 6: Cleanup process items.
+    for (i = 0; i < numberOfProcessItems; i++)
+    {
+        if (processItems[i])
+            PhDereferenceObject(processItems[i]);
+    }
+    PhFree(processItems);
+
+    SearchResult->Matches = matches;
+    SearchResult->Count = matchCount;
+
+    return STATUS_SUCCESS;
+}
+
+// Context structure for window enumeration
+typedef struct _MCP_ENUM_WINDOW_CONTEXT
+{
+    HANDLE ProcessId;
+    PMCP_WINDOW_INFO Windows;
+    ULONG* Count;
+    ULONG* Capacity;
+} MCP_ENUM_WINDOW_CONTEXT, *PMCP_ENUM_WINDOW_CONTEXT;
+
+// Window enumeration callback (file scope for MSVC compatibility)
+_Function_class_(PH_WINDOW_ENUM_CALLBACK)
+static BOOLEAN NTAPI McpEnumWindowProc(
+    _In_ HWND WindowHandle,
+    _In_opt_ PVOID Context
+    )
+    {
+        PMCP_ENUM_WINDOW_CONTEXT context = (PMCP_ENUM_WINDOW_CONTEXT)Context;
+        CLIENT_ID clientId;
+        WCHAR className[256];
+        WCHAR windowText[512];
+        LONG style;
+        LONG exStyle;
+        HWND parentWindow;
+        HWND childWindow;
+        ULONG childCount = 0;
+        ULONG_PTR* childHandles = NULL;
+
+        // Get client ID (process/thread).
+        if (!NT_SUCCESS(PhGetWindowClientId(WindowHandle, &clientId)))
+            return TRUE; // Continue enumeration.
+
+        // Filter by process ID.
+        if (clientId.UniqueProcess != context->ProcessId)
+            return TRUE;
+
+        // Resize array if needed.
+        if (*context->Count >= *context->Capacity)
+        {
+            ULONG newCapacity = *context->Capacity * 2;
+            PMCP_WINDOW_INFO newWindows = PhReAllocate(context->Windows, newCapacity * sizeof(MCP_WINDOW_INFO));
+            if (!newWindows)
+                return FALSE; // Stop enumeration.
+            context->Windows = newWindows;
+            *context->Capacity = newCapacity;
+        }
+
+        {
+            PMCP_WINDOW_INFO windowInfo = &context->Windows[*context->Count];
+
+            memset(windowInfo, 0, sizeof(MCP_WINDOW_INFO));
+
+            windowInfo->WindowHandle = (ULONG_PTR)WindowHandle;
+            windowInfo->ProcessId = clientId.UniqueProcess;
+            windowInfo->ThreadId = clientId.UniqueThread;
+
+            // Get window text.
+            {
+                PPH_STRING windowTextStr = NULL;
+                PhGetWindowTextEx(WindowHandle, PH_GET_WINDOW_TEXT_INTERNAL, &windowTextStr);
+                if (windowTextStr)
+                {
+                    windowInfo->Title = windowTextStr;
+                }
+            }
+
+            // Get class name.
+            if (GetClassName(WindowHandle, className, RTL_NUMBER_OF(className)) > 0)
+            {
+                windowInfo->ClassName = PhCreateString(className);
+            }
+
+            // Get styles.
+            style = (LONG)GetWindowLongPtr(WindowHandle, GWL_STYLE);
+            exStyle = (LONG)GetWindowLongPtr(WindowHandle, GWL_EXSTYLE);
+            windowInfo->Style = (ULONG)style;
+            windowInfo->ExtendedStyle = (ULONG)exStyle;
+
+            // Get parent.
+            parentWindow = GetParent(WindowHandle);
+            if (parentWindow)
+            {
+                windowInfo->ParentHandle = (ULONG_PTR)parentWindow;
+            }
+
+            // Count children.
+            childWindow = GetWindow(WindowHandle, GW_CHILD);
+            while (childWindow)
+            {
+                childCount++;
+                childWindow = GetWindow(childWindow, GW_HWNDNEXT);
+            }
+
+            if (childCount > 0)
+            {
+                childHandles = PhAllocate(childCount * sizeof(ULONG_PTR));
+                if (childHandles)
+                {
+                    ULONG idx = 0;
+                    childWindow = GetWindow(WindowHandle, GW_CHILD);
+                    while (childWindow && idx < childCount)
+                    {
+                        childHandles[idx++] = (ULONG_PTR)childWindow;
+                        childWindow = GetWindow(childWindow, GW_HWNDNEXT);
+                    }
+                    windowInfo->ChildHandles = childHandles;
+                    windowInfo->ChildCount = childCount;
+                }
+                else
+                {
+                    // Allocation failed - don't set ChildCount if we don't have handles
+                    windowInfo->ChildHandles = NULL;
+                    windowInfo->ChildCount = 0;
+                }
+            }
+            else
+            {
+                windowInfo->ChildHandles = NULL;
+                windowInfo->ChildCount = 0;
+            }
+
+            // Z-order is relative position in enumeration (approximate).
+            windowInfo->ZOrder = *context->Count;
+
+            (*context->Count)++;
+        }
+
+        return TRUE; // Continue enumeration.
+}
+
+// Window tree wrapper
+NTSTATUS McpGetWindowTree(
+    _In_ HANDLE ProcessId,
+    _Out_ PMCP_WINDOW_TREE WindowTree
+    )
+{
+    NTSTATUS status;
+    PMCP_WINDOW_INFO windows = NULL;
+    ULONG windowCount = 0;
+    ULONG windowCapacity = 0;
+
+    memset(WindowTree, 0, sizeof(MCP_WINDOW_TREE));
+
+    // Step 1: Enumerate windows.
+    {
+        MCP_ENUM_WINDOW_CONTEXT context;
+
+        windowCapacity = 32;
+        windows = PhAllocate(windowCapacity * sizeof(MCP_WINDOW_INFO));
+        if (!windows)
+            return STATUS_NO_MEMORY;
+
+        context.ProcessId = ProcessId;
+        context.Windows = windows;
+        context.Count = &windowCount;
+        context.Capacity = &windowCapacity;
+
+        // Enumerate top-level windows using System Informer API.
+        PhEnumWindows(McpEnumWindowProc, &context);
+
+        // Also enumerate message-only windows.
+        {
+            HWND messageWindow = NULL;
+            while ((messageWindow = FindWindowEx(HWND_MESSAGE, messageWindow, NULL, NULL)) != NULL)
+            {
+                McpEnumWindowProc(messageWindow, &context);
+            }
+        }
+        
+        // Use context.Windows (which may have been reallocated) instead of the original windows pointer
+        WindowTree->Windows = context.Windows;
+        WindowTree->Count = windowCount;
+    }
+
+    return STATUS_SUCCESS;
+}
+
+// Free functions for new structures
+VOID McpFreeFileHandleList(
+    _Inout_ PMCP_FILE_HANDLE_LIST FileHandleList
+    )
+{
+    ULONG i;
+
+    if (!FileHandleList || !FileHandleList->FileHandles)
+        return;
+
+    for (i = 0; i < FileHandleList->Count; i++)
+    {
+        if (FileHandleList->FileHandles[i].FilePath)
+            PhDereferenceObject(FileHandleList->FileHandles[i].FilePath);
+        if (FileHandleList->FileHandles[i].LockInfo)
+            PhDereferenceObject(FileHandleList->FileHandles[i].LockInfo);
+    }
+
+    PhFree(FileHandleList->FileHandles);
+    FileHandleList->FileHandles = NULL;
+    FileHandleList->Count = 0;
+}
+
+VOID McpFreeNetworkConnectionList(
+    _Inout_ PMCP_NETWORK_CONNECTION_LIST ConnectionList
+    )
+{
+    ULONG i;
+
+    if (!ConnectionList || !ConnectionList->Connections)
+        return;
+
+    for (i = 0; i < ConnectionList->Count; i++)
+    {
+        if (ConnectionList->Connections[i].LocalAddress)
+            PhDereferenceObject(ConnectionList->Connections[i].LocalAddress);
+        if (ConnectionList->Connections[i].RemoteAddress)
+            PhDereferenceObject(ConnectionList->Connections[i].RemoteAddress);
+    }
+
+    PhFree(ConnectionList->Connections);
+    ConnectionList->Connections = NULL;
+    ConnectionList->Count = 0;
+}
+
+VOID McpFreeJobInfo(
+    _Inout_ PMCP_JOB_INFO JobInfo
+    )
+{
+    if (!JobInfo)
+        return;
+
+    if (JobInfo->JobName)
+        PhDereferenceObject(JobInfo->JobName);
+    if (JobInfo->SiblingProcessIds)
+        PhFree(JobInfo->SiblingProcessIds);
+
+    memset(JobInfo, 0, sizeof(MCP_JOB_INFO));
+}
+
+VOID McpFreeJobMemberList(
+    _Inout_ PMCP_JOB_MEMBER_LIST MemberList
+    )
+{
+    if (!MemberList || !MemberList->ProcessIds)
+        return;
+
+    PhFree(MemberList->ProcessIds);
+    MemberList->ProcessIds = NULL;
+    MemberList->Count = 0;
+}
+
+VOID McpFreeMemoryQueryResult(
+    _Inout_ PMCP_MEMORY_QUERY_RESULT MemoryResult
+    )
+{
+    if (!MemoryResult)
+        return;
+
+    if (MemoryResult->HexDump)
+        PhDereferenceObject(MemoryResult->HexDump);
+    if (MemoryResult->AsciiDump)
+        PhDereferenceObject(MemoryResult->AsciiDump);
+
+    memset(MemoryResult, 0, sizeof(MCP_MEMORY_QUERY_RESULT));
+}
+
+VOID McpFreeServiceList(
+    _Inout_ PMCP_SERVICE_LIST ServiceList
+    )
+{
+    ULONG i;
+
+    if (!ServiceList || !ServiceList->Services)
+        return;
+
+    for (i = 0; i < ServiceList->Count; i++)
+    {
+        if (ServiceList->Services[i].ServiceName)
+            PhDereferenceObject(ServiceList->Services[i].ServiceName);
+        if (ServiceList->Services[i].DisplayName)
+            PhDereferenceObject(ServiceList->Services[i].DisplayName);
+    }
+
+    PhFree(ServiceList->Services);
+    ServiceList->Services = NULL;
+    ServiceList->Count = 0;
+}
+
+VOID McpFreeWindowTree(
+    _Inout_ PMCP_WINDOW_TREE WindowTree
+    )
+{
+    ULONG i;
+
+    if (!WindowTree || !WindowTree->Windows)
+        return;
+
+    for (i = 0; i < WindowTree->Count; i++)
+    {
+        if (WindowTree->Windows[i].Title)
+            PhDereferenceObject(WindowTree->Windows[i].Title);
+        if (WindowTree->Windows[i].ClassName)
+            PhDereferenceObject(WindowTree->Windows[i].ClassName);
+        if (WindowTree->Windows[i].ChildHandles)
+            PhFree(WindowTree->Windows[i].ChildHandles);
+    }
+
+    PhFree(WindowTree->Windows);
+    WindowTree->Windows = NULL;
+    WindowTree->Count = 0;
+}
+
+VOID McpFreeModuleSearchResult(
+    _Inout_ PMCP_MODULE_SEARCH_RESULT SearchResult
+    )
+{
+    ULONG i;
+
+    if (!SearchResult || !SearchResult->Matches)
+        return;
+
+    for (i = 0; i < SearchResult->Count; i++)
+    {
+        if (SearchResult->Matches[i].ProcessName)
+            PhDereferenceObject(SearchResult->Matches[i].ProcessName);
+        if (SearchResult->Matches[i].ModuleInfo)
+        {
+            if (SearchResult->Matches[i].ModuleInfo->FileName)
+                PhDereferenceObject(SearchResult->Matches[i].ModuleInfo->FileName);
+            if (SearchResult->Matches[i].ModuleInfo->BaseName)
+                PhDereferenceObject(SearchResult->Matches[i].ModuleInfo->BaseName);
+            PhFree(SearchResult->Matches[i].ModuleInfo);
+        }
+        if (SearchResult->Matches[i].VersionInfo)
+            PhDereferenceObject(SearchResult->Matches[i].VersionInfo);
+        if (SearchResult->Matches[i].CompanyName)
+            PhDereferenceObject(SearchResult->Matches[i].CompanyName);
+    }
+
+    PhFree(SearchResult->Matches);
+    SearchResult->Matches = NULL;
+    SearchResult->Count = 0;
 }
 

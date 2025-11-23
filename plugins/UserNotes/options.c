@@ -34,7 +34,7 @@ VOID AddOrRemoveCollapseServicesOnStart(
     )
 {
     // This is for backwards compat with PhCsCollapseServicesOnStart (dmex)
-    // https://github.com/winsiderss/systeminformer/issues/519
+    // https://github.com/illustress/systeminformer/issues/519
 
     if (CollapseServicesOnStart)
     {

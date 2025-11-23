@@ -1,0 +1,30 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "title": "Service Information",
+  "description": "Information about a Windows service",
+  "properties": {
+    "serviceName": {
+      "type": "string",
+      "description": "Service name"
+    },
+    "displayName": {
+      "type": "string",
+      "description": "Service display name"
+    },
+    "processId": {
+      "type": "integer",
+      "description": "Process ID hosting the service"
+    },
+    "state": {
+      "type": "integer",
+      "description": "Service state (SERVICE_STOPPED, SERVICE_RUNNING, etc.)"
+    },
+    "serviceType": {
+      "type": "integer",
+      "description": "Service type (SERVICE_WIN32_OWN_PROCESS, SERVICE_WIN32_SHARE_PROCESS, etc.)"
+    }
+  },
+  "required": ["serviceName", "processId", "state", "serviceType"]
+}
+

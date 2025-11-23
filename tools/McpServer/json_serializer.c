@@ -565,3 +565,560 @@ PVOID McpSerializeHandleList(
     return jsonArray;
 }
 
+PVOID McpSerializeFileHandleList(
+    _In_ PMCP_FILE_HANDLE_LIST FileHandleList
+    )
+{
+    PVOID jsonArray;
+    ULONG i;
+
+    if (!FileHandleList)
+        return NULL;
+
+    jsonArray = PhCreateJsonArray();
+    if (!jsonArray)
+        return NULL;
+
+    for (i = 0; i < FileHandleList->Count; i++)
+    {
+        PVOID fileHandleJson;
+        PMCP_FILE_HANDLE_INFO fileHandleInfo = &FileHandleList->FileHandles[i];
+
+        fileHandleJson = PhCreateJsonObject();
+        if (!fileHandleJson)
+        {
+            PhFreeJsonObject(jsonArray);
+            return NULL;
+        }
+
+        PhAddJsonObjectUInt64(fileHandleJson, "handleValue", HandleToUlong(fileHandleInfo->HandleValue));
+        PhAddJsonObjectUInt64(fileHandleJson, "processId", HandleToUlong(fileHandleInfo->ProcessId));
+        PhAddJsonObjectUInt64(fileHandleJson, "accessMask", fileHandleInfo->AccessMask);
+        PhAddJsonObjectUInt64(fileHandleJson, "shareMode", fileHandleInfo->ShareMode);
+
+        if (!McpAddUtf16JsonField(fileHandleJson, "filePath", fileHandleInfo->FilePath))
+        {
+            PhFreeJsonObject(fileHandleJson);
+            PhFreeJsonObject(jsonArray);
+            return NULL;
+        }
+
+        if (!McpAddUtf16JsonField(fileHandleJson, "lockInfo", fileHandleInfo->LockInfo))
+        {
+            PhFreeJsonObject(fileHandleJson);
+            PhFreeJsonObject(jsonArray);
+            return NULL;
+        }
+
+        PhAddJsonArrayObject(jsonArray, fileHandleJson);
+    }
+
+    return jsonArray;
+}
+
+PVOID McpSerializeNetworkConnectionList(
+    _In_ PMCP_NETWORK_CONNECTION_LIST ConnectionList
+    )
+{
+    PVOID jsonArray;
+    ULONG i;
+
+    if (!ConnectionList)
+        return NULL;
+
+    jsonArray = PhCreateJsonArray();
+    if (!jsonArray)
+        return NULL;
+
+    for (i = 0; i < ConnectionList->Count; i++)
+    {
+        PVOID connectionJson;
+        PMCP_NETWORK_CONNECTION_INFO connInfo = &ConnectionList->Connections[i];
+        PPH_STRING createTimeString = NULL;
+
+        connectionJson = PhCreateJsonObject();
+        if (!connectionJson)
+        {
+            PhFreeJsonObject(jsonArray);
+            return NULL;
+        }
+
+        PhAddJsonObjectUInt64(connectionJson, "protocolType", connInfo->ProtocolType);
+        PhAddJsonObjectUInt64(connectionJson, "localPort", connInfo->LocalPort);
+        PhAddJsonObjectUInt64(connectionJson, "remotePort", connInfo->RemotePort);
+        PhAddJsonObjectUInt64(connectionJson, "state", connInfo->State);
+        PhAddJsonObjectUInt64(connectionJson, "processId", HandleToUlong(connInfo->ProcessId));
+
+        if (!McpAddUtf16JsonField(connectionJson, "localAddress", connInfo->LocalAddress))
+        {
+            PhFreeJsonObject(connectionJson);
+            PhFreeJsonObject(jsonArray);
+            return NULL;
+        }
+
+        if (!McpAddUtf16JsonField(connectionJson, "remoteAddress", connInfo->RemoteAddress))
+        {
+            PhFreeJsonObject(connectionJson);
+            PhFreeJsonObject(jsonArray);
+            return NULL;
+        }
+
+        // Format create time as ISO-8601
+        if (connInfo->CreateTime.QuadPart != 0)
+        {
+            createTimeString = McpFormatIso8601Time(&connInfo->CreateTime);
+            if (createTimeString)
+            {
+                if (!McpAddUtf16JsonField(connectionJson, "createTime", createTimeString))
+                {
+                    PhDereferenceObject(createTimeString);
+                    PhFreeJsonObject(connectionJson);
+                    PhFreeJsonObject(jsonArray);
+                    return NULL;
+                }
+                PhDereferenceObject(createTimeString);
+            }
+            else
+            {
+                PhAddJsonObject(connectionJson, "createTime", "");
+            }
+        }
+        else
+        {
+            PhAddJsonObject(connectionJson, "createTime", "");
+        }
+
+        PhAddJsonArrayObject(jsonArray, connectionJson);
+    }
+
+    return jsonArray;
+}
+
+PVOID McpSerializeJobInfo(
+    _In_ PMCP_JOB_INFO JobInfo
+    )
+{
+    PVOID jobJson;
+    PVOID basicLimitsJson;
+    PVOID extendedLimitsJson;
+    PVOID uiRestrictionsJson;
+    PVOID siblingArray;
+    ULONG i;
+
+    if (!JobInfo)
+        return NULL;
+
+    jobJson = PhCreateJsonObject();
+    if (!jobJson)
+        return NULL;
+
+    PhAddJsonObjectUInt64(jobJson, "processId", HandleToUlong(JobInfo->ProcessId));
+    PhAddJsonObjectUInt64(jobJson, "isInJob", JobInfo->IsInJob ? 1 : 0);
+    PhAddJsonObjectUInt64(jobJson, "limitFlags", JobInfo->LimitFlags);
+
+    if (!McpAddUtf16JsonField(jobJson, "jobName", JobInfo->JobName))
+    {
+        PhFreeJsonObject(jobJson);
+        return NULL;
+    }
+
+    // Serialize basic limits
+    basicLimitsJson = PhCreateJsonObject();
+    if (basicLimitsJson)
+    {
+        PhAddJsonObjectInt64(basicLimitsJson, "perProcessUserTimeLimit", JobInfo->BasicLimits.PerProcessUserTimeLimit.QuadPart);
+        PhAddJsonObjectInt64(basicLimitsJson, "perJobUserTimeLimit", JobInfo->BasicLimits.PerJobUserTimeLimit.QuadPart);
+        PhAddJsonObjectUInt64(basicLimitsJson, "limitFlags", JobInfo->BasicLimits.LimitFlags);
+        PhAddJsonObjectUInt64(basicLimitsJson, "minimumWorkingSetSize", JobInfo->BasicLimits.MinimumWorkingSetSize);
+        PhAddJsonObjectUInt64(basicLimitsJson, "maximumWorkingSetSize", JobInfo->BasicLimits.MaximumWorkingSetSize);
+        PhAddJsonObjectUInt64(basicLimitsJson, "activeProcessLimit", JobInfo->BasicLimits.ActiveProcessLimit);
+        PhAddJsonObjectUInt64(basicLimitsJson, "affinity", JobInfo->BasicLimits.Affinity);
+        PhAddJsonObjectUInt64(basicLimitsJson, "priorityClass", JobInfo->BasicLimits.PriorityClass);
+        PhAddJsonObjectUInt64(basicLimitsJson, "schedulingClass", JobInfo->BasicLimits.SchedulingClass);
+        PhAddJsonObjectValue(jobJson, "basicLimits", basicLimitsJson);
+    }
+
+    // Serialize extended limits (simplified - just key fields)
+    extendedLimitsJson = PhCreateJsonObject();
+    if (extendedLimitsJson)
+    {
+        PhAddJsonObjectUInt64(extendedLimitsJson, "processMemoryLimit", JobInfo->ExtendedLimits.ProcessMemoryLimit);
+        PhAddJsonObjectUInt64(extendedLimitsJson, "jobMemoryLimit", JobInfo->ExtendedLimits.JobMemoryLimit);
+        PhAddJsonObjectUInt64(extendedLimitsJson, "peakProcessMemoryUsed", JobInfo->ExtendedLimits.PeakProcessMemoryUsed);
+        PhAddJsonObjectUInt64(extendedLimitsJson, "peakJobMemoryUsed", JobInfo->ExtendedLimits.PeakJobMemoryUsed);
+        PhAddJsonObjectValue(jobJson, "extendedLimits", extendedLimitsJson);
+    }
+
+    // Serialize UI restrictions
+    uiRestrictionsJson = PhCreateJsonObject();
+    if (uiRestrictionsJson)
+    {
+        PhAddJsonObjectUInt64(uiRestrictionsJson, "uIRestrictionsClass", JobInfo->UIRestrictions.UIRestrictionsClass);
+        PhAddJsonObjectValue(jobJson, "uiRestrictions", uiRestrictionsJson);
+    }
+
+    // Serialize sibling process IDs
+    siblingArray = PhCreateJsonArray();
+    if (siblingArray)
+    {
+        for (i = 0; i < JobInfo->SiblingProcessCount; i++)
+        {
+            PVOID intObj = json_object_new_int64((INT64)HandleToUlong(JobInfo->SiblingProcessIds[i]));
+            if (intObj)
+            {
+                PhAddJsonArrayObject(siblingArray, intObj);
+            }
+        }
+        PhAddJsonObjectValue(jobJson, "siblingProcessIds", siblingArray);
+    }
+
+    return jobJson;
+}
+
+PVOID McpSerializeJobMemberList(
+    _In_ PMCP_JOB_MEMBER_LIST MemberList
+    )
+{
+    PVOID jsonArray;
+    ULONG i;
+
+    if (!MemberList)
+        return NULL;
+
+    jsonArray = PhCreateJsonArray();
+    if (!jsonArray)
+        return NULL;
+
+    for (i = 0; i < MemberList->Count; i++)
+    {
+        PVOID intObj = json_object_new_int64((INT64)HandleToUlong(MemberList->ProcessIds[i]));
+        if (intObj)
+        {
+            PhAddJsonArrayObject(jsonArray, intObj);
+        }
+    }
+
+    return jsonArray;
+}
+
+PVOID McpSerializeMemoryQueryResult(
+    _In_ PMCP_MEMORY_QUERY_RESULT MemoryResult
+    )
+{
+    PVOID memoryJson;
+    PPH_STRING baseAddressString = NULL;
+
+    if (!MemoryResult)
+        return NULL;
+
+    memoryJson = PhCreateJsonObject();
+    if (!memoryJson)
+        return NULL;
+
+    // Format base address as hex string
+    if (MemoryResult->BaseAddress)
+    {
+        baseAddressString = McpFormatPointer(MemoryResult->BaseAddress);
+        if (baseAddressString)
+        {
+            if (!McpAddUtf16JsonField(memoryJson, "baseAddress", baseAddressString))
+            {
+                PhDereferenceObject(baseAddressString);
+                PhFreeJsonObject(memoryJson);
+                return NULL;
+            }
+            PhDereferenceObject(baseAddressString);
+        }
+        else
+        {
+            PhAddJsonObject(memoryJson, "baseAddress", "");
+        }
+    }
+    else
+    {
+        PhAddJsonObject(memoryJson, "baseAddress", "");
+    }
+
+    PhAddJsonObjectUInt64(memoryJson, "size", MemoryResult->Size);
+    PhAddJsonObjectUInt64(memoryJson, "isReadable", MemoryResult->IsReadable ? 1 : 0);
+
+    if (!McpAddUtf16JsonField(memoryJson, "hexDump", MemoryResult->HexDump))
+    {
+        PhFreeJsonObject(memoryJson);
+        return NULL;
+    }
+
+    if (!McpAddUtf16JsonField(memoryJson, "asciiDump", MemoryResult->AsciiDump))
+    {
+        PhFreeJsonObject(memoryJson);
+        return NULL;
+    }
+
+    return memoryJson;
+}
+
+PVOID McpSerializeServiceList(
+    _In_ PMCP_SERVICE_LIST ServiceList
+    )
+{
+    PVOID jsonArray;
+    ULONG i;
+
+    if (!ServiceList)
+        return NULL;
+
+    jsonArray = PhCreateJsonArray();
+    if (!jsonArray)
+        return NULL;
+
+    for (i = 0; i < ServiceList->Count; i++)
+    {
+        PVOID serviceJson;
+        PMCP_SERVICE_INFO serviceInfo = &ServiceList->Services[i];
+
+        serviceJson = PhCreateJsonObject();
+        if (!serviceJson)
+        {
+            PhFreeJsonObject(jsonArray);
+            return NULL;
+        }
+
+        PhAddJsonObjectUInt64(serviceJson, "processId", HandleToUlong(serviceInfo->ProcessId));
+        PhAddJsonObjectUInt64(serviceJson, "state", serviceInfo->State);
+        PhAddJsonObjectUInt64(serviceJson, "serviceType", serviceInfo->ServiceType);
+
+        if (!McpAddUtf16JsonField(serviceJson, "serviceName", serviceInfo->ServiceName))
+        {
+            PhFreeJsonObject(serviceJson);
+            PhFreeJsonObject(jsonArray);
+            return NULL;
+        }
+
+        if (!McpAddUtf16JsonField(serviceJson, "displayName", serviceInfo->DisplayName))
+        {
+            PhFreeJsonObject(serviceJson);
+            PhFreeJsonObject(jsonArray);
+            return NULL;
+        }
+
+        PhAddJsonArrayObject(jsonArray, serviceJson);
+    }
+
+    return jsonArray;
+}
+
+PVOID McpSerializeWindowTree(
+    _In_ PMCP_WINDOW_TREE WindowTree
+    )
+{
+    PVOID jsonArray;
+    ULONG i;
+
+    if (!WindowTree)
+        return NULL;
+
+    jsonArray = PhCreateJsonArray();
+    if (!jsonArray)
+        return NULL;
+
+    for (i = 0; i < WindowTree->Count; i++)
+    {
+        PVOID windowJson;
+        PMCP_WINDOW_INFO windowInfo = &WindowTree->Windows[i];
+        PVOID childArray;
+        ULONG j;
+
+        windowJson = PhCreateJsonObject();
+        if (!windowJson)
+        {
+            PhFreeJsonObject(jsonArray);
+            return NULL;
+        }
+
+        PhAddJsonObjectUInt64(windowJson, "windowHandle", windowInfo->WindowHandle);
+        PhAddJsonObjectUInt64(windowJson, "processId", HandleToUlong(windowInfo->ProcessId));
+        PhAddJsonObjectUInt64(windowJson, "threadId", HandleToUlong(windowInfo->ThreadId));
+        PhAddJsonObjectUInt64(windowJson, "style", windowInfo->Style);
+        PhAddJsonObjectUInt64(windowJson, "extendedStyle", windowInfo->ExtendedStyle);
+        PhAddJsonObjectUInt64(windowJson, "parentHandle", windowInfo->ParentHandle);
+        PhAddJsonObjectUInt64(windowJson, "zOrder", windowInfo->ZOrder);
+
+        if (!McpAddUtf16JsonField(windowJson, "title", windowInfo->Title))
+        {
+            PhFreeJsonObject(windowJson);
+            PhFreeJsonObject(jsonArray);
+            return NULL;
+        }
+
+        if (!McpAddUtf16JsonField(windowJson, "className", windowInfo->ClassName))
+        {
+            PhFreeJsonObject(windowJson);
+            PhFreeJsonObject(jsonArray);
+            return NULL;
+        }
+
+        // Serialize child handles array
+        childArray = PhCreateJsonArray();
+        if (childArray && windowInfo->ChildHandles && windowInfo->ChildCount > 0)
+        {
+            for (j = 0; j < windowInfo->ChildCount; j++)
+            {
+                PVOID intObj = json_object_new_uint64(windowInfo->ChildHandles[j]);
+                if (intObj)
+                {
+                    PhAddJsonArrayObject(childArray, intObj);
+                }
+            }
+            PhAddJsonObjectValue(windowJson, "childHandles", childArray);
+        }
+        else if (childArray)
+        {
+            // Empty array if no children or allocation failed
+            PhAddJsonObjectValue(windowJson, "childHandles", childArray);
+        }
+
+        PhAddJsonArrayObject(jsonArray, windowJson);
+    }
+
+    return jsonArray;
+}
+
+PVOID McpSerializeModuleSearchResult(
+    _In_ PMCP_MODULE_SEARCH_RESULT SearchResult
+    )
+{
+    PVOID jsonArray;
+    ULONG i;
+
+    if (!SearchResult)
+        return NULL;
+
+    jsonArray = PhCreateJsonArray();
+    if (!jsonArray)
+        return NULL;
+
+    for (i = 0; i < SearchResult->Count; i++)
+    {
+        PVOID matchJson;
+        PMCP_MODULE_SEARCH_MATCH match = &SearchResult->Matches[i];
+        PVOID moduleJson;
+        PPH_STRING baseAddressString = NULL;
+        PPH_STRING entryPointString = NULL;
+
+        matchJson = PhCreateJsonObject();
+        if (!matchJson)
+        {
+            PhFreeJsonObject(jsonArray);
+            return NULL;
+        }
+
+        PhAddJsonObjectUInt64(matchJson, "processId", HandleToUlong(match->ProcessId));
+
+        if (!McpAddUtf16JsonField(matchJson, "processName", match->ProcessName))
+        {
+            PhFreeJsonObject(matchJson);
+            PhFreeJsonObject(jsonArray);
+            return NULL;
+        }
+
+        if (!McpAddUtf16JsonField(matchJson, "versionInfo", match->VersionInfo))
+        {
+            PhFreeJsonObject(matchJson);
+            PhFreeJsonObject(jsonArray);
+            return NULL;
+        }
+
+        if (!McpAddUtf16JsonField(matchJson, "companyName", match->CompanyName))
+        {
+            PhFreeJsonObject(matchJson);
+            PhFreeJsonObject(jsonArray);
+            return NULL;
+        }
+
+        // Serialize module info
+        if (match->ModuleInfo)
+        {
+            moduleJson = PhCreateJsonObject();
+            if (moduleJson)
+            {
+                // Format base address as hex string
+                if (match->ModuleInfo->BaseAddress)
+                {
+                    baseAddressString = McpFormatPointer(match->ModuleInfo->BaseAddress);
+                    if (baseAddressString)
+                    {
+                        if (!McpAddUtf16JsonField(moduleJson, "baseAddress", baseAddressString))
+                        {
+                            PhDereferenceObject(baseAddressString);
+                            PhFreeJsonObject(moduleJson);
+                            PhFreeJsonObject(matchJson);
+                            PhFreeJsonObject(jsonArray);
+                            return NULL;
+                        }
+                        PhDereferenceObject(baseAddressString);
+                    }
+                    else
+                    {
+                        PhAddJsonObject(moduleJson, "baseAddress", "");
+                    }
+                }
+                else
+                {
+                    PhAddJsonObject(moduleJson, "baseAddress", "");
+                }
+
+                PhAddJsonObjectUInt64(moduleJson, "size", match->ModuleInfo->Size);
+                PhAddJsonObjectUInt64(moduleJson, "loadCount", match->ModuleInfo->LoadCount);
+
+                if (!McpAddUtf16JsonField(moduleJson, "fileName", match->ModuleInfo->FileName))
+                {
+                    PhFreeJsonObject(moduleJson);
+                    PhFreeJsonObject(matchJson);
+                    PhFreeJsonObject(jsonArray);
+                    return NULL;
+                }
+
+                if (!McpAddUtf16JsonField(moduleJson, "baseName", match->ModuleInfo->BaseName))
+                {
+                    PhFreeJsonObject(moduleJson);
+                    PhFreeJsonObject(matchJson);
+                    PhFreeJsonObject(jsonArray);
+                    return NULL;
+                }
+
+                // Format entry point as hex string
+                if (match->ModuleInfo->EntryPoint)
+                {
+                    entryPointString = McpFormatPointer(match->ModuleInfo->EntryPoint);
+                    if (entryPointString)
+                    {
+                        if (!McpAddUtf16JsonField(moduleJson, "entryPoint", entryPointString))
+                        {
+                            PhDereferenceObject(entryPointString);
+                            PhFreeJsonObject(moduleJson);
+                            PhFreeJsonObject(matchJson);
+                            PhFreeJsonObject(jsonArray);
+                            return NULL;
+                        }
+                        PhDereferenceObject(entryPointString);
+                    }
+                    else
+                    {
+                        PhAddJsonObject(moduleJson, "entryPoint", "");
+                    }
+                }
+                else
+                {
+                    PhAddJsonObject(moduleJson, "entryPoint", "");
+                }
+
+                PhAddJsonObjectValue(matchJson, "moduleInfo", moduleJson);
+            }
+        }
+
+        PhAddJsonArrayObject(jsonArray, matchJson);
+    }
+
+    return jsonArray;
+}
+

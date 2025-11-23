@@ -4,26 +4,47 @@
 
 The System Informer MCP server exposes process inspection capabilities through the Model Context Protocol (MCP), allowing AI agents to query system information without requiring the System Informer GUI.
 
-## MVP Scope
+## Tool Overview
 
-The initial implementation (MVP) provides:
+The MCP server provides comprehensive system inspection capabilities:
 
-- **Process enumeration**: List all running processes
+### Core Process Tools
+
+- **Process enumeration**: List all running processes with filtering
 - **Process details**: Get detailed information about specific processes (with optional environment variables)
 - **Thread enumeration**: List all threads for a process
 - **Module enumeration**: List all loaded modules/DLLs for a process
 - **Memory region enumeration**: List all memory regions for a process
 - **Handle enumeration**: List all open handles for a process
+
+### Advanced Inspection Tools
+
+- **File handle enumeration**: Enumerate file handles with paths, access masks, and lock information
+- **Network connection enumeration**: List active TCP/UDP connections per process or system-wide
+- **Job object inspection**: Query job object details, limits, and member processes
+- **Memory reading**: Read process memory with hex/ASCII dumps (up to 64KB)
+- **Service mapping**: Map Windows services to their hosting processes
+- **Module search**: Find processes with specific loaded modules (by name or hash)
+- **Window enumeration**: Get window information for GUI processes
+
+### Process Control Tools (Admin Required)
+
+- **Process suspension**: Suspend all threads of a process
+- **Process resumption**: Resume all threads of a process
+- **Minidump generation**: Create process memory dumps (minimal, normal, or full)
+
+### Protocol & Validation
+
 - **JSON-RPC 2.0**: Standard protocol over stdio
-- **JSON schemas**: Validated response formats
+- **JSON schemas**: Validated response formats for all tools
+- **MCP stdio framing**: Content-Length headers for reliable communication
 
-## Out of Scope (MVP)
+## Out of Scope
 
-- Network connection introspection
-- Service control operations
-- Write operations (terminate, suspend, resume, etc.)
+- Process termination
 - Authentication and authorization
-- Multi-transport support
+- Multi-transport support (HTTP, WebSocket)
+- Real-time monitoring and event notifications
 
 ## Architecture
 
@@ -110,7 +131,62 @@ The Content-Length header specifies the exact number of bytes in the JSON body. 
 - `PhEnumHandlesGeneric()` - Primary method for handle enumeration (process-specific with snapshot)
 - `PhEnumProcessHandles()` - Fallback method (Windows 8+, process-specific)
 - `PhGetHandleInformation()` - Get handle object name and type
+- `PhGetHandleInformationEx()` - Get extended handle information including file object metadata
+- `PhGetHandleFileName()` - Get file path from file handle
 - May require `SeDebugPrivilege` for cross-process handle enumeration
+
+### File Handle Operations
+
+- `PhEnumHandlesGeneric()` - Enumerate handles with filtering by object type
+- `PhGetHandleInformationEx()` - Get file handle metadata (access mask, share mode)
+- `PhGetHandleFileName()` - Resolve file path from handle
+
+### Network Operations
+
+- `PhEnumNetworkItemsByProcessId()` - Enumerate network connections for a specific process
+- `PhGetNetworkConnections()` - Get all network connections (system-wide)
+- Supports TCP4, TCP6, UDP4, UDP6 protocols
+- Includes connection state information
+
+### Job Object Operations
+
+- `KphOpenProcessJob()` - Open job object for a process (requires KPH)
+- `NtIsProcessInJob()` - Check if process is in a job (fallback)
+- `PhGetJobExtendedLimits()` - Get job limit information
+- `PhGetJobBasicUIRestrictions()` - Get UI restriction information
+- `KphGetJobProcessIds()` - Enumerate processes in a job (requires KPH)
+
+### Memory Operations
+
+- `PhReadVirtualMemory()` - Read process memory
+- `NtReadVirtualMemory()` - Native memory reading API
+- Supports hex dump and ASCII representation generation
+
+### Process Control Operations
+
+- `NtSuspendProcess()` - Suspend all threads in a process
+- `NtResumeProcess()` - Resume all threads in a process
+- Requires `PROCESS_SUSPEND_RESUME` access and administrator privileges
+
+### Service Operations
+
+- `PhEnumServices()` - Enumerate all Windows services
+- Service Control Manager (SCM) integration for service-to-process mapping
+
+### Window Operations
+
+- `PhEnumWindows()` - Enumerate top-level windows
+- `PhGetWindowClientId()` - Get process/thread ID from window handle
+- `PhGetWindowTextEx()` - Get window title text
+- `GetClassName()` - Get window class name
+- `GetWindowLongPtr()` - Get window styles
+- `EnumChildWindows()` - Enumerate child windows
+
+### Minidump Operations
+
+- `PhWriteMiniDumpProcess()` - Generate process minidump
+- Supports multiple dump types (minimal, normal, full)
+- Automatic path generation with timestamps
 
 ### Data Structures
 
@@ -118,6 +194,13 @@ The Content-Length header specifies the exact number of bytes in the JSON body. 
 - `MCP_PROCESS_INFO` - Neutral process structure for serialization
 - `MCP_THREAD_LIST`, `MCP_MODULE_LIST`, `MCP_MEMORY_LIST`, `MCP_HANDLE_LIST` - Container structures
 - `MCP_THREAD_INFO`, `MCP_MODULE_INFO`, `MCP_MEMORY_REGION_INFO`, `MCP_HANDLE_INFO` - Per-record structures
+- `MCP_FILE_HANDLE_INFO`, `MCP_FILE_HANDLE_LIST` - File handle structures
+- `MCP_NETWORK_CONNECTION_INFO`, `MCP_NETWORK_CONNECTION_LIST` - Network connection structures
+- `MCP_JOB_INFO`, `MCP_JOB_MEMBER_LIST` - Job object structures
+- `MCP_MEMORY_QUERY_RESULT` - Memory query result structure
+- `MCP_SERVICE_INFO`, `MCP_SERVICE_LIST` - Service information structures
+- `MCP_WINDOW_INFO`, `MCP_WINDOW_TREE` - Window information structures
+- `MCP_MODULE_SEARCH_RESULT`, `MCP_MODULE_SEARCH_MATCH` - Module search structures
 
 ## Schema Validation
 
@@ -129,6 +212,13 @@ JSON schemas are located in `tools/McpServer/schemas/`:
 - `module_info.json` - Module/DLL information schema
 - `memory_region_info.json` - Memory region information schema
 - `handle_info.json` - Handle information schema
+- `file_handle_info.json` - File handle information schema (includes path, access mask, share mode, lock info)
+- `network_connection_info.json` - Network connection schema (includes protocol, addresses, ports, state)
+- `job_info.json` - Job object schema (includes limits, UI restrictions, member process IDs)
+- `memory_query_result.json` - Memory query result schema (includes hex dump and ASCII dump)
+- `service_info.json` - Service information schema (includes service name, display name, status, type)
+- `window_info.json` - Window information schema (includes title, class, styles, parent/child relationships)
+- `module_search_result.json` - Module search result schema (includes process info and module details)
 
 Schemas follow JSON Schema Draft 7 and can be validated using standard tools. Schemas are automatically copied to the output directory during build.
 
@@ -211,6 +301,155 @@ Schemas follow JSON Schema Draft 7 and can be validated using standard tools. Sc
 }
 ```
 
+### List Open Files
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "list_open_files",
+  "params": {
+    "processId": 1234,
+    "filePathFilter": "C:\\Windows"
+  },
+  "id": 7
+}
+```
+
+### List Network Connections
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "list_network_connections",
+  "params": {
+    "processId": 1234
+  },
+  "id": 8
+}
+```
+
+### Get Job Details
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "get_job_details",
+  "params": {
+    "processId": 1234
+  },
+  "id": 9
+}
+```
+
+### List Job Members
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "list_job_members",
+  "params": {
+    "processId": 1234
+  },
+  "id": 10
+}
+```
+
+### Capture Minidump
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "capture_minidump",
+  "params": {
+    "processId": 1234,
+    "dumpType": 2,
+    "outputPath": "C:\\dumps\\process_1234.dmp"
+  },
+  "id": 11
+}
+```
+
+### Query Process Memory
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "query_process_memory",
+  "params": {
+    "processId": 1234,
+    "baseAddress": "0x7FF123456789",
+    "size": 512
+  },
+  "id": 12
+}
+```
+
+### Suspend Process
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "suspend_process",
+  "params": {
+    "processId": 1234
+  },
+  "id": 13
+}
+```
+
+### Resume Process
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "resume_process",
+  "params": {
+    "processId": 1234
+  },
+  "id": 14
+}
+```
+
+### List Services by Process
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "list_services_by_process",
+  "params": {
+    "processId": 1234
+  },
+  "id": 15
+}
+```
+
+### Search Modules
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "search_modules",
+  "params": {
+    "moduleName": "kernel32",
+    "processIdFilter": 1234
+  },
+  "id": 16
+}
+```
+
+### Get Window Tree
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "get_window_tree",
+  "params": {
+    "processId": 1234
+  },
+  "id": 17
+}
+```
+
 ### Response Format
 
 ```json
@@ -290,6 +529,97 @@ Most operations require:
 - Only included when `includeEnvironment` parameter is explicitly set to `true`
 - Can be large, so opt-in design avoids unnecessary performance cost
 
+### File Handle Enumeration
+
+- Process-specific: Requires `PROCESS_QUERY_INFORMATION`
+- System-wide: Requires `SeDebugPrivilege`
+- Returns `STATUS_PRIVILEGE_NOT_HELD` if system-wide enumeration attempted without privileges
+
+### Network Connection Enumeration
+
+- No special privileges required
+- Uses System Informer's network provider (`netprv.c`)
+- Supports both IPv4 and IPv6 connections
+
+### Job Object Queries
+
+- Requires KPH (KSystemInformer) for full functionality
+- Falls back to `NtIsProcessInJob` if KPH unavailable
+- May return limited information without KPH
+
+### Memory Reading
+
+- Requires `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ` access
+- Maximum 64KB per query to prevent resource exhaustion
+- Returns `STATUS_ACCESS_DENIED` if memory is not readable
+
+### Process Control (Suspend/Resume)
+
+- Requires `PROCESS_SUSPEND_RESUME` access
+- Requires administrator privileges (elevated process)
+- Returns `STATUS_PRIVILEGE_NOT_HELD` if not elevated
+
+### Minidump Generation
+
+- Requires `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_DUMP` access
+- Some dump types may require administrator privileges
+- Full dumps can be very large (entire process memory)
+
+### Service Enumeration
+
+- No special privileges required
+- Uses Service Control Manager (SCM) APIs
+- May require elevated privileges for some service information
+
+### Window Enumeration
+
+- No special privileges required
+- Uses standard Windows window enumeration APIs
+- Only returns windows for the specified process
+
+## Network Connection States
+
+TCP connection states returned by `list_network_connections`:
+
+- `LISTENING`: Server socket waiting for connections
+- `ESTABLISHED`: Active connection
+- `TIME_WAIT`: Connection closing, waiting for timeout
+- `CLOSE_WAIT`: Remote side closed, local side waiting to close
+- `FIN_WAIT_1`, `FIN_WAIT_2`: Connection closing states
+- `CLOSING`: Both sides closing simultaneously
+- `LAST_ACK`: Final acknowledgment state
+- `SYN_SENT`, `SYN_RECEIVED`: Connection establishment states
+
+UDP connections show no state (stateless protocol).
+
+## Job Object Limits
+
+Job objects can enforce various limits on member processes:
+
+- **CPU Limits**: Per-job CPU rate limits, CPU affinity
+- **Memory Limits**: Working set limits, commit charge limits
+- **I/O Limits**: I/O rate limits, I/O priority
+- **UI Restrictions**: Desktop access, system parameters, display settings
+- **Process Limits**: Maximum number of processes, active processes
+
+The `get_job_details` tool returns these limits when available.
+
+## Minidump Types
+
+The `capture_minidump` tool supports three dump types:
+
+1. **Minimal (0)**: Basic process information, thread stacks, loaded modules
+   - Smallest size, fastest generation
+   - Useful for basic crash analysis
+
+2. **Normal (1)**: Includes handle data, unloaded modules, memory info, thread info
+   - Balanced size and information
+   - Most common choice for debugging
+
+3. **Full (2)**: Complete memory dump with all process memory
+   - Largest size, includes all memory pages
+   - Useful for complete forensic analysis
+
 ## Future Enhancements
 
 1. **Filtering and Pagination**
@@ -308,3 +638,14 @@ Most operations require:
    - HTTP/HTTPS server
    - WebSocket support
    - Named pipes
+
+4. **Additional Operations**
+   - Process termination
+   - Thread creation/termination
+   - Memory writing (with safety checks)
+   - Registry key enumeration
+
+5. **Real-time Monitoring**
+   - Event notifications for process creation/termination
+   - Network connection monitoring
+   - Performance counter subscriptions

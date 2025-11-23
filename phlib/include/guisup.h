@@ -826,7 +826,7 @@ FORCEINLINE VOID PhBringWindowToTop(
     // Move the window to the top of the Z-order. (dmex)
     // This is a workaround for a Windows or third party issue breaking
     // SetForegroundWindow and displaying the main window behind other programs.
-    // https://github.com/winsiderss/systeminformer/issues/639
+    // https://github.com/illustress/systeminformer/issues/639
 
     SetWindowPos(
         WindowHandle,
