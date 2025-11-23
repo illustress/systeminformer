@@ -1,0 +1,30 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "title": "Handle Information",
+  "description": "Information about an open handle",
+  "properties": {
+    "handleValue": {
+      "type": "integer",
+      "description": "Handle value"
+    },
+    "handleType": {
+      "type": "integer",
+      "description": "Handle type (File, Key, Process, Thread, etc.)"
+    },
+    "objectName": {
+      "type": "string",
+      "description": "Object name (if available)"
+    },
+    "accessMask": {
+      "type": "integer",
+      "description": "Access mask"
+    },
+    "processId": {
+      "type": "integer",
+      "description": "Process ID owning the handle (for system-wide enumeration)"
+    }
+  },
+  "required": ["handleValue", "handleType"]
+}
+

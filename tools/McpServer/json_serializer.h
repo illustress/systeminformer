@@ -22,5 +22,21 @@ PVOID McpSerializeProcessList(
     _In_ BOOLEAN IncludeStats
     );
 
+PVOID McpSerializeThreadList(
+    _In_ PMCP_THREAD_LIST ThreadList
+    );
+
+PVOID McpSerializeModuleList(
+    _In_ PMCP_MODULE_LIST ModuleList
+    );
+
+PVOID McpSerializeMemoryList(
+    _In_ PMCP_MEMORY_LIST MemoryList
+    );
+
+PVOID McpSerializeHandleList(
+    _In_ PMCP_HANDLE_LIST HandleList
+    );
+
 #endif
 

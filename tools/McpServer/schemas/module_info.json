@@ -1,0 +1,33 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "title": "Module Information",
+  "description": "Information about a loaded module/DLL",
+  "properties": {
+    "baseAddress": {
+      "type": "string",
+      "description": "Base address (hex string)"
+    },
+    "size": {
+      "type": "integer",
+      "description": "Module size in bytes"
+    },
+    "fileName": {
+      "type": "string",
+      "description": "Full path to module file"
+    },
+    "baseName": {
+      "type": "string",
+      "description": "Base name of module file"
+    },
+    "loadCount": {
+      "type": "integer",
+      "description": "Load count"
+    },
+    "entryPoint": {
+      "type": "string",
+      "description": "Entry point address (hex string)"
+    }
+  },
+  "required": ["baseAddress", "size"]
+}

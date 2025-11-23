@@ -162,6 +162,7 @@ Gets detailed information about a specific process.
 
 **Parameters:**
 - `processId` (required, integer): Process ID (PID)
+- `includeEnvironment` (optional, boolean): Include environment variables (requires PROCESS_VM_READ access, default: false)
 
 **Response:** Process information object (see `schemas/process_info.json`)
 
@@ -171,17 +172,120 @@ Gets detailed information about a specific process.
   "jsonrpc": "2.0",
   "method": "get_process_details",
   "params": {
-    "processId": 1234
+    "processId": 1234,
+    "includeEnvironment": false
   },
   "id": 2
 }
 ```
+
+### `list_threads`
+
+Lists all threads for a specific process.
+
+**Parameters:**
+- `processId` (required, integer): Process ID (PID)
+
+**Response:** Array of thread information objects (see `schemas/thread_info.json`)
+
+**Example Request:**
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "list_threads",
+  "params": {
+    "processId": 1234
+  },
+  "id": 3
+}
+```
+
+**Access Rights:** Requires `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ` (falls back to `PROCESS_QUERY_LIMITED_INFORMATION` if unavailable)
+
+### `list_modules`
+
+Lists all loaded modules/DLLs for a specific process.
+
+**Parameters:**
+- `processId` (required, integer): Process ID (PID)
+
+**Response:** Array of module information objects (see `schemas/module_info.json`)
+
+**Example Request:**
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "list_modules",
+  "params": {
+    "processId": 1234
+  },
+  "id": 4
+}
+```
+
+**Access Rights:** Requires `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ` (falls back to `PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ` if unavailable)
+
+### `list_memory_regions`
+
+Lists all memory regions for a specific process.
+
+**Parameters:**
+- `processId` (required, integer): Process ID (PID)
+
+**Response:** Array of memory region information objects (see `schemas/memory_region_info.json`)
+
+**Example Request:**
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "list_memory_regions",
+  "params": {
+    "processId": 1234
+  },
+  "id": 5
+}
+```
+
+**Access Rights:** Requires `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ` (falls back to `PROCESS_QUERY_LIMITED_INFORMATION` if unavailable)
+
+### `list_handles`
+
+Lists all open handles for a specific process.
+
+**Parameters:**
+- `processId` (required, integer): Process ID (PID)
+
+**Response:** Array of handle information objects (see `schemas/handle_info.json`)
+
+**Example Request:**
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "list_handles",
+  "params": {
+    "processId": 1234
+  },
+  "id": 6
+}
+```
+
+**Access Rights & Privileges:**
+- Primary method: `PhEnumHandlesGeneric` with handle snapshot (process-specific, requires `PROCESS_QUERY_INFORMATION`)
+- Fallback: `PhEnumProcessHandles` (Windows 8+, requires `PROCESS_QUERY_INFORMATION`)
+- May require `SeDebugPrivilege` for cross-process handle enumeration
+- Returns `STATUS_PRIVILEGE_NOT_HELD` if access is denied due to insufficient privileges
 
 ## JSON Schemas
 
 Schemas are located in the `schemas/` directory:
 - `process_info.json` - Schema for individual process information
 - `process_list.json` - Schema for process list responses
+- `thread_info.json` - Schema for thread information
+- `module_info.json` - Schema for module/DLL information
+- `memory_region_info.json` - Schema for memory region information
+- `handle_info.json` - Schema for handle information
+
+Schemas are automatically copied to the output directory alongside the executable during build.
 
 ## Architecture
 
@@ -192,6 +296,10 @@ The server is organized into three layers:
 3. **Tool Handlers** (`tool_handlers.c`): Parses MCP requests, invokes wrappers, and packages responses
 
 The main server loop (`mcp_server.c`) handles JSON-RPC protocol, reads from stdin, and writes to stdout.
+
+### Shared Parameter Parsing
+
+Tool handlers use shared helper functions (`McpParseProcessIdParam`, `McpParseBooleanParam`) to ensure consistent parameter parsing and validation across all tools. This ensures uniform behavior and makes testing easier.
 
 ## Limitations (MVP)
 

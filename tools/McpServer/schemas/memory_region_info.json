@@ -1,0 +1,34 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "title": "Memory Region Information",
+  "description": "Information about a memory region",
+  "properties": {
+    "baseAddress": {
+      "type": "string",
+      "description": "Base address (hex string)"
+    },
+    "size": {
+      "type": "integer",
+      "description": "Region size in bytes"
+    },
+    "type": {
+      "type": "integer",
+      "description": "Memory type (Image, Mapped, Private)"
+    },
+    "protection": {
+      "type": "integer",
+      "description": "Memory protection flags"
+    },
+    "state": {
+      "type": "integer",
+      "description": "Memory state (Commit, Reserve, Free)"
+    },
+    "workingSetSize": {
+      "type": "integer",
+      "description": "Working set size in bytes (if available)"
+    }
+  },
+  "required": ["baseAddress", "size", "type", "protection", "state"]
+}
+
