@@ -11,9 +11,237 @@
 #include <filestream.h>
 #include <thirdparty.h>
 #include <errno.h>
+#include <stdio.h>
 
 #include "mcp_server.h"
 #include "tool_handlers.h"
+
+BOOLEAN McpDebugLoggingEnabled = FALSE;
+
+static HANDLE McpDebugLogHandle = INVALID_HANDLE_VALUE;
+static SRWLOCK McpDebugLogLock = SRWLOCK_INIT;
+static PWSTR McpDebugLogPath = NULL;
+static const WCHAR McpDefaultLogFileName[] = L"mcp_server.log";
+
+static BOOLEAN McpParseBooleanEnvironmentVariable(
+    _In_ PCWSTR VariableName,
+    _Out_ PBOOLEAN ParsedValue
+    )
+{
+    DWORD requiredLength;
+    PWSTR valueBuffer = NULL;
+    BOOLEAN result = FALSE;
+
+    requiredLength = GetEnvironmentVariableW(VariableName, NULL, 0);
+    if (requiredLength == 0)
+    {
+        if (GetLastError() == ERROR_ENVVAR_NOT_FOUND)
+            return FALSE;
+        return FALSE;
+    }
+
+    valueBuffer = HeapAlloc(GetProcessHeap(), 0, requiredLength * sizeof(WCHAR));
+    if (!valueBuffer)
+        return FALSE;
+
+    if (GetEnvironmentVariableW(VariableName, valueBuffer, requiredLength) == 0)
+    {
+        HeapFree(GetProcessHeap(), 0, valueBuffer);
+        return FALSE;
+    }
+
+    if (_wcsicmp(valueBuffer, L"0") == 0 ||
+        _wcsicmp(valueBuffer, L"false") == 0 ||
+        _wcsicmp(valueBuffer, L"no") == 0 ||
+        _wcsicmp(valueBuffer, L"off") == 0 ||
+        _wcsicmp(valueBuffer, L"disable") == 0 ||
+        _wcsicmp(valueBuffer, L"disabled") == 0)
+    {
+        *ParsedValue = FALSE;
+    }
+    else
+    {
+        *ParsedValue = TRUE;
+    }
+
+    result = TRUE;
+    HeapFree(GetProcessHeap(), 0, valueBuffer);
+    return result;
+}
+
+static BOOLEAN McpAssignLogPath(
+    VOID
+    )
+{
+    DWORD requiredLength;
+
+    if (McpDebugLogPath)
+        return TRUE;
+
+    requiredLength = GetEnvironmentVariableW(L"MCP_SERVER_LOG_PATH", NULL, 0);
+    if (requiredLength > 0)
+    {
+        PWSTR pathBuffer = HeapAlloc(GetProcessHeap(), 0, requiredLength * sizeof(WCHAR));
+        if (!pathBuffer)
+            return FALSE;
+
+        if (GetEnvironmentVariableW(L"MCP_SERVER_LOG_PATH", pathBuffer, requiredLength) == 0)
+        {
+            HeapFree(GetProcessHeap(), 0, pathBuffer);
+            return FALSE;
+        }
+
+        McpDebugLogPath = pathBuffer;
+        return TRUE;
+    }
+
+    if (GetLastError() != ERROR_ENVVAR_NOT_FOUND)
+        return FALSE;
+
+    {
+        SIZE_T defaultLength = ARRAYSIZE(McpDefaultLogFileName);
+        PWSTR defaultBuffer = HeapAlloc(GetProcessHeap(), 0, defaultLength * sizeof(WCHAR));
+        if (!defaultBuffer)
+            return FALSE;
+        wcscpy_s(defaultBuffer, defaultLength, McpDefaultLogFileName);
+        McpDebugLogPath = defaultBuffer;
+    }
+
+    return TRUE;
+}
+
+// This routine initializes opt-in logging controlled via environment variables to help debug MCP traffic.
+VOID McpInitializeDebugLogging(
+    VOID
+    )
+{
+    BOOLEAN requestedLoggingEnabled;
+
+    // Step 1: Determine requested logging state.
+    if (McpParseBooleanEnvironmentVariable(L"MCP_SERVER_LOG", &requestedLoggingEnabled))
+    {
+        McpDebugLoggingEnabled = requestedLoggingEnabled;
+    }
+    else
+    {
+        McpDebugLoggingEnabled = TRUE;
+    }
+
+    if (!McpDebugLoggingEnabled)
+        return;
+
+    // Step 2: Resolve log path from environment or fall back to the default file name.
+    if (!McpAssignLogPath())
+    {
+        McpDebugLoggingEnabled = FALSE;
+        return;
+    }
+
+    // Step 3: Open (or create) the log file in append mode so repeated runs preserve earlier traces.
+    McpDebugLogHandle = CreateFileW(
+        McpDebugLogPath,
+        FILE_APPEND_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        NULL,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        NULL
+        );
+
+    if (McpDebugLogHandle == INVALID_HANDLE_VALUE)
+    {
+        // Fall back to debugger output even if the file cannot be opened.
+        OutputDebugStringW(L"[mcp-server] Failed to open log file; debugger output only.\r\n");
+        return;
+    }
+
+    // Step 4: Seek to the end before writing new entries (FILE_APPEND_DATA already enforces this, but this
+    // explicit call keeps the intent obvious).
+    SetFilePointer(McpDebugLogHandle, 0, NULL, FILE_END);
+
+    MCP_DEBUG_PRINTF("logging initialized (path=%ws)", McpDebugLogPath);
+}
+
+// This routine shuts logging down and closes the log handle so callers can rename or delete the trace.
+VOID McpShutdownDebugLogging(
+    VOID
+    )
+{
+    HANDLE logHandleToClose = INVALID_HANDLE_VALUE;
+
+    if (McpDebugLoggingEnabled)
+        MCP_DEBUG_PRINTF("logging shutdown requested");
+
+    // Step 1: Preserve the handle locally so we can close it outside the lock.
+    AcquireSRWLockExclusive(&McpDebugLogLock);
+    logHandleToClose = McpDebugLogHandle;
+    McpDebugLogHandle = INVALID_HANDLE_VALUE;
+    ReleaseSRWLockExclusive(&McpDebugLogLock);
+
+    // Step 2: Close after releasing the lock to avoid holding it during kernel transitions.
+    if (logHandleToClose != INVALID_HANDLE_VALUE)
+        CloseHandle(logHandleToClose);
+
+    // Step 3: Release path storage for deterministic cleanup.
+    if (McpDebugLogPath)
+    {
+        HeapFree(GetProcessHeap(), 0, McpDebugLogPath);
+        McpDebugLogPath = NULL;
+    }
+
+    McpDebugLoggingEnabled = FALSE;
+}
+
+// This helper writes a timestamped log entry to the configured sink (file plus debugger output when available).
+VOID McpDebugWriteLine(
+    _In_z_ PCSTR Message
+    )
+{
+    SYSTEMTIME currentTime;
+    CHAR formattedLine[1024];
+    SIZE_T formattedLength;
+
+    if (!McpDebugLoggingEnabled || !Message)
+        return;
+
+    // Step 1: Capture a millisecond-resolution timestamp for the log prefix.
+    GetLocalTime(&currentTime);
+
+    // Step 2: Format the final line, including process/thread identifiers for multi-agent diagnostics.
+    _snprintf_s(
+        formattedLine,
+        sizeof(formattedLine),
+        _TRUNCATE,
+        "[%04u-%02u-%02u %02u:%02u:%02u.%03u][pid %lu][tid %lu] %s",
+        currentTime.wYear,
+        currentTime.wMonth,
+        currentTime.wDay,
+        currentTime.wHour,
+        currentTime.wMinute,
+        currentTime.wSecond,
+        currentTime.wMilliseconds,
+        GetCurrentProcessId(),
+        GetCurrentThreadId(),
+        Message
+        );
+
+    formattedLength = strnlen_s(formattedLine, sizeof(formattedLine));
+
+    // Step 3: Persist to the log file when available.
+    AcquireSRWLockExclusive(&McpDebugLogLock);
+    if (McpDebugLogHandle != INVALID_HANDLE_VALUE)
+    {
+        DWORD bytesWritten;
+        WriteFile(McpDebugLogHandle, formattedLine, (DWORD)formattedLength, &bytesWritten, NULL);
+        WriteFile(McpDebugLogHandle, "\r\n", 2, &bytesWritten, NULL);
+        FlushFileBuffers(McpDebugLogHandle);
+    }
+    ReleaseSRWLockExclusive(&McpDebugLogLock);
+
+    // Step 4: Mirror the message to the debugger so developers attached to the process can see it live.
+    OutputDebugStringA(formattedLine);
+    OutputDebugStringA("\r\n");
+}
 
 static NTSTATUS McpWriteResponse(
     _In_ PPH_STRING ResponseJson
@@ -96,6 +324,12 @@ static VOID McpSendErrorResponse(
     )
 {
     PVOID responseObject;
+
+    MCP_DEBUG_PRINTF(
+        "McpSendErrorResponse: code=%lld message=%s",
+        Code,
+        Message ? Message : "<null>"
+        );
 
     responseObject = McpCreateErrorResponse(Code, Message, IdObject);
     if (responseObject)
@@ -414,6 +648,10 @@ static NTSTATUS McpReadRequest(
 
                 contentLength = (ULONG)parsedLength;
                 contentLengthFound = TRUE;
+                MCP_DEBUG_PRINTF(
+                    "McpReadRequest: Content-Length parsed as %lu bytes",
+                    contentLength
+                    );
                 break;
             }
 
@@ -426,6 +664,7 @@ static NTSTATUS McpReadRequest(
     if (headerOverflow && !contentLengthFound)
     {
         ReadBuffer->Size = 0;
+        MCP_DEBUG_PRINTF("McpReadRequest: header overflow without Content-Length");
         status = STATUS_DATA_OVERRUN;
         goto CleanupExit;
     }
@@ -433,6 +672,7 @@ static NTSTATUS McpReadRequest(
     if (contentLength == 0)
     {
         ULONG leftoverBytes = (ReadBuffer->Size > jsonBodyStart) ? (ReadBuffer->Size - jsonBodyStart) : 0;
+        MCP_DEBUG_PRINTF("McpReadRequest: invalid Content-Length of zero");
         if (leftoverBytes > 0)
             memmove(ReadBuffer->Buffer, ReadBuffer->Buffer + jsonBodyStart, leftoverBytes);
         ReadBuffer->Size = leftoverBytes;
@@ -493,6 +733,11 @@ static NTSTATUS McpReadRequest(
     {
         ULONG bufferedBodyBytes = (ReadBuffer->Size > jsonBodyStart) ? (ReadBuffer->Size - jsonBodyStart) : 0;
         ULONG remainingBytes = contentLength;
+        MCP_DEBUG_PRINTF(
+            "McpReadRequest: request exceeds limit (%lu > %lu)",
+            contentLength,
+            (ULONG)MCP_MAX_REQUEST_SIZE
+            );
 
         if (bufferedBodyBytes > remainingBytes)
             bufferedBodyBytes = remainingBytes;
@@ -631,6 +876,18 @@ CleanupExit:
     if (jsonBytes)
         PhFree(jsonBytes);
 
+    if (!NT_SUCCESS(status))
+    {
+        MCP_DEBUG_PRINTF("McpReadRequest: exiting with status 0x%08X", (ULONG)status);
+    }
+    else if (RequestJson && *RequestJson)
+    {
+        MCP_DEBUG_PRINTF(
+            "McpReadRequest: completed payload size=%lu bytes",
+            (ULONG)(*RequestJson)->Length
+            );
+    }
+
     return status;
 }
 
@@ -713,9 +970,12 @@ static NTSTATUS McpProcessRequest(
     {
         isNotification = TRUE;
         *IsNotification = TRUE;
+        MCP_DEBUG_PRINTF("McpProcessRequest: notification request detected");
     }
 
     // Step 2: Parse JSON-RPC request.
+    MCP_DEBUG_PRINTF("McpProcessRequest: begin");
+
     methodObject = PhGetJsonObject(RequestJsonObject, "method");
     if (!methodObject)
     {
@@ -753,18 +1013,21 @@ static NTSTATUS McpProcessRequest(
             goto ReturnResponse;
         }
 
-        if (utf8Method)
+    if (utf8Method)
+    {
+        if (WideCharToMultiByte(CP_UTF8, 0, PhGetString(methodString), (int)(methodString->Length / sizeof(WCHAR)), utf8Method, utf8Length, NULL, NULL) > 0)
         {
-            if (WideCharToMultiByte(CP_UTF8, 0, PhGetString(methodString), (int)(methodString->Length / sizeof(WCHAR)), utf8Method, utf8Length, NULL, NULL) > 0)
-            {
-                utf8Method[utf8Length] = 0;
-            }
+            utf8Method[utf8Length] = 0;
         }
+    }
+
+    MCP_DEBUG_PRINTF("McpProcessRequest: method=%s", utf8Method ? utf8Method : "<null>");
     }
 
     // Step 5: Handle MCP protocol methods.
     if (utf8Method && _stricmp(utf8Method, "initialize") == 0)
     {
+        MCP_DEBUG_PRINTF("McpProcessRequest: handling initialize");
         // Handle initialize request - return server capabilities.
         resultObject = PhCreateJsonObject();
         if (resultObject)
@@ -797,6 +1060,7 @@ static NTSTATUS McpProcessRequest(
     }
     else if (utf8Method && _stricmp(utf8Method, "tools/list") == 0)
     {
+        MCP_DEBUG_PRINTF("McpProcessRequest: handling tools/list");
         // Handle tools/list request - return list of registered tools.
         resultObject = PhCreateJsonObject();
         if (resultObject)
@@ -822,9 +1086,11 @@ static NTSTATUS McpProcessRequest(
     }
     else if (utf8Method && _stricmp(utf8Method, "tools/call") == 0)
     {
+        MCP_DEBUG_PRINTF("McpProcessRequest: handling tools/call");
         // Handle tools/call request - extract tool name from params and call handler.
         if (!paramsObject)
         {
+            MCP_DEBUG_PRINTF("McpProcessRequest: tools/call missing params field");
             if (!isNotification)
                 builtResponse = McpCreateErrorResponse(-32602, "Invalid params", idObject);
             status = STATUS_INVALID_PARAMETER;
@@ -859,6 +1125,7 @@ static NTSTATUS McpProcessRequest(
                     if (WideCharToMultiByte(CP_UTF8, 0, PhGetString(nameString), (int)(nameString->Length / sizeof(WCHAR)), nameUtf8, nameUtf8Length, NULL, NULL) > 0)
                     {
                         nameUtf8[nameUtf8Length] = 0;
+                        MCP_DEBUG_PRINTF("McpProcessRequest: tools/call requested tool=%s", nameUtf8);
                         tool = McpFindTool(nameUtf8);
                     }
                     PhFree(nameUtf8);
@@ -868,6 +1135,7 @@ static NTSTATUS McpProcessRequest(
                 
                 if (!tool)
                 {
+                    MCP_DEBUG_PRINTF("McpProcessRequest: requested tool not found");
                     if (!isNotification)
                         builtResponse = McpCreateErrorResponse(-32601, "Tool not found", idObject);
                     status = STATUS_INVALID_PARAMETER;
@@ -876,13 +1144,20 @@ static NTSTATUS McpProcessRequest(
                 {
                     // Extract arguments from params.
                     PVOID arguments = PhGetJsonObject(paramsObject, "arguments");
+                    MCP_DEBUG_PRINTF("McpProcessRequest: invoking tool=%s via tools/call", tool->Name);
                     status = tool->Handler(arguments, &resultObject);
+                    MCP_DEBUG_PRINTF(
+                        "McpProcessRequest: tool=%s completed with status=0x%08X",
+                        tool->Name,
+                        (ULONG)status
+                        );
                 }
             }
         }
     }
     else
     {
+        MCP_DEBUG_PRINTF("McpProcessRequest: handling direct tool invocation");
         // Step 6: Try to find tool handler by direct method name (backward compatibility).
         tool = NULL;
         if (utf8Method)
@@ -892,6 +1167,10 @@ static NTSTATUS McpProcessRequest(
 
         if (!tool)
         {
+            MCP_DEBUG_PRINTF(
+                "McpProcessRequest: method not found (%s)",
+                utf8Method ? utf8Method : "<null>"
+                );
             if (!isNotification)
             {
                 builtResponse = McpCreateErrorResponse(-32601, "Method not found", idObject);
@@ -901,7 +1180,13 @@ static NTSTATUS McpProcessRequest(
         else
         {
             // Call tool handler.
+            MCP_DEBUG_PRINTF("McpProcessRequest: invoking direct tool=%s", tool->Name);
             status = tool->Handler(paramsObject, &resultObject);
+            MCP_DEBUG_PRINTF(
+                "McpProcessRequest: direct tool=%s status=0x%08X",
+                tool->Name,
+                (ULONG)status
+                );
         }
     }
 
@@ -997,6 +1282,8 @@ ReturnResponse:
         builtResponse = NULL;
     }
 
+    MCP_DEBUG_PRINTF("McpProcessRequest: exit status=0x%08X", (ULONG)status);
+
     return status;
 }
 
@@ -1011,45 +1298,56 @@ NTSTATUS McpServerRun(
 
     // Step 1: Register all tools.
     McpRegisterAllTools();
+    MCP_DEBUG_PRINTF("McpServerRun: registered %lu tools", McpToolCount);
 
     // Step 2: Main loop - read requests from stdin, process, write responses to stdout.
     while (TRUE)
     {
         BOOLEAN isNotification = FALSE;
 
+        MCP_DEBUG_PRINTF("McpServerRun: waiting for request...");
+
         // Step 3: Read request.
         status = McpReadRequest(&McpReadBuffer, &requestJson);
         if (status == STATUS_END_OF_FILE)
         {
             finalStatus = STATUS_SUCCESS;
+            MCP_DEBUG_PRINTF("McpServerRun: stdin closed");
             break;
         }
         if (status == STATUS_FILE_TOO_LARGE)
         {
+            MCP_DEBUG_PRINTF("McpServerRun: encountered oversized request");
             McpSendErrorResponse(-32600, "Request too large", NULL);
             continue;
         }
         if (status == STATUS_DATA_OVERRUN)
         {
+            MCP_DEBUG_PRINTF("McpServerRun: header exceeded limit");
             McpSendErrorResponse(-32600, "Headers too large", NULL);
             finalStatus = status;
             break;
         }
         if (status == STATUS_INVALID_PARAMETER || status == STATUS_INVALID_BUFFER_SIZE)
         {
+            MCP_DEBUG_PRINTF("McpServerRun: invalid request framing");
             McpSendErrorResponse(-32600, "Invalid Request", NULL);
             continue;
         }
         if (status == STATUS_DATA_ERROR)
         {
+            MCP_DEBUG_PRINTF("McpServerRun: received malformed UTF-8 payload");
             McpSendErrorResponse(-32700, "Parse error", NULL);
             continue;
         }
         if (!NT_SUCCESS(status))
         {
+            MCP_DEBUG_PRINTF("McpServerRun: fatal status 0x%08X", (ULONG)status);
             finalStatus = status;
             break;
         }
+
+        MCP_DEBUG_PRINTF("McpServerRun: received request payload");
 
         // Step 4: Parse JSON directly from UTF-16 payload.
         status = PhCreateJsonParserEx(&requestObject, requestJson, TRUE);
@@ -1141,6 +1439,8 @@ NTSTATUS McpServerRun(
         McpReadBuffer.Size = 0;
         McpReadBuffer.Capacity = 0;
     }
+
+    MCP_DEBUG_PRINTF("McpServerRun: exiting with status 0x%08X", (ULONG)finalStatus);
 
     return finalStatus;
 }

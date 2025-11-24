@@ -9,6 +9,32 @@
 #define _MCP_SERVER_H
 
 #include <ph.h>
+#include <stdio.h>
+
+extern BOOLEAN McpDebugLoggingEnabled;
+
+VOID McpInitializeDebugLogging(
+    VOID
+    );
+
+VOID McpShutdownDebugLogging(
+    VOID
+    );
+
+VOID McpDebugWriteLine(
+    _In_z_ PCSTR Message
+    );
+
+#define MCP_DEBUG_PRINTF(...)                                     \
+    do                                                            \
+    {                                                             \
+        if (McpDebugLoggingEnabled)                               \
+        {                                                         \
+            CHAR __debugBuffer[512];                              \
+            _snprintf_s(__debugBuffer, sizeof(__debugBuffer), _TRUNCATE, __VA_ARGS__); \
+            McpDebugWriteLine(__debugBuffer);                     \
+        }                                                         \
+    } while (0)
 
 // Thread-safety note: The MCP server is designed for single-threaded operation
 // over stdio (standard input/output). The global read buffer (McpReadBuffer)
