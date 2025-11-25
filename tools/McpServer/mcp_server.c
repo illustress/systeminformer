@@ -438,6 +438,72 @@ static PMCP_TOOL_REGISTRATION McpFindTool(
 // Static rolling buffer to preserve leftover bytes between requests
 static MCP_READ_BUFFER McpReadBuffer = { NULL, 0, 0 };
 
+// Format detection and mode tracking
+static BOOLEAN McpRawJsonMode = FALSE;
+static BOOLEAN McpFormatDetected = FALSE;
+
+// Line buffer for raw JSON mode (newline-delimited)
+static CHAR McpLineBuffer[65536];
+static ULONG McpLineBufferPos = 0;
+
+// Read a complete line (ending with \n) from stdin for raw JSON mode
+static NTSTATUS McpReadLine(
+    _Out_ PPH_STRING* Line
+    )
+{
+    HANDLE stdinHandle = GetStdHandle(STD_INPUT_HANDLE);
+    CHAR readBuffer[4096];
+    DWORD bytesRead;
+    PCHAR newlinePos;
+
+    *Line = NULL;
+
+    if (stdinHandle == INVALID_HANDLE_VALUE)
+        return STATUS_INVALID_HANDLE;
+
+    while (TRUE)
+    {
+        // Step 1: Check if we already have a complete line in the buffer
+        newlinePos = memchr(McpLineBuffer, '\n', McpLineBufferPos);
+        if (newlinePos)
+        {
+            ULONG lineLength = (ULONG)(newlinePos - McpLineBuffer);
+            *Line = PhConvertUtf8ToUtf16Ex(McpLineBuffer, lineLength);
+
+            // Step 2: Remove the processed line from buffer
+            ULONG remaining = McpLineBufferPos - lineLength - 1;
+            if (remaining > 0)
+                memmove(McpLineBuffer, newlinePos + 1, remaining);
+            McpLineBufferPos = remaining;
+
+            return *Line ? STATUS_SUCCESS : STATUS_NO_MEMORY;
+        }
+
+        // Step 3: Read more data from stdin
+        if (!ReadFile(stdinHandle, readBuffer, sizeof(readBuffer), &bytesRead, NULL))
+        {
+            DWORD error = GetLastError();
+            if (error == ERROR_BROKEN_PIPE || error == ERROR_HANDLE_EOF)
+                return STATUS_END_OF_FILE;
+            return PhDosErrorToNtStatus(error);
+        }
+
+        if (bytesRead == 0)
+            return STATUS_END_OF_FILE;
+
+        // Step 4: Check for buffer overflow
+        if (McpLineBufferPos + bytesRead >= sizeof(McpLineBuffer))
+        {
+            MCP_DEBUG_PRINTF("McpReadLine: buffer overflow");
+            return STATUS_BUFFER_OVERFLOW;
+        }
+
+        // Step 5: Append to line buffer
+        memcpy(McpLineBuffer + McpLineBufferPos, readBuffer, bytesRead);
+        McpLineBufferPos += bytesRead;
+    }
+}
+
 static NTSTATUS McpReadRequest(
     _Inout_ PMCP_READ_BUFFER ReadBuffer,
     _Out_ PPH_STRING* RequestJson
@@ -462,7 +528,93 @@ static NTSTATUS McpReadRequest(
     if (stdinHandle == INVALID_HANDLE_VALUE)
         return STATUS_INVALID_HANDLE;
 
-    // Step 1: Initialize buffer if needed.
+    // Step 1: Detect format on first request (peek at first byte)
+    if (!McpFormatDetected)
+    {
+        UCHAR peekByte;
+        DWORD peekBytesRead = 0;
+        BOOLEAN hasData = FALSE;
+
+        // Check if we have data in the line buffer (from previous raw JSON reads)
+        if (McpLineBufferPos > 0)
+        {
+            peekByte = (UCHAR)McpLineBuffer[0];
+            hasData = TRUE;
+        }
+        // Check if we have data in the read buffer (from previous MCP framing reads)
+        else if (ReadBuffer->Buffer && ReadBuffer->Size > 0)
+        {
+            peekByte = ReadBuffer->Buffer[0];
+            hasData = TRUE;
+        }
+        // Otherwise, read one byte to detect format
+        else
+        {
+            if (ReadFile(stdinHandle, &peekByte, 1, &peekBytesRead, NULL) && peekBytesRead == 1)
+            {
+                hasData = TRUE;
+                // Store the byte back in the appropriate buffer
+                if (peekByte == '{' || peekByte == '[')
+                {
+                    // Raw JSON mode - store in line buffer
+                    McpLineBuffer[0] = (CHAR)peekByte;
+                    McpLineBufferPos = 1;
+                }
+                else
+                {
+                    // MCP framing mode - store in read buffer
+                    if (!ReadBuffer->Buffer)
+                    {
+                        ReadBuffer->Capacity = MCP_BUFFER_SIZE;
+                        ReadBuffer->Buffer = PhAllocate(ReadBuffer->Capacity);
+                        if (!ReadBuffer->Buffer)
+                            return STATUS_NO_MEMORY;
+                    }
+                    ReadBuffer->Buffer[0] = peekByte;
+                    ReadBuffer->Size = 1;
+                }
+            }
+        }
+
+        if (hasData)
+        {
+            if (peekByte == '{' || peekByte == '[')
+            {
+                McpRawJsonMode = TRUE;
+                MCP_DEBUG_PRINTF("McpReadRequest: detected raw JSON mode");
+            }
+            else
+            {
+                McpRawJsonMode = FALSE;
+                MCP_DEBUG_PRINTF("McpReadRequest: detected MCP stdio framing mode");
+            }
+            McpFormatDetected = TRUE;
+        }
+        else
+        {
+            // No data available yet, default to MCP framing for backward compatibility
+            McpRawJsonMode = FALSE;
+            McpFormatDetected = TRUE;
+            MCP_DEBUG_PRINTF("McpReadRequest: no data for detection, defaulting to MCP framing");
+        }
+    }
+
+    // Step 2: Handle raw JSON mode (newline-delimited)
+    if (McpRawJsonMode)
+    {
+        status = McpReadLine(RequestJson);
+        if (NT_SUCCESS(status) && *RequestJson)
+        {
+            MCP_DEBUG_PRINTF(
+                "McpReadRequest: raw JSON line read, size=%lu bytes",
+                (ULONG)(*RequestJson)->Length
+                );
+        }
+        return status;
+    }
+
+    // Step 3: MCP stdio framing mode (existing logic)
+    // Initialize buffer if needed.
     if (!ReadBuffer->Buffer)
     {
         ReadBuffer->Capacity = MCP_BUFFER_SIZE;
@@ -472,7 +624,7 @@ static NTSTATUS McpReadRequest(
         ReadBuffer->Size = 0;
     }
 
-    // Step 2: Read until we find the double CRLF (end of headers).
+    // Step 4: Read until we find the double CRLF (end of headers).
     // Start from any leftover bytes from previous request (already at buffer start).
     while (!headerFound)
     {
@@ -497,7 +649,7 @@ static NTSTATUS McpReadRequest(
         if (headerFound)
             break;
 
-        // Step 3: Need more data - read from stdin.
+        // Step 5: Need more data - read from stdin.
         if (!ReadFile(stdinHandle, buffer, sizeof(buffer), &bytesRead, NULL))
         {
             DWORD error = GetLastError();
@@ -516,7 +668,7 @@ static NTSTATUS McpReadRequest(
             goto CleanupExit;
         }
 
-        // Step 4: Resize buffer if needed (only if we're still storing header data).
+        // Step 6: Resize buffer if needed (only if we're still storing header data).
         if (!headerOverflow && ReadBuffer->Size + bytesRead > ReadBuffer->Capacity)
         {
             ULONG newCapacity = ReadBuffer->Capacity * 2;
@@ -530,7 +682,7 @@ static NTSTATUS McpReadRequest(
             ReadBuffer->Capacity = newCapacity;
         }
 
-        // Step 5: Append to read buffer (respect header size limit).
+        // Step 7: Append to read buffer (respect header size limit).
         if (!headerOverflow)
         {
             ULONG bytesToCopy = bytesRead;
@@ -597,7 +749,7 @@ static NTSTATUS McpReadRequest(
         }
     }
 
-    // Step 6: Parse Content-Length header (case-insensitive, anchored to start of line).
+    // Step 8: Parse Content-Length header (case-insensitive, anchored to start of line).
     {
         PSTR headersStart = (PSTR)ReadBuffer->Buffer;
         PSTR cursor = headersStart;
@@ -726,7 +878,7 @@ static NTSTATUS McpReadRequest(
         goto CleanupExit;
     }
 
-    // Step 7: Collect JSON body (may already be partially in readBuffer).
+    // Step 9: Collect JSON body (may already be partially in readBuffer).
     jsonBodyEnd = jsonBodyStart + contentLength;
 
     if (contentLength > MCP_MAX_REQUEST_SIZE)
@@ -768,7 +920,7 @@ static NTSTATUS McpReadRequest(
         goto CleanupExit;
     }
 
-    // Step 8: Check if we have the complete JSON body in the buffer.
+    // Step 10: Check if we have the complete JSON body in the buffer.
     if (ReadBuffer->Size >= jsonBodyEnd)
     {
         // Complete request is in buffer.
@@ -795,7 +947,7 @@ static NTSTATUS McpReadRequest(
     }
     else
     {
-        // Step 9: Need to read more data.
+        // Step 11: Need to read more data.
         jsonBytes = PhAllocate(contentLength + 1);
         if (!jsonBytes)
         {
@@ -837,7 +989,7 @@ static NTSTATUS McpReadRequest(
         ReadBuffer->Size = 0;
     }
 
-    // Step 10: Convert UTF-8 to UTF-16.
+    // Step 12: Convert UTF-8 to UTF-16.
     {
         DWORD conversionFlags = MB_ERR_INVALID_CHARS;
         int utf16Length = MultiByteToWideChar(CP_UTF8, conversionFlags, (PCSTR)jsonBytes, contentLength, NULL, 0);
@@ -918,23 +1070,42 @@ static NTSTATUS McpWriteResponse(
     if (!NT_SUCCESS(status))
         goto CleanupExit;
 
-    // Step 2: Write Content-Length header (MCP stdio framing).
-    sprintf_s(contentLengthHeader, sizeof(contentLengthHeader), "Content-Length: %llu\r\n\r\n", (unsigned long long)utf8Length);
-    if (!WriteFile(stdoutHandle, contentLengthHeader, (ULONG)strlen(contentLengthHeader), &bytesWritten, NULL))
+    // Step 2: Write response in format matching request mode
+    if (McpRawJsonMode)
     {
-        status = PhDosErrorToNtStatus(GetLastError());
-        goto CleanupExit;
-    }
-
-    // Step 3: Write JSON body.
-    if (WriteFile(stdoutHandle, utf8Bytes, (ULONG)utf8Length, &bytesWritten, NULL))
-    {
-        FlushFileBuffers(stdoutHandle);
-        status = STATUS_SUCCESS;
+        // Raw JSON mode: Write JSON body directly followed by newline
+        if (WriteFile(stdoutHandle, utf8Bytes, (ULONG)utf8Length, &bytesWritten, NULL))
+        {
+            // Write newline after JSON
+            WriteFile(stdoutHandle, "\n", 1, &bytesWritten, NULL);
+            FlushFileBuffers(stdoutHandle);
+            status = STATUS_SUCCESS;
+        }
+        else
+        {
+            status = PhDosErrorToNtStatus(GetLastError());
+        }
     }
     else
     {
-        status = PhDosErrorToNtStatus(GetLastError());
+        // MCP stdio framing mode: Write Content-Length header then JSON body
+        sprintf_s(contentLengthHeader, sizeof(contentLengthHeader), "Content-Length: %llu\r\n\r\n", (unsigned long long)utf8Length);
+        if (!WriteFile(stdoutHandle, contentLengthHeader, (ULONG)strlen(contentLengthHeader), &bytesWritten, NULL))
+        {
+            status = PhDosErrorToNtStatus(GetLastError());
+            goto CleanupExit;
+        }
+
+        // Step 3: Write JSON body.
+        if (WriteFile(stdoutHandle, utf8Bytes, (ULONG)utf8Length, &bytesWritten, NULL))
+        {
+            FlushFileBuffers(stdoutHandle);
+            status = STATUS_SUCCESS;
+        }
+        else
+        {
+            status = PhDosErrorToNtStatus(GetLastError());
+        }
     }
 
 CleanupExit:
@@ -1076,7 +1247,19 @@ static NTSTATUS McpProcessRequest(
                     {
                         PhAddJsonObject(toolObject, "name", McpToolTable[i].Name);
                         PhAddJsonObject(toolObject, "description", McpToolTable[i].Description);
-                        PhAddJsonObjectValue(toolsArray, NULL, toolObject);
+                        
+                        // Add inputSchema field (required by Cursor)
+                        PVOID inputSchema = PhCreateJsonObject();
+                        if (inputSchema)
+                        {
+                            PhAddJsonObject(inputSchema, "type", "object");
+                            PVOID properties = PhCreateJsonObject();
+                            PhAddJsonObjectValue(inputSchema, "properties", properties);
+                            PhAddJsonObjectValue(toolObject, "inputSchema", inputSchema);
+                        }
+                        
+                        // Use PhAddJsonArrayObject for array append
+                        PhAddJsonArrayObject(toolsArray, toolObject);
                     }
                 }
                 PhAddJsonObjectValue(resultObject, "tools", toolsArray);
@@ -1340,6 +1523,18 @@ NTSTATUS McpServerRun(
             McpSendErrorResponse(-32700, "Parse error", NULL);
             continue;
         }
+        if (status == STATUS_BUFFER_OVERFLOW)
+        {
+            MCP_DEBUG_PRINTF("McpServerRun: request line too long");
+            McpSendErrorResponse(-32600, "Request too large", NULL);
+            continue;
+        }
+        if (status == STATUS_NO_MEMORY)
+        {
+            MCP_DEBUG_PRINTF("McpServerRun: out of memory");
+            McpSendErrorResponse(-32603, "Internal error", NULL);
+            continue;
+        }
         if (!NT_SUCCESS(status))
         {
             MCP_DEBUG_PRINTF("McpServerRun: fatal status 0x%08X", (ULONG)status);
@@ -1349,7 +1544,20 @@ NTSTATUS McpServerRun(
 
         MCP_DEBUG_PRINTF("McpServerRun: received request payload");
 
-        // Step 4: Parse JSON directly from UTF-16 payload.
+        // Step 4: Validate that we have a non-empty request
+        if (!requestJson || requestJson->Length == 0)
+        {
+            MCP_DEBUG_PRINTF("McpServerRun: received empty request");
+            McpSendErrorResponse(-32600, "Invalid Request", NULL);
+            if (requestJson)
+            {
+                PhDereferenceObject(requestJson);
+                requestJson = NULL;
+            }
+            continue;
+        }
+
+        // Step 5: Parse JSON directly from UTF-16 payload.
         status = PhCreateJsonParserEx(&requestObject, requestJson, TRUE);
 
         if (NT_SUCCESS(status) && requestObject)
