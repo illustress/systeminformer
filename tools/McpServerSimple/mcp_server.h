@@ -11,6 +11,31 @@
 
 #include <ph.h>
 
+extern BOOLEAN McpDebugLoggingEnabled;
+
+VOID McpInitializeDebugLogging(
+    VOID
+    );
+
+VOID McpShutdownDebugLogging(
+    VOID
+    );
+
+VOID McpDebugWriteLine(
+    _In_z_ PCSTR Message
+    );
+
+#define MCP_DEBUG_PRINTF(...)                                     \
+    do                                                            \
+    {                                                             \
+        if (McpDebugLoggingEnabled)                               \
+        {                                                         \
+            CHAR __debugBuffer[512];                              \
+            _snprintf_s(__debugBuffer, sizeof(__debugBuffer), _TRUNCATE, __VA_ARGS__); \
+            McpDebugWriteLine(__debugBuffer);                     \
+        }                                                         \
+    } while (0)
+
 // Tool handler function type - returns result as string
 typedef PPH_STRING (*PMCP_TOOL_HANDLER)(
     _In_opt_ PVOID Arguments

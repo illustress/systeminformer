@@ -24,6 +24,20 @@ set(ALL_FILES
 
 si_add_executable(McpServerSimple ${ALL_FILES})
 
+# Ensure SystemInformer is built before McpServerSimple
+add_dependencies(McpServerSimple SystemInformer)
+
+# Copy SystemInformer.exe to output directory since McpServerSimple links against it
+# SystemInformer is built as an executable with exports enabled, so it needs to be available
+# Note: This must run AFTER SystemInformer is built, so we use POST_BUILD
+add_custom_command(TARGET McpServerSimple POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:SystemInformer>"
+        "$<TARGET_FILE_DIR:McpServerSimple>/SystemInformer.exe"
+    COMMENT "Copying SystemInformer.exe to output directory"
+    DEPENDS SystemInformer
+)
+
 # Override subsystem to CONSOLE (si_add_executable sets it to WINDOWS)
 # Remove the WINDOWS subsystem and add CONSOLE
 get_target_property(current_link_options McpServerSimple LINK_OPTIONS)
@@ -36,20 +50,34 @@ endif()
 
 target_include_directories(McpServerSimple PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${SI_ROOT}/SystemInformer/sdk/include"
     "${SI_ROOT}/SystemInformer/include"
+    "${SI_ROOT}/kphlib/include"
 )
 
 target_link_libraries(McpServerSimple PRIVATE
     phnt
     phlib
+    SystemInformer
     delayimp
     ntdll
     winhttp
 )
 
-# Use delay-loading for gdiplus.dll to avoid loading it at process startup
-# This prevents STATUS_DLL_NOT_FOUND errors when gdiplus.dll dependencies aren't available
+# Use delay-loading for SystemInformer.exe to avoid loading it at process startup
+# This prevents STATUS_DLL_NOT_FOUND errors when SystemInformer.exe dependencies aren't available
 target_link_options(McpServerSimple PRIVATE
+    /DELAYLOAD:SystemInformer.exe
     /DELAYLOAD:gdiplus.dll
 )
+
+# Test application for list_processes
+add_executable(TestListProcesses
+    "TestListProcesses.c"
+)
+
+target_link_options(TestListProcesses PRIVATE /SUBSYSTEM:CONSOLE)
+
+# Ensure McpServerSimple is built before the test app
+add_dependencies(TestListProcesses McpServerSimple)
 

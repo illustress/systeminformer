@@ -151,85 +151,245 @@ NTSTATUS McpListProcesses(
     _Out_ PMCP_PROCESS_LIST ProcessList
     )
 {
-    PPH_PROCESS_ITEM* processItems = NULL;
-    ULONG numberOfProcessItems = 0;
-    ULONG i;
+    PVOID processes = NULL;
+    PSYSTEM_PROCESS_INFORMATION process = NULL;
+    NTSTATUS status;
+    ULONG processCount = 0;
+    ULONG i = 0;
+    HANDLE processHandle = NULL;
+    PPH_STRING fileName = NULL;
+    PPH_STRING commandLine = NULL;
+    PPH_STRING userName = NULL;
+    BOOLEAN isElevated = FALSE;
+    BOOLEAN isWow64 = FALSE;
+    BOOLEAN isProtected = FALSE;
+    ULONG priorityClass = 0;
 
     memset(ProcessList, 0, sizeof(MCP_PROCESS_LIST));
 
-    // Step 1: Enumerate processes using System Informer SDK
-    PhEnumProcessItems(&processItems, &numberOfProcessItems);
-
-    if (numberOfProcessItems == 0)
-        return STATUS_SUCCESS;
-
-    // Step 1: Allocate array with overflow protection
-    if (numberOfProcessItems > (ULONG_MAX / sizeof(MCP_PROCESS_INFO)))
+    // Step 1: Enumerate processes directly using PhEnumProcesses (no provider needed)
+    status = PhEnumProcesses(&processes);
+    if (!NT_SUCCESS(status))
     {
-        // Clean up enumerated process items.
-        for (i = 0; i < numberOfProcessItems; i++)
-        {
-            if (processItems[i])
-                PhDereferenceObject(processItems[i]);
-        }
-        PhFree(processItems);
+        return status;
+    }
+
+    // Step 2: Count processes first
+    process = PH_FIRST_PROCESS(processes);
+    while (process)
+    {
+        processCount++;
+        process = PH_NEXT_PROCESS(process);
+    }
+
+    if (processCount == 0)
+    {
+        if (processes)
+            PhFree(processes);
+        return STATUS_SUCCESS;
+    }
+
+    // Step 3: Allocate array with overflow protection
+    if (processCount > (ULONG_MAX / sizeof(MCP_PROCESS_INFO)))
+    {
+        PhFree(processes);
         return STATUS_INTEGER_OVERFLOW;
     }
 
-    ProcessList->Processes = PhAllocate(numberOfProcessItems * sizeof(MCP_PROCESS_INFO));
+    ProcessList->Processes = PhAllocate(processCount * sizeof(MCP_PROCESS_INFO));
     if (!ProcessList->Processes)
     {
-        // Clean up enumerated process items.
-        for (i = 0; i < numberOfProcessItems; i++)
-        {
-            if (processItems[i])
-                PhDereferenceObject(processItems[i]);
-        }
-        PhFree(processItems);
+        PhFree(processes);
         return STATUS_NO_MEMORY;
     }
-    ProcessList->Count = numberOfProcessItems;
+    ProcessList->Count = processCount;
 
-    // Step 2: Convert each process item to neutral structure.
-    for (i = 0; i < numberOfProcessItems; i++)
+    // Step 4: Convert each process to neutral structure
+    process = PH_FIRST_PROCESS(processes);
+    i = 0;
+    while (process && i < processCount)
     {
-        PPH_PROCESS_ITEM processItem = processItems[i];
         PMCP_PROCESS_INFO info = &ProcessList->Processes[i];
-
         memset(info, 0, sizeof(MCP_PROCESS_INFO));
 
-        info->ProcessId = processItem->ProcessId;
-        info->ParentProcessId = processItem->ParentProcessId;
-        if (processItem->ProcessName)
-            PhReferenceObject(processItem->ProcessName);
-        info->ProcessName = processItem->ProcessName;
-        if (processItem->FileName)
-            PhReferenceObject(processItem->FileName);
-        info->FileName = processItem->FileName;
-        if (processItem->CommandLine)
-            PhReferenceObject(processItem->CommandLine);
-        info->CommandLine = processItem->CommandLine;
-        info->SessionId = processItem->SessionId;
-        info->CreateTime = processItem->CreateTime;
-        if (processItem->UserName)
-            PhReferenceObject(processItem->UserName);
-        info->UserName = processItem->UserName;
-        info->IsElevated = !!processItem->IsElevated;
-        info->IsDotNet = !!processItem->IsDotNet;
-        info->IsWow64 = !!processItem->IsWow64Process;
-        info->IsProtected = !!processItem->IsProtectedProcess;
-        info->PriorityClass = processItem->PriorityClass;
-        info->CpuUsage = processItem->CpuUsage;
-        info->WorkingSetSize = processItem->VmCounters.WorkingSetSize;
-        info->PrivateBytes = processItem->VmCounters.PrivateUsage;
-        info->NumberOfThreads = processItem->NumberOfThreads;
-        info->NumberOfHandles = processItem->NumberOfHandles;
+        // Reset variables for this iteration
+        processHandle = NULL;
+        fileName = NULL;
+        commandLine = NULL;
+        userName = NULL;
+        isElevated = FALSE;
+        isWow64 = FALSE;
+        isProtected = FALSE;
+        priorityClass = 0;
 
-        // Step 3: Dereference the process item (we've copied what we need).
-        PhDereferenceObject(processItem);
+        // Basic info from SYSTEM_PROCESS_INFORMATION
+        info->ProcessId = process->UniqueProcessId;
+        info->ParentProcessId = process->InheritedFromUniqueProcessId;
+        info->SessionId = process->SessionId;
+        info->CreateTime = process->CreateTime;
+        info->NumberOfThreads = process->NumberOfThreads;
+        info->WorkingSetSize = process->WorkingSetSize;
+        info->PrivateBytes = process->PagefileUsage;
+        info->PeakWorkingSetSize = process->PeakWorkingSetSize;
+        info->PeakPageFileUsage = process->PeakPagefileUsage;
+        info->VirtualSize = process->VirtualSize;
+        info->PageFileUsage = process->PagefileUsage;
+        info->PageFaultCount = process->PageFaultCount;
+        info->ReadOperationCount = process->ReadOperationCount.QuadPart;
+        info->WriteOperationCount = process->WriteOperationCount.QuadPart;
+        info->ReadTransferCount = process->ReadTransferCount.QuadPart;
+        info->WriteTransferCount = process->WriteTransferCount.QuadPart;
+
+        // Process name from ImageName
+        if (process->ImageName.Buffer && process->ImageName.Length > 0)
+        {
+            info->ProcessName = PhCreateStringFromUnicodeString(&process->ImageName);
+        }
+
+        // Get file name (optional - may fail for some processes)
+        if (PH_IS_REAL_PROCESS_ID(process->UniqueProcessId))
+        {
+            if (NT_SUCCESS(PhGetProcessImageFileNameByProcessId(process->UniqueProcessId, &fileName)))
+            {
+                info->FileName = fileName;
+                fileName = NULL; // Ownership transferred
+            }
+        }
+
+        // Try to get additional info by opening the process (optional)
+        if (PH_IS_REAL_PROCESS_ID(process->UniqueProcessId))
+        {
+            HANDLE tokenHandle = NULL;
+            PS_PROTECTION protection = { 0 };
+
+            // Try to open with limited access first (faster, works for more processes)
+            if (NT_SUCCESS(PhOpenProcess(&processHandle, PROCESS_QUERY_LIMITED_INFORMATION, process->UniqueProcessId)))
+            {
+                // Get command line (optional)
+                if (NT_SUCCESS(PhGetProcessCommandLine(processHandle, &commandLine)))
+                {
+                    info->CommandLine = commandLine;
+                    commandLine = NULL; // Ownership transferred
+                }
+
+                // Get WOW64 status
+                if (NT_SUCCESS(PhGetProcessIsWow64(processHandle, &isWow64)))
+                {
+                    info->IsWow64 = isWow64;
+                }
+
+                // Get priority class
+                if (NT_SUCCESS(PhGetProcessPriorityClass(processHandle, &priorityClass)))
+                {
+                    info->PriorityClass = priorityClass;
+                }
+
+                // Get protection status
+                if (NT_SUCCESS(PhGetProcessProtection(processHandle, &protection)))
+                {
+                    info->IsProtected = (protection.Type != 0);
+                }
+
+                // Get user name and elevation from token
+                if (NT_SUCCESS(PhOpenProcessToken(processHandle, TOKEN_QUERY, &tokenHandle)))
+                {
+                    PH_TOKEN_USER tokenUser;
+
+                    // Get user name
+                    if (NT_SUCCESS(PhGetTokenUser(tokenHandle, &tokenUser)))
+                    {
+                        userName = PhGetSidFullName(tokenUser.User.Sid, TRUE, NULL);
+                        if (userName)
+                        {
+                            info->UserName = userName;
+                            userName = NULL; // Ownership transferred
+                        }
+                    }
+
+                    // Get elevation status
+                    if (NT_SUCCESS(PhGetTokenElevation(tokenHandle, &isElevated)))
+                    {
+                        info->IsElevated = isElevated;
+                    }
+
+                    NtClose(tokenHandle);
+                    tokenHandle = NULL;
+                }
+
+                NtClose(processHandle);
+                processHandle = NULL;
+            }
+            else
+            {
+                // Try with full access as fallback (may fail for protected processes)
+                if (NT_SUCCESS(PhOpenProcess(&processHandle, PROCESS_QUERY_INFORMATION, process->UniqueProcessId)))
+                {
+                    if (NT_SUCCESS(PhGetProcessCommandLine(processHandle, &commandLine)))
+                    {
+                        info->CommandLine = commandLine;
+                        commandLine = NULL;
+                    }
+                    if (NT_SUCCESS(PhGetProcessIsWow64(processHandle, &isWow64)))
+                    {
+                        info->IsWow64 = isWow64;
+                    }
+                    if (NT_SUCCESS(PhGetProcessPriorityClass(processHandle, &priorityClass)))
+                    {
+                        info->PriorityClass = priorityClass;
+                    }
+                    if (NT_SUCCESS(PhGetProcessProtection(processHandle, &protection)))
+                    {
+                        info->IsProtected = (protection.Type != 0);
+                    }
+
+                    // Get user name and elevation from token
+                    if (NT_SUCCESS(PhOpenProcessToken(processHandle, TOKEN_QUERY, &tokenHandle)))
+                    {
+                        PH_TOKEN_USER tokenUser;
+
+                        if (NT_SUCCESS(PhGetTokenUser(tokenHandle, &tokenUser)))
+                        {
+                            userName = PhGetSidFullName(tokenUser.User.Sid, TRUE, NULL);
+                            if (userName)
+                            {
+                                info->UserName = userName;
+                                userName = NULL;
+                            }
+                        }
+
+                        if (NT_SUCCESS(PhGetTokenElevation(tokenHandle, &isElevated)))
+                        {
+                            info->IsElevated = isElevated;
+                        }
+
+                        NtClose(tokenHandle);
+                        tokenHandle = NULL;
+                    }
+
+                    NtClose(processHandle);
+                    processHandle = NULL;
+                }
+            }
+        }
+
+        // Note: IsDotNet and CpuUsage require process provider infrastructure
+        // These are set to defaults (FALSE and 0.0) for now
+
+        i++;
+        process = PH_NEXT_PROCESS(process);
     }
 
-    PhFree(processItems);
+    // Cleanup
+    if (processes)
+        PhFree(processes);
+    if (fileName)
+        PhDereferenceObject(fileName);
+    if (commandLine)
+        PhDereferenceObject(commandLine);
+    if (userName)
+        PhDereferenceObject(userName);
+    if (processHandle)
+        NtClose(processHandle);
 
     return STATUS_SUCCESS;
 }
