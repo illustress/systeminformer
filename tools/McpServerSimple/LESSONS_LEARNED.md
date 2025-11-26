@@ -559,6 +559,97 @@ $contentJson = $contentText | ConvertFrom-Json
 
 ---
 
+## Critical Issue #12: Protected Process Light (PPL) Limitations - Why System Informer Can Access Protected Processes But We Cannot
+
+### Problem
+
+Even with `SeDebugPrivilege` enabled and running as administrator, `list_memory_regions` (and other tools) still return empty results for protected processes like PID 4 (System) or Protected Process Light (PPL) processes. However, System Informer itself can access these processes.
+
+### Why System Informer Can Access Protected Processes
+
+System Informer uses the **KSystemInformer (KPH - Kernel Process Hacker) driver** to bypass PPL restrictions:
+
+1. **Kernel-Mode Access**: The KPH driver runs in kernel mode, which can access protected processes that user-mode code cannot, even with `SeDebugPrivilege`.
+
+2. **Driver Functions**: System Informer checks if the driver is loaded using `KsiLevel()`, and if available (typically `KsiLevel() >= KphLevelMed`), it uses kernel-mode functions:
+   - `KphOpenProcess()` instead of `PhOpenProcess()`
+   - `KphQueryVirtualMemory()` instead of `NtQueryVirtualMemory()`
+   - `KphReadVirtualMemory()` for reading protected memory
+
+3. **Bypass PPL**: The driver bypasses Protected Process Light (PPL) protections because kernel-mode code is not subject to the same access restrictions as user-mode code.
+
+### Why McpServerSimple Cannot Access Protected Processes
+
+`McpServerSimple` only uses **user-mode APIs**:
+- `PhOpenProcess()` - user-mode API
+- `PhQueryMemoryItemList()` - internally uses `NtQueryVirtualMemory()` (user-mode)
+- `PhEnumProcessModulesEx()` - user-mode API
+- `PhEnumNextThread()` - user-mode API
+
+Even with `SeDebugPrivilege`, user-mode APIs cannot bypass PPL protections. This is by design in Windows - PPL is specifically designed to prevent user-mode access, even with elevated privileges.
+
+### Solution Options
+
+1. **Accept Limitations** (Current Approach):
+   - Return empty arrays for protected processes
+   - Document that protected processes require the KPH driver
+   - This is the safest and most compatible approach
+
+2. **Integrate KPH Driver Support** (Advanced):
+   - Check if KPH driver is loaded using `KsiLevel()`
+   - Use `KphOpenProcess()` and `KphQueryVirtualMemory()` when driver is available
+   - Fall back to user-mode APIs when driver is not available
+   - **Note**: This requires the KPH driver to be loaded, which requires:
+     - Driver to be signed (or test signing enabled)
+     - Appropriate privileges to load the driver
+     - Driver installation and service setup
+
+3. **Document the Limitation**:
+   - Clearly document that protected processes cannot be queried without the KPH driver
+   - Explain that this is expected Windows security behavior
+   - Provide guidance on when KPH driver is needed
+
+### Code Pattern (If Implementing KPH Support)
+
+```c
+// Check if KPH driver is available
+if (KsiLevel() >= KphLevelMed)
+{
+    // Use kernel-mode APIs
+    status = KphOpenProcess(&processHandle, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, ProcessId);
+    if (NT_SUCCESS(status))
+    {
+        status = KphQueryVirtualMemory(processHandle, ...);
+    }
+}
+else
+{
+    // Fall back to user-mode APIs
+    status = PhOpenProcess(&processHandle, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, ProcessId);
+    if (NT_SUCCESS(status))
+    {
+        status = NtQueryVirtualMemory(processHandle, ...);
+    }
+}
+```
+
+### Key Points
+
+1. **PPL is by design**: Protected Process Light is specifically designed to prevent user-mode access, even with `SeDebugPrivilege`
+2. **Kernel-mode bypass**: Only kernel-mode code (like the KPH driver) can bypass PPL restrictions
+3. **Driver requirement**: Accessing protected processes requires the KPH driver to be loaded
+4. **Security trade-off**: Loading a kernel driver is a significant security operation and may not be appropriate for all use cases
+5. **Current behavior is correct**: Returning empty arrays for protected processes is the correct behavior when using only user-mode APIs
+
+### References
+
+- `KSystemInformer/README.md` - Driver documentation
+- `SystemInformer/ksisup.c` - KPH driver support code
+- `KSystemInformer/comms_handlers.c` - Driver communication handlers
+- `kphlib/include/kphmsg.h` - KPH message definitions
+
+---
+
 ## Summary: Process Enumeration Implementation
 
 **For McpServerSimple:**
@@ -571,3 +662,129 @@ $contentJson = $contentText | ConvertFrom-Json
 - ✅ Continue using `PhEnumProcessItems()` after proper provider initialization
 - ✅ Provides enhanced information (CPU, memory, handles, etc.)
 - ✅ Requires full System Informer initialization sequence
+
+---
+
+## Critical Issue #11: Exception Handling for All SDK Calls
+
+### Problem
+
+System Informer SDK functions (e.g., `PhOpenProcess`, `PhEnumNextThread`, `PhEnumProcessModulesEx`, `PhQueryMemoryItemList`, `PhEnumHandlesGeneric`) can throw access violations (`STATUS_ACCESS_VIOLATION`, exception code `0xC0000005`) when:
+
+1. **Insufficient privileges** - Process requires `SeDebugPrivilege` but it's not enabled
+2. **Protected processes** - System processes (PID 4) or protected processes cannot be accessed
+3. **Process exited** - Target process terminated during enumeration
+4. **Invalid memory access** - SDK attempts to read memory that's no longer valid
+5. **Corrupted data structures** - Process state changed during enumeration
+
+### Why It Failed
+
+Without exception handling, these access violations cause the entire server process to crash, closing the connection and losing all state.
+
+### Solution: Wrap All SDK Calls in Exception Handlers
+
+**Rule: ALL System Informer SDK calls must be wrapped in `__try/__except` blocks.**
+
+```c
+// CORRECT: SDK call with exception handling
+__try
+{
+    status = PhOpenProcess(&processHandle, PROCESS_QUERY_INFORMATION, targetProcessId);
+    if (!NT_SUCCESS(status))
+    {
+        status = PhOpenProcess(&processHandle, PROCESS_QUERY_LIMITED_INFORMATION, targetProcessId);
+    }
+}
+__except(EXCEPTION_EXECUTE_HANDLER)
+{
+    ULONG exceptionCode = GetExceptionCode();
+    MCP_DEBUG_PRINTF("ToolName: EXCEPTION 0x%08X in PhOpenProcess()", exceptionCode);
+    
+    // Return valid empty JSON array on exception (not empty string)
+    jsonArray = PhCreateJsonArray();
+    if (jsonArray)
+    {
+        SIZE_T jsonLength;
+        PCSTR jsonString = json_object_to_json_string_length(jsonArray, JSON_C_TO_STRING_PLAIN, &jsonLength);
+        if (jsonString && jsonLength > 0)
+        {
+            result = PhConvertUtf8ToUtf16Ex(jsonString, jsonLength);
+        }
+        PhFreeJsonObject(jsonArray);
+    }
+    return result ? result : PhReferenceEmptyString();
+}
+```
+
+### Key Points
+
+1. **Always return valid JSON** - Return `[]` (empty array) not empty string on exceptions
+2. **Log the exception code** - Use `GetExceptionCode()` to log `0xC0000005` (access violation) or other codes
+3. **Clean up resources** - Close handles, free memory before returning
+4. **Don't crash the server** - Exception handling prevents server crash and connection loss
+5. **Apply to all SDK functions**:
+   - `PhOpenProcess()` - Can fail on protected processes
+   - `PhEnumNextThread()` - Can fail if process state changes
+   - `PhEnumProcessModulesEx()` - Can fail on protected processes
+   - `PhQueryMemoryItemList()` - Can fail on protected processes or if memory is inaccessible
+   - `PhEnumHandlesGeneric()` - Can fail without SeDebugPrivilege
+   - `PhEnumProcesses()` - Can fail if system state changes
+
+### Example Pattern
+
+```c
+// Step 1: SDK call with exception handling
+__try
+{
+    status = PhSdkFunction(...);
+}
+__except(EXCEPTION_EXECUTE_HANDLER)
+{
+    ULONG exceptionCode = GetExceptionCode();
+    MCP_DEBUG_PRINTF("ToolName: EXCEPTION 0x%08X in PhSdkFunction()", exceptionCode);
+    
+    // Cleanup
+    if (resource)
+        CleanupResource(resource);
+    
+    // Return valid empty JSON array
+    jsonArray = PhCreateJsonArray();
+    if (jsonArray)
+    {
+        SIZE_T jsonLength;
+        PCSTR jsonString = json_object_to_json_string_length(jsonArray, JSON_C_TO_STRING_PLAIN, &jsonLength);
+        if (jsonString && jsonLength > 0)
+        {
+            result = PhConvertUtf8ToUtf16Ex(jsonString, jsonLength);
+        }
+        PhFreeJsonObject(jsonArray);
+    }
+    return result ? result : PhReferenceEmptyString();
+}
+
+// Step 2: Check status
+if (!NT_SUCCESS(status))
+{
+    // Handle normal error (not exception)
+    // Also return valid JSON array
+}
+```
+
+### Benefits
+
+- **Server stability** - No crashes from access violations
+- **Connection preservation** - Client connection stays open
+- **Better error reporting** - Exceptions logged with codes
+- **Graceful degradation** - Returns empty results instead of crashing
+- **User experience** - Client receives valid JSON response (empty array) instead of connection error
+
+### Testing
+
+Test with protected processes to verify exception handling:
+- Process ID 4 (System) - Requires SeDebugPrivilege
+- Protected processes - May require elevated privileges
+- Terminated processes - Process exits during enumeration
+
+### Fix for McpServer
+
+Apply the same exception handling pattern to all SDK calls in the full `McpServer` implementation.

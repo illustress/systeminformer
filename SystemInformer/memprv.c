@@ -15,6 +15,84 @@
 #include <heapstruct.h>
 #include <settings.h>
 #include <phsettings.h>
+#include <stdarg.h>
+#include <stdio.h>
+
+#define PH_MEMPRV_SDK_DIAGNOSTICS 1
+
+#if PH_MEMPRV_SDK_DIAGNOSTICS
+static VOID PhpMemPrvLog(
+    _In_ PCWSTR Format,
+    ...
+    )
+{
+    static HANDLE logHandle = NULL;
+    WCHAR buffer[512];
+    DWORD bytesWritten;
+    ULONG length;
+    va_list args;
+
+    if (!logHandle || logHandle == INVALID_HANDLE_VALUE)
+    {
+        PPH_STRING appDir = PhGetApplicationDirectory();
+        PPH_STRING fullPath = NULL;
+
+        if (appDir)
+        {
+            PH_STRINGREF logName = PH_STRINGREF_INIT(L"memprv_debug.log");
+            fullPath = PhGetApplicationDirectoryFileName(&logName, FALSE);
+            PhDereferenceObject(appDir);
+        }
+
+        if (fullPath)
+        {
+            logHandle = CreateFileW(
+                PhGetString(fullPath),
+                FILE_APPEND_DATA,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                NULL,
+                OPEN_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                NULL
+                );
+
+            if (logHandle != INVALID_HANDLE_VALUE)
+            {
+                LARGE_INTEGER zero = { 0 };
+                SetFilePointerEx(logHandle, zero, NULL, FILE_END);
+            }
+
+            PhDereferenceObject(fullPath);
+        }
+    }
+
+    if (!logHandle || logHandle == INVALID_HANDLE_VALUE)
+        return;
+
+    va_start(args, Format);
+    length = _vsnwprintf_s(buffer, ARRAYSIZE(buffer), _TRUNCATE, Format, args);
+    va_end(args);
+
+    if (length == (ULONG)-1)
+        length = (ULONG)wcslen(buffer);
+
+    WriteFile(logHandle, buffer, length * sizeof(WCHAR), &bytesWritten, NULL);
+
+    {
+        static const WCHAR newline[] = L"\r\n";
+        WriteFile(logHandle, newline, (DWORD)((ARRAYSIZE(newline) - 1) * sizeof(WCHAR)), &bytesWritten, NULL);
+    }
+
+    // Also emit to debugger/console for immediate visibility.
+    OutputDebugStringW(buffer);
+    OutputDebugStringW(L"\r\n");
+
+    // Since this runs inside a console harness, print to stderr as well.
+    fwprintf(stderr, L"%s\r\n", buffer);
+}
+#else
+#define PhpMemPrvLog(...)
+#endif
 
 #define MAX_HEAPS 1000
 #define WS_REQUEST_COUNT (PAGE_SIZE / sizeof(MEMORY_WORKING_SET_EX_INFORMATION))
@@ -1352,20 +1430,29 @@ NTSTATUS PhQueryMemoryItemList(
     PPH_MEMORY_ITEM allocationBaseItem = NULL;
     PPH_MEMORY_ITEM previousMemoryItem = NULL;
 
+    PhpMemPrvLog(L"[memprv] ENTER PhQueryMemoryItemList pid=%lu flags=0x%08lx", HandleToUlong(ProcessId), Flags);
+
     if (!NT_SUCCESS(status = PhOpenProcess(
         &processHandle,
         PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
         ProcessId
         )))
     {
+        PhpMemPrvLog(L"[memprv] PhOpenProcess(PROCESS_VM_READ) failed status=0x%08X", status);
         if (!NT_SUCCESS(status = PhOpenProcess(
             &processHandle,
             PROCESS_QUERY_LIMITED_INFORMATION,
             ProcessId
             )))
         {
+            PhpMemPrvLog(L"[memprv] PhOpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) failed status=0x%08X", status);
+            PhpMemPrvLog(L"[memprv] EXIT PhQueryMemoryItemList failure status=0x%08X (open process)", status);
             return status;
         }
+    }
+    else
+    {
+        PhpMemPrvLog(L"[memprv] Process handle acquired: 0x%p", processHandle);
     }
 
     List->ProcessId = ProcessId;
@@ -1373,6 +1460,8 @@ NTSTATUS PhQueryMemoryItemList(
     InitializeListHead(&List->ListHead);
 
     allocationGranularity = PhSystemBasicInformation.AllocationGranularity;
+
+    ULONG iteration = 0;
 
     while (NT_SUCCESS(NtQueryVirtualMemory(
         processHandle,
@@ -1385,6 +1474,18 @@ NTSTATUS PhQueryMemoryItemList(
     {
         PPH_MEMORY_ITEM memoryItem;
 
+        iteration++;
+
+        PhpMemPrvLog(
+            L"[memprv] Iteration %lu: base=0x%p allocation=0x%p regionSize=0x%llx state=0x%lx type=0x%lx",
+            iteration,
+            basicInfo.BaseAddress,
+            basicInfo.AllocationBase,
+            (ULONGLONG)basicInfo.RegionSize,
+            basicInfo.State,
+            basicInfo.Type
+            );
+
         if (basicInfo.State & MEM_FREE)
         {
             if (Flags & PH_QUERY_MEMORY_IGNORE_FREE)
@@ -1393,7 +1494,9 @@ NTSTATUS PhQueryMemoryItemList(
             basicInfo.AllocationBase = basicInfo.BaseAddress;
         }
 
+        PhpMemPrvLog(L"[memprv] Creating PH_MEMORY_ITEM for base=0x%p", basicInfo.BaseAddress);
         memoryItem = PhCreateMemoryItem();
+        PhpMemPrvLog(L"[memprv] Memory item created: 0x%p", memoryItem);
         memoryItem->BasicInfo = basicInfo;
 
         if (basicInfo.AllocationBase == basicInfo.BaseAddress)
@@ -1425,19 +1528,25 @@ NTSTATUS PhQueryMemoryItemList(
             memset(&pageInfo, 0, sizeof(MEMORY_WORKING_SET_EX_INFORMATION));
             pageInfo.VirtualAddress = baseAddress;
 
-            if (NT_SUCCESS(NtQueryVirtualMemory(
+            NTSTATUS wsStatus = NtQueryVirtualMemory(
                 processHandle,
                 NULL,
                 MemoryWorkingSetExInformation,
                 &pageInfo,
                 sizeof(MEMORY_WORKING_SET_EX_INFORMATION),
                 NULL
-                )))
+                );
+
+            if (NT_SUCCESS(wsStatus))
             {
                 PMEMORY_WORKING_SET_EX_BLOCK block = &pageInfo.VirtualAttributes;
 
                 memoryItem->Valid = !!block->Valid;
                 memoryItem->Bad = !!block->Bad;
+            }
+            else
+            {
+                PhpMemPrvLog(L"[memprv] MemoryWorkingSetExInformation failed iteration %lu status=0x%08X", iteration, wsStatus);
             }
 
             if (WindowsVersion > WINDOWS_8)
@@ -1448,18 +1557,24 @@ NTSTATUS PhQueryMemoryItemList(
 
                 memset(&regionInfo, 0, sizeof(MEMORY_REGION_INFORMATION));
 
-                if (NT_SUCCESS(NtQueryVirtualMemory(
+                NTSTATUS regionStatus = NtQueryVirtualMemory(
                     processHandle,
                     baseAddress,
                     MemoryRegionInformationEx,
                     &regionInfo,
                     sizeof(MEMORY_REGION_INFORMATION),
                     NULL
-                    )))
+                    );
+
+                if (NT_SUCCESS(regionStatus))
                 {
                     memoryItem->RegionTypeEx = regionInfo.RegionType;
                     //memoryItem->RegionSize = regionInfo.RegionSize;
                     //memoryItem->CommittedSize = regionInfo.CommitSize;
+                }
+                else
+                {
+                    PhpMemPrvLog(L"[memprv] MemoryRegionInformationEx failed iteration %lu status=0x%08X", iteration, regionStatus);
                 }
             }
         }
@@ -1526,5 +1641,6 @@ ContinueLoop:
 
     NtClose(processHandle);
 
+    PhpMemPrvLog(L"[memprv] EXIT PhQueryMemoryItemList status=0x%08X (success path)", STATUS_SUCCESS);
     return STATUS_SUCCESS;
 }
