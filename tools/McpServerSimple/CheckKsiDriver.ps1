@@ -49,3 +49,6 @@ Write-Host "Note: Even without the KPH driver, System Informer can access most p
 Write-Host "      because most processes are NOT protected. Only Protected Process Light (PPL)"
 Write-Host "      processes require the kernel driver."
 
+
+
+
