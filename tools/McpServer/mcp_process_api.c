@@ -753,17 +753,91 @@ NTSTATUS McpListModules(
     return STATUS_SUCCESS;
 }
 
-// Memory region enumeration wrapper
+// Helper to check if a region matches the filter criteria
+static BOOLEAN McpMemoryRegionMatchesFilter(
+    _In_ PPH_MEMORY_ITEM MemoryItem,
+    _In_opt_ PMCP_MEMORY_FILTER Filter
+    )
+{
+    ULONG i;
+
+    if (!Filter)
+        return TRUE; // No filter - match all
+
+    // Check protection filter
+    if (Filter->ProtectionCount > 0)
+    {
+        BOOLEAN matches = FALSE;
+        for (i = 0; i < Filter->ProtectionCount; i++)
+        {
+            if (MemoryItem->Protect == Filter->ProtectionFlags[i])
+            {
+                matches = TRUE;
+                break;
+            }
+        }
+        if (!matches)
+            return FALSE;
+    }
+
+    // Check state filter
+    if (Filter->StateCount > 0)
+    {
+        BOOLEAN matches = FALSE;
+        for (i = 0; i < Filter->StateCount; i++)
+        {
+            if (MemoryItem->State == Filter->StateFlags[i])
+            {
+                matches = TRUE;
+                break;
+            }
+        }
+        if (!matches)
+            return FALSE;
+    }
+
+    // Check type filter
+    if (Filter->TypeCount > 0)
+    {
+        BOOLEAN matches = FALSE;
+        for (i = 0; i < Filter->TypeCount; i++)
+        {
+            if (MemoryItem->Type == Filter->TypeFlags[i])
+            {
+                matches = TRUE;
+                break;
+            }
+        }
+        if (!matches)
+            return FALSE;
+    }
+
+    // Check size filters
+    if (Filter->MinSize > 0 && MemoryItem->RegionSize < Filter->MinSize)
+        return FALSE;
+    if (Filter->MaxSize > 0 && MemoryItem->RegionSize > Filter->MaxSize)
+        return FALSE;
+
+    return TRUE;
+}
+
+// Memory region enumeration wrapper with filtering and pagination
 NTSTATUS McpListMemoryRegions(
     _In_ HANDLE ProcessId,
+    _In_opt_ PMCP_MEMORY_FILTER Filter,
+    _In_ ULONG Page,
+    _In_ ULONG PageSize,
     _Out_ PMCP_MEMORY_LIST MemoryList
     )
 {
     NTSTATUS status;
     PH_MEMORY_ITEM_LIST memoryItemList;
     PLIST_ENTRY listEntry;
-    ULONG regionCount = 0;
+    ULONG totalFilteredCount = 0;
+    ULONG outputCount = 0;
     PMCP_MEMORY_REGION_INFO regions = NULL;
+    ULONG skipCount = 0;
+    ULONG takeCount = 0;
 
     memset(MemoryList, 0, sizeof(MCP_MEMORY_LIST));
     memset(&memoryItemList, 0, sizeof(memoryItemList));
@@ -778,56 +852,91 @@ NTSTATUS McpListMemoryRegions(
     if (!NT_SUCCESS(status))
         return status;
 
-    // Step 2: Count memory regions.
+    // Step 2: First pass - count filtered regions and determine pagination range.
     listEntry = memoryItemList.ListHead.Flink;
     while (listEntry != &memoryItemList.ListHead)
     {
-        regionCount++;
+        PPH_MEMORY_ITEM memoryItem = CONTAINING_RECORD(listEntry, PH_MEMORY_ITEM, ListEntry);
+        
+        if (McpMemoryRegionMatchesFilter(memoryItem, Filter))
+        {
+            totalFilteredCount++;
+        }
+        
         listEntry = listEntry->Flink;
     }
 
-    if (regionCount == 0)
+    MemoryList->TotalCount = totalFilteredCount;
+
+    if (totalFilteredCount == 0)
     {
         PhDeleteMemoryItemList(&memoryItemList);
         return STATUS_SUCCESS;
     }
 
-    // Step 3: Allocate region array.
-    regions = PhAllocate(regionCount * sizeof(MCP_MEMORY_REGION_INFO));
+    // Step 3: Calculate pagination range.
+    skipCount = (Page - 1) * PageSize;
+    takeCount = PageSize;
+    if (skipCount >= totalFilteredCount)
+    {
+        // Page beyond available data - return empty result
+        PhDeleteMemoryItemList(&memoryItemList);
+        return STATUS_SUCCESS;
+    }
+    if (skipCount + takeCount > totalFilteredCount)
+    {
+        takeCount = totalFilteredCount - skipCount;
+    }
+
+    // Step 4: Allocate region array for paginated results.
+    regions = PhAllocate(takeCount * sizeof(MCP_MEMORY_REGION_INFO));
     if (!regions)
     {
         PhDeleteMemoryItemList(&memoryItemList);
         return STATUS_NO_MEMORY;
     }
 
-    // Step 4: Copy memory region information.
+    // Step 5: Second pass - copy filtered and paginated memory region information.
     {
-        ULONG i = 0;
+        ULONG filteredIndex = 0;
         listEntry = memoryItemList.ListHead.Flink;
-        while (listEntry != &memoryItemList.ListHead && i < regionCount)
+        while (listEntry != &memoryItemList.ListHead && outputCount < takeCount)
         {
             PPH_MEMORY_ITEM memoryItem = CONTAINING_RECORD(listEntry, PH_MEMORY_ITEM, ListEntry);
-            PMCP_MEMORY_REGION_INFO regionInfo = &regions[i];
+            
+            if (McpMemoryRegionMatchesFilter(memoryItem, Filter))
+            {
+                // Check if this region is in the requested page
+                if (filteredIndex >= skipCount)
+                {
+                    PMCP_MEMORY_REGION_INFO regionInfo = &regions[outputCount];
 
-            memset(regionInfo, 0, sizeof(MCP_MEMORY_REGION_INFO));
+                    memset(regionInfo, 0, sizeof(MCP_MEMORY_REGION_INFO));
 
-            regionInfo->BaseAddress = memoryItem->BaseAddress;
-            regionInfo->Size = memoryItem->RegionSize;
-            regionInfo->Type = memoryItem->Type;
-            regionInfo->Protection = memoryItem->Protect;
-            regionInfo->State = memoryItem->State;
-            regionInfo->WorkingSetSize = memoryItem->TotalWorkingSetPages * PAGE_SIZE;
+                    regionInfo->BaseAddress = memoryItem->BaseAddress;
+                    regionInfo->Size = memoryItem->RegionSize;
+                    regionInfo->Type = memoryItem->Type;
+                    regionInfo->Protection = memoryItem->Protect;
+                    regionInfo->State = memoryItem->State;
+                    regionInfo->WorkingSetSize = memoryItem->TotalWorkingSetPages * PAGE_SIZE;
 
-            i++;
+                    outputCount++;
+                }
+                
+                filteredIndex++;
+            }
+            
             listEntry = listEntry->Flink;
         }
     }
 
     PhDeleteMemoryItemList(&memoryItemList);
 
-    // Step 5: Success - assign to output.
+    // Step 6: Success - assign to output.
     MemoryList->Regions = regions;
-    MemoryList->Count = regionCount;
+    MemoryList->Count = outputCount;
+    MemoryList->Page = Page;
+    MemoryList->PageSize = PageSize;
 
     return STATUS_SUCCESS;
 }

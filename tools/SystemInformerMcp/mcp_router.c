@@ -35,11 +35,14 @@ static VOID HandleInitialize(
     result = PhCreateJsonObject();
     capabilities = PhCreateJsonObject();
     PVOID tools = PhCreateJsonObject();
+    PVOID resources = PhCreateJsonObject();
     serverInfo = PhCreateJsonObject();
     PhAddJsonObject(result, "protocolVersion", "2024-11-05");
     PhAddJsonObject(serverInfo, "name", "systeminformer-mcp");
     PhAddJsonObject(serverInfo, "version", "1.0.0");
     PhAddJsonObjectValue(capabilities, "tools", tools);
+    // Explicitly declare resources support (even if empty) to match what Cursor expects
+    PhAddJsonObjectValue(capabilities, "resources", resources);
     PhAddJsonObjectValue(result, "capabilities", capabilities);
     PhAddJsonObjectValue(result, "serverInfo", serverInfo);
     PhAddJsonObjectValue(*ResponseObject, "result", result);
@@ -71,9 +74,9 @@ static VOID HandleToolsList(
     // Build tools array
     toolsArray = PhCreateJsonArray();
 
-    // Tool 1: systemInformer.listProcesses
+    // Tool 1: listProcesses
     toolObject = PhCreateJsonObject();
-    PhAddJsonObject(toolObject, "name", "systemInformer.listProcesses");
+    PhAddJsonObject(toolObject, "name", "listProcesses");
     PhAddJsonObject(toolObject, "description", "List all running processes");
     inputSchema = PhCreateJsonObject();
     PhAddJsonObject(inputSchema, "type", "object");
@@ -82,9 +85,9 @@ static VOID HandleToolsList(
     PhAddJsonObjectValue(toolObject, "inputSchema", inputSchema);
     PhAddJsonArrayObject(toolsArray, toolObject);
 
-    // Tool 2: systemInformer.getProcessDetails
+    // Tool 2: getProcessDetails
     toolObject = PhCreateJsonObject();
-    PhAddJsonObject(toolObject, "name", "systemInformer.getProcessDetails");
+    PhAddJsonObject(toolObject, "name", "getProcessDetails");
     PhAddJsonObject(toolObject, "description", "Get detailed information about a specific process");
     inputSchema = PhCreateJsonObject();
     PhAddJsonObject(inputSchema, "type", "object");
@@ -97,9 +100,9 @@ static VOID HandleToolsList(
     PhAddJsonObjectValue(toolObject, "inputSchema", inputSchema);
     PhAddJsonArrayObject(toolsArray, toolObject);
 
-    // Tool 3: systemInformer.getProcessHandles
+    // Tool 3: getProcessHandles
     toolObject = PhCreateJsonObject();
-    PhAddJsonObject(toolObject, "name", "systemInformer.getProcessHandles");
+    PhAddJsonObject(toolObject, "name", "getProcessHandles");
     PhAddJsonObject(toolObject, "description", "Get a list of handles for a specific process");
     inputSchema = PhCreateJsonObject();
     PhAddJsonObject(inputSchema, "type", "object");
@@ -112,9 +115,141 @@ static VOID HandleToolsList(
     PhAddJsonObjectValue(toolObject, "inputSchema", inputSchema);
     PhAddJsonArrayObject(toolsArray, toolObject);
 
+    // Tool 4: listThreads
+    toolObject = PhCreateJsonObject();
+    PhAddJsonObject(toolObject, "name", "listThreads");
+    PhAddJsonObject(toolObject, "description", "List all threads for a specific process");
+    inputSchema = PhCreateJsonObject();
+    PhAddJsonObject(inputSchema, "type", "object");
+    properties = PhCreateJsonObject();
+    processIdProperty = PhCreateJsonObject();
+    PhAddJsonObject(processIdProperty, "type", "number");
+    PhAddJsonObject(processIdProperty, "description", "Process ID");
+    PhAddJsonObjectValue(properties, "processId", processIdProperty);
+    PhAddJsonObjectValue(inputSchema, "properties", properties);
+    PhAddJsonObjectValue(toolObject, "inputSchema", inputSchema);
+    PhAddJsonArrayObject(toolsArray, toolObject);
+
+    // Tool 5: listModules
+    toolObject = PhCreateJsonObject();
+    PhAddJsonObject(toolObject, "name", "listModules");
+    PhAddJsonObject(toolObject, "description", "List all loaded modules/DLLs for a specific process");
+    inputSchema = PhCreateJsonObject();
+    PhAddJsonObject(inputSchema, "type", "object");
+    properties = PhCreateJsonObject();
+    processIdProperty = PhCreateJsonObject();
+    PhAddJsonObject(processIdProperty, "type", "number");
+    PhAddJsonObject(processIdProperty, "description", "Process ID");
+    PhAddJsonObjectValue(properties, "processId", processIdProperty);
+    PhAddJsonObjectValue(inputSchema, "properties", properties);
+    PhAddJsonObjectValue(toolObject, "inputSchema", inputSchema);
+    PhAddJsonArrayObject(toolsArray, toolObject);
+
+    // Tool 6: listMemoryRegions
+    toolObject = PhCreateJsonObject();
+    PhAddJsonObject(toolObject, "name", "listMemoryRegions");
+    PhAddJsonObject(toolObject, "description", "List memory regions for a specific process with optional pagination, filtering, and summary");
+    inputSchema = PhCreateJsonObject();
+    PhAddJsonObject(inputSchema, "type", "object");
+    properties = PhCreateJsonObject();
+    processIdProperty = PhCreateJsonObject();
+    PhAddJsonObject(processIdProperty, "type", "number");
+    PhAddJsonObject(processIdProperty, "description", "Process ID");
+    PhAddJsonObjectValue(properties, "processId", processIdProperty);
+    
+    // Optional: page number (1-based, default: 1)
+    PVOID pageProperty = PhCreateJsonObject();
+    PhAddJsonObject(pageProperty, "type", "number");
+    PhAddJsonObject(pageProperty, "description", "Page number (1-based, default: 1)");
+    PhAddJsonObjectValue(properties, "page", pageProperty);
+    
+    // Optional: page size (default: 100, max: 1000)
+    PVOID pageSizeProperty = PhCreateJsonObject();
+    PhAddJsonObject(pageSizeProperty, "type", "number");
+    PhAddJsonObject(pageSizeProperty, "description", "Number of regions per page (default: 100, max: 1000)");
+    PhAddJsonObjectValue(properties, "pageSize", pageSizeProperty);
+    
+    // Optional: filters object
+    PVOID filtersProperty = PhCreateJsonObject();
+    PhAddJsonObject(filtersProperty, "type", "object");
+    PhAddJsonObject(filtersProperty, "description", "Filter options for memory regions");
+    PVOID filterProperties = PhCreateJsonObject();
+    
+    PVOID protectionFilter = PhCreateJsonObject();
+    PhAddJsonObject(protectionFilter, "type", "array");
+    PhAddJsonObject(protectionFilter, "description", "Array of protection flags to include (e.g., [\"PAGE_READONLY\", \"PAGE_EXECUTE_READWRITE\"])");
+    PhAddJsonObjectValue(filterProperties, "protection", protectionFilter);
+    
+    PVOID stateFilter = PhCreateJsonObject();
+    PhAddJsonObject(stateFilter, "type", "array");
+    PhAddJsonObject(stateFilter, "description", "Array of state values to include (e.g., [\"MEM_COMMIT\", \"MEM_RESERVE\"])");
+    PhAddJsonObjectValue(filterProperties, "state", stateFilter);
+    
+    PVOID typeFilter = PhCreateJsonObject();
+    PhAddJsonObject(typeFilter, "type", "array");
+    PhAddJsonObject(typeFilter, "description", "Array of type values to include (e.g., [\"MEM_IMAGE\", \"MEM_MAPPED\"])");
+    PhAddJsonObjectValue(filterProperties, "type", typeFilter);
+    
+    PVOID minSizeFilter = PhCreateJsonObject();
+    PhAddJsonObject(minSizeFilter, "type", "number");
+    PhAddJsonObject(minSizeFilter, "description", "Minimum region size in bytes");
+    PhAddJsonObjectValue(filterProperties, "minSize", minSizeFilter);
+    
+    PVOID maxSizeFilter = PhCreateJsonObject();
+    PhAddJsonObject(maxSizeFilter, "type", "number");
+    PhAddJsonObject(maxSizeFilter, "description", "Maximum region size in bytes");
+    PhAddJsonObjectValue(filterProperties, "maxSize", maxSizeFilter);
+    
+    PhAddJsonObjectValue(filtersProperty, "properties", filterProperties);
+    PhAddJsonObjectValue(properties, "filters", filtersProperty);
+    
+    // Optional: format (default: "full", can be "condensed")
+    PVOID formatProperty = PhCreateJsonObject();
+    PhAddJsonObject(formatProperty, "type", "string");
+    PhAddJsonObject(formatProperty, "description", "Output format: 'full' (all fields) or 'condensed' (address, size, protection, state only)");
+    PhAddJsonObject(formatProperty, "enum", "[\"full\", \"condensed\"]");
+    PhAddJsonObjectValue(properties, "format", formatProperty);
+    
+    // Optional: summary (boolean, default: false)
+    PVOID summaryProperty = PhCreateJsonObject();
+    PhAddJsonObject(summaryProperty, "type", "boolean");
+    PhAddJsonObject(summaryProperty, "description", "If true, return summary statistics instead of region list");
+    PhAddJsonObjectValue(properties, "summary", summaryProperty);
+    
+    PhAddJsonObjectValue(inputSchema, "properties", properties);
+    PhAddJsonObjectValue(toolObject, "inputSchema", inputSchema);
+    PhAddJsonArrayObject(toolsArray, toolObject);
+
     // Add tools array to result
     PVOID result = PhCreateJsonObject();
     PhAddJsonObjectValue(result, "tools", toolsArray);
+    PhAddJsonObjectValue(*ResponseObject, "result", result);
+}
+
+// Handle MCP resources/list method
+static VOID HandleResourcesList(
+    _In_ PVOID RequestObject,
+    _Out_ PVOID* ResponseObject
+    )
+{
+    PVOID resourcesArray = NULL;
+    PVOID id = NULL;
+
+    *ResponseObject = PhCreateJsonObject();
+    PhAddJsonObject(*ResponseObject, "jsonrpc", "2.0");
+
+    // Extract id from request
+    id = PhGetJsonObject(RequestObject, "id");
+    if (id)
+    {
+        json_object_get(id);
+        PhAddJsonObjectValue(*ResponseObject, "id", id);
+    }
+
+    // Return empty resources array (we don't expose resources, only tools)
+    resourcesArray = PhCreateJsonArray();
+    PVOID result = PhCreateJsonObject();
+    PhAddJsonObjectValue(result, "resources", resourcesArray);
     PhAddJsonObjectValue(*ResponseObject, "result", result);
 }
 
@@ -189,18 +324,30 @@ static VOID HandleToolsCall(
     MCP_BRIDGE_DEBUG_PRINTF("HandleToolsCall: tool name=%s", toolName);
 
     // Step 2: Map MCP tool name to plugin method
-    if (strcmp(toolName, "systemInformer.listProcesses") == 0)
+    if (strcmp(toolName, "listProcesses") == 0)
     {
         pluginMethod = "get_process_list";
         MCP_BRIDGE_DEBUG_PRINTF("HandleToolsCall: mapped to plugin method=%s", pluginMethod);
     }
-    else if (strcmp(toolName, "systemInformer.getProcessDetails") == 0)
+    else if (strcmp(toolName, "getProcessDetails") == 0)
     {
         pluginMethod = "get_process_details";
     }
-    else if (strcmp(toolName, "systemInformer.getProcessHandles") == 0)
+    else if (strcmp(toolName, "getProcessHandles") == 0)
     {
         pluginMethod = "get_process_handles";
+    }
+    else if (strcmp(toolName, "listThreads") == 0)
+    {
+        pluginMethod = "get_process_threads";
+    }
+    else if (strcmp(toolName, "listModules") == 0)
+    {
+        pluginMethod = "get_process_modules";
+    }
+    else if (strcmp(toolName, "listMemoryRegions") == 0)
+    {
+        pluginMethod = "get_process_memory_regions";
     }
     else
     {
@@ -399,6 +546,11 @@ VOID McpBridgeProcessRequest(
     {
         MCP_BRIDGE_DEBUG_PRINTF("McpBridgeProcessRequest: handling tools/list");
         HandleToolsList(RequestObject, ResponseObject);
+    }
+    else if (_stricmp(method, "resources/list") == 0)
+    {
+        MCP_BRIDGE_DEBUG_PRINTF("McpBridgeProcessRequest: handling resources/list");
+        HandleResourcesList(RequestObject, ResponseObject);
     }
     else
     {

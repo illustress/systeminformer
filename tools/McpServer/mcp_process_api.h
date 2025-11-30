@@ -123,7 +123,23 @@ typedef struct _MCP_MEMORY_LIST
 {
     PMCP_MEMORY_REGION_INFO Regions;
     ULONG Count;
+    ULONG TotalCount; // Total count before pagination/filtering
+    ULONG Page;
+    ULONG PageSize;
 } MCP_MEMORY_LIST, *PMCP_MEMORY_LIST;
+
+// Memory region filter structure
+typedef struct _MCP_MEMORY_FILTER
+{
+    PULONG ProtectionFlags; // Array of protection flags to include (NULL = all)
+    ULONG ProtectionCount;
+    PULONG StateFlags; // Array of state values to include (NULL = all)
+    ULONG StateCount;
+    PULONG TypeFlags; // Array of type values to include (NULL = all)
+    ULONG TypeCount;
+    ULONGLONG MinSize; // Minimum region size (0 = no limit)
+    ULONGLONG MaxSize; // Maximum region size (0 = no limit)
+} MCP_MEMORY_FILTER, *PMCP_MEMORY_FILTER;
 
 // Handle information structures
 typedef struct _MCP_HANDLE_INFO
@@ -154,6 +170,9 @@ NTSTATUS McpListModules(
 
 NTSTATUS McpListMemoryRegions(
     _In_ HANDLE ProcessId,
+    _In_opt_ PMCP_MEMORY_FILTER Filter,
+    _In_ ULONG Page,
+    _In_ ULONG PageSize,
     _Out_ PMCP_MEMORY_LIST MemoryList
     );
 

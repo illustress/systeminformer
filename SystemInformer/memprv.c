@@ -17,22 +17,45 @@
 #include <phsettings.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #define PH_MEMPRV_SDK_DIAGNOSTICS 1
 
 #if PH_MEMPRV_SDK_DIAGNOSTICS
+// Static file handle for diagnostic logging - must be closed at process exit
+static HANDLE PhpMemPrvLogHandle = NULL;
+static BOOLEAN PhpMemPrvLogCleanupRegistered = FALSE;
+
+// Cleanup function to close the log handle at process exit
+static VOID PhpMemPrvLogCleanup(
+    VOID
+    )
+{
+    HANDLE logHandleToClose = INVALID_HANDLE_VALUE;
+    
+    // Safely get and clear the handle
+    logHandleToClose = PhpMemPrvLogHandle;
+    PhpMemPrvLogHandle = INVALID_HANDLE_VALUE;
+    
+    if (logHandleToClose != NULL && logHandleToClose != INVALID_HANDLE_VALUE)
+    {
+        CloseHandle(logHandleToClose);
+    }
+}
+
 static VOID PhpMemPrvLog(
     _In_ PCWSTR Format,
     ...
     )
 {
-    static HANDLE logHandle = NULL;
     WCHAR buffer[512];
     DWORD bytesWritten;
     ULONG length;
     va_list args;
+    LARGE_INTEGER fileSize;
+    BOOLEAN shouldRotate = FALSE;
 
-    if (!logHandle || logHandle == INVALID_HANDLE_VALUE)
+    if (!PhpMemPrvLogHandle || PhpMemPrvLogHandle == INVALID_HANDLE_VALUE)
     {
         PPH_STRING appDir = PhGetApplicationDirectory();
         PPH_STRING fullPath = NULL;
@@ -46,7 +69,7 @@ static VOID PhpMemPrvLog(
 
         if (fullPath)
         {
-            logHandle = CreateFileW(
+            PhpMemPrvLogHandle = CreateFileW(
                 PhGetString(fullPath),
                 FILE_APPEND_DATA,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -56,18 +79,48 @@ static VOID PhpMemPrvLog(
                 NULL
                 );
 
-            if (logHandle != INVALID_HANDLE_VALUE)
+            if (PhpMemPrvLogHandle != INVALID_HANDLE_VALUE)
             {
                 LARGE_INTEGER zero = { 0 };
-                SetFilePointerEx(logHandle, zero, NULL, FILE_END);
+                SetFilePointerEx(PhpMemPrvLogHandle, zero, NULL, FILE_END);
+                
+                // Register cleanup function on first open (atexit is called in reverse order)
+                if (!PhpMemPrvLogCleanupRegistered)
+                {
+                    atexit(PhpMemPrvLogCleanup);
+                    PhpMemPrvLogCleanupRegistered = TRUE;
+                }
             }
 
             PhDereferenceObject(fullPath);
         }
     }
 
-    if (!logHandle || logHandle == INVALID_HANDLE_VALUE)
+    if (!PhpMemPrvLogHandle || PhpMemPrvLogHandle == INVALID_HANDLE_VALUE)
         return;
+
+    // Check if log file is getting too large (e.g., > 10 MB) and rotate if needed
+    if (GetFileSizeEx(PhpMemPrvLogHandle, &fileSize))
+    {
+        // Rotate if file exceeds 10 MB (10 * 1024 * 1024 bytes)
+        if (fileSize.QuadPart > (10LL * 1024 * 1024))
+        {
+            shouldRotate = TRUE;
+        }
+    }
+
+    if (shouldRotate)
+    {
+        LARGE_INTEGER zero = { 0 };
+
+        // Truncate the file so logging can continue immediately.
+        if (SetFilePointerEx(PhpMemPrvLogHandle, zero, NULL, FILE_BEGIN))
+        {
+            SetEndOfFile(PhpMemPrvLogHandle);
+        }
+
+        SetFilePointerEx(PhpMemPrvLogHandle, zero, NULL, FILE_END);
+    }
 
     va_start(args, Format);
     length = _vsnwprintf_s(buffer, ARRAYSIZE(buffer), _TRUNCATE, Format, args);
@@ -76,11 +129,11 @@ static VOID PhpMemPrvLog(
     if (length == (ULONG)-1)
         length = (ULONG)wcslen(buffer);
 
-    WriteFile(logHandle, buffer, length * sizeof(WCHAR), &bytesWritten, NULL);
+    WriteFile(PhpMemPrvLogHandle, buffer, length * sizeof(WCHAR), &bytesWritten, NULL);
 
     {
         static const WCHAR newline[] = L"\r\n";
-        WriteFile(logHandle, newline, (DWORD)((ARRAYSIZE(newline) - 1) * sizeof(WCHAR)), &bytesWritten, NULL);
+        WriteFile(PhpMemPrvLogHandle, newline, (DWORD)((ARRAYSIZE(newline) - 1) * sizeof(WCHAR)), &bytesWritten, NULL);
     }
 
     // Also emit to debugger/console for immediate visibility.

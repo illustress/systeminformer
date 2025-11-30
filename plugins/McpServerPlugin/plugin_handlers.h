@@ -22,4 +22,19 @@ PVOID HandleGetProcessHandles(
     _In_opt_ PVOID Params
     );
 
+// Handler for get_process_threads method
+PVOID HandleGetProcessThreads(
+    _In_opt_ PVOID Params
+    );
+
+// Handler for get_process_modules method
+PVOID HandleGetProcessModules(
+    _In_opt_ PVOID Params
+    );
+
+// Handler for get_process_memory_regions method
+PVOID HandleGetProcessMemoryRegions(
+    _In_opt_ PVOID Params
+    );
+
 #endif

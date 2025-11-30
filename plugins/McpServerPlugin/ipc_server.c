@@ -451,6 +451,45 @@ VOID ProcessPluginRequest(
             PhAddJsonObjectValue(*ResponseObject, "error", error);
         }
     }
+    else if (_stricmp(method, "get_process_threads") == 0)
+    {
+        result = HandleGetProcessThreads(params);
+        if (result)
+            PhAddJsonObjectValue(*ResponseObject, "result", result);
+        else
+        {
+            error = PhCreateJsonObject();
+            PhAddJsonObject(error, "code", "-32603");
+            PhAddJsonObject(error, "message", "Internal error");
+            PhAddJsonObjectValue(*ResponseObject, "error", error);
+        }
+    }
+    else if (_stricmp(method, "get_process_modules") == 0)
+    {
+        result = HandleGetProcessModules(params);
+        if (result)
+            PhAddJsonObjectValue(*ResponseObject, "result", result);
+        else
+        {
+            error = PhCreateJsonObject();
+            PhAddJsonObject(error, "code", "-32603");
+            PhAddJsonObject(error, "message", "Internal error");
+            PhAddJsonObjectValue(*ResponseObject, "error", error);
+        }
+    }
+    else if (_stricmp(method, "get_process_memory_regions") == 0)
+    {
+        result = HandleGetProcessMemoryRegions(params);
+        if (result)
+            PhAddJsonObjectValue(*ResponseObject, "result", result);
+        else
+        {
+            error = PhCreateJsonObject();
+            PhAddJsonObject(error, "code", "-32603");
+            PhAddJsonObject(error, "message", "Internal error");
+            PhAddJsonObjectValue(*ResponseObject, "error", error);
+        }
+    }
     else
     {
         // Method not found

@@ -31,6 +31,11 @@ PVOID McpSerializeModuleList(
     );
 
 PVOID McpSerializeMemoryList(
+    _In_ PMCP_MEMORY_LIST MemoryList,
+    _In_ BOOLEAN CondensedFormat
+    );
+
+PVOID McpSerializeMemorySummary(
     _In_ PMCP_MEMORY_LIST MemoryList
     );
 

@@ -104,6 +104,11 @@ VOID NTAPI UnloadCallback(
     // Step 2: Wait for thread to terminate (thread will clean up pipe handle)
     if (McpServerThreadHandle)
     {
+        IO_STATUS_BLOCK cancelStatus = { 0 };
+
+        // Cancel any pending synchronous I/O (ConnectNamedPipe/ReadFile) so the thread can exit
+        NtCancelSynchronousIoFile(McpServerThreadHandle, NULL, &cancelStatus);
+
         WaitForSingleObject(McpServerThreadHandle, INFINITE);
         CloseHandle(McpServerThreadHandle);
         McpServerThreadHandle = NULL;
