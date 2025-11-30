@@ -23,6 +23,12 @@
 
 #include "mcp_process_api.h"
 
+// Forward declaration for PhGetNetworkConnections (not exported in header)
+BOOLEAN PhGetNetworkConnections(
+    _Out_ PPH_NETWORK_CONNECTION *Connections,
+    _Out_ PULONG NumberOfConnections
+    );
+
 // Context structures for enumeration callbacks
 typedef struct _MCP_ENUM_THREAD_CONTEXT
 {
@@ -753,91 +759,17 @@ NTSTATUS McpListModules(
     return STATUS_SUCCESS;
 }
 
-// Helper to check if a region matches the filter criteria
-static BOOLEAN McpMemoryRegionMatchesFilter(
-    _In_ PPH_MEMORY_ITEM MemoryItem,
-    _In_opt_ PMCP_MEMORY_FILTER Filter
-    )
-{
-    ULONG i;
-
-    if (!Filter)
-        return TRUE; // No filter - match all
-
-    // Check protection filter
-    if (Filter->ProtectionCount > 0)
-    {
-        BOOLEAN matches = FALSE;
-        for (i = 0; i < Filter->ProtectionCount; i++)
-        {
-            if (MemoryItem->Protect == Filter->ProtectionFlags[i])
-            {
-                matches = TRUE;
-                break;
-            }
-        }
-        if (!matches)
-            return FALSE;
-    }
-
-    // Check state filter
-    if (Filter->StateCount > 0)
-    {
-        BOOLEAN matches = FALSE;
-        for (i = 0; i < Filter->StateCount; i++)
-        {
-            if (MemoryItem->State == Filter->StateFlags[i])
-            {
-                matches = TRUE;
-                break;
-            }
-        }
-        if (!matches)
-            return FALSE;
-    }
-
-    // Check type filter
-    if (Filter->TypeCount > 0)
-    {
-        BOOLEAN matches = FALSE;
-        for (i = 0; i < Filter->TypeCount; i++)
-        {
-            if (MemoryItem->Type == Filter->TypeFlags[i])
-            {
-                matches = TRUE;
-                break;
-            }
-        }
-        if (!matches)
-            return FALSE;
-    }
-
-    // Check size filters
-    if (Filter->MinSize > 0 && MemoryItem->RegionSize < Filter->MinSize)
-        return FALSE;
-    if (Filter->MaxSize > 0 && MemoryItem->RegionSize > Filter->MaxSize)
-        return FALSE;
-
-    return TRUE;
-}
-
-// Memory region enumeration wrapper with filtering and pagination
+// Memory region enumeration wrapper
 NTSTATUS McpListMemoryRegions(
     _In_ HANDLE ProcessId,
-    _In_opt_ PMCP_MEMORY_FILTER Filter,
-    _In_ ULONG Page,
-    _In_ ULONG PageSize,
     _Out_ PMCP_MEMORY_LIST MemoryList
     )
 {
     NTSTATUS status;
     PH_MEMORY_ITEM_LIST memoryItemList;
     PLIST_ENTRY listEntry;
-    ULONG totalFilteredCount = 0;
-    ULONG outputCount = 0;
+    ULONG regionCount = 0;
     PMCP_MEMORY_REGION_INFO regions = NULL;
-    ULONG skipCount = 0;
-    ULONG takeCount = 0;
 
     memset(MemoryList, 0, sizeof(MCP_MEMORY_LIST));
     memset(&memoryItemList, 0, sizeof(memoryItemList));
@@ -852,91 +784,57 @@ NTSTATUS McpListMemoryRegions(
     if (!NT_SUCCESS(status))
         return status;
 
-    // Step 2: First pass - count filtered regions and determine pagination range.
+    // Step 2: Count memory regions.
     listEntry = memoryItemList.ListHead.Flink;
     while (listEntry != &memoryItemList.ListHead)
     {
-        PPH_MEMORY_ITEM memoryItem = CONTAINING_RECORD(listEntry, PH_MEMORY_ITEM, ListEntry);
-        
-        if (McpMemoryRegionMatchesFilter(memoryItem, Filter))
-        {
-            totalFilteredCount++;
-        }
-        
+        regionCount++;
         listEntry = listEntry->Flink;
     }
 
-    MemoryList->TotalCount = totalFilteredCount;
-
-    if (totalFilteredCount == 0)
+    if (regionCount == 0)
     {
+
         PhDeleteMemoryItemList(&memoryItemList);
         return STATUS_SUCCESS;
     }
 
-    // Step 3: Calculate pagination range.
-    skipCount = (Page - 1) * PageSize;
-    takeCount = PageSize;
-    if (skipCount >= totalFilteredCount)
-    {
-        // Page beyond available data - return empty result
-        PhDeleteMemoryItemList(&memoryItemList);
-        return STATUS_SUCCESS;
-    }
-    if (skipCount + takeCount > totalFilteredCount)
-    {
-        takeCount = totalFilteredCount - skipCount;
-    }
-
-    // Step 4: Allocate region array for paginated results.
-    regions = PhAllocate(takeCount * sizeof(MCP_MEMORY_REGION_INFO));
+    // Step 3: Allocate region array.
+    regions = PhAllocate(regionCount * sizeof(MCP_MEMORY_REGION_INFO));
     if (!regions)
     {
         PhDeleteMemoryItemList(&memoryItemList);
         return STATUS_NO_MEMORY;
     }
 
-    // Step 5: Second pass - copy filtered and paginated memory region information.
+    // Step 4: Copy memory region information.
     {
-        ULONG filteredIndex = 0;
+        ULONG i = 0;
         listEntry = memoryItemList.ListHead.Flink;
-        while (listEntry != &memoryItemList.ListHead && outputCount < takeCount)
+        while (listEntry != &memoryItemList.ListHead && i < regionCount)
         {
             PPH_MEMORY_ITEM memoryItem = CONTAINING_RECORD(listEntry, PH_MEMORY_ITEM, ListEntry);
-            
-            if (McpMemoryRegionMatchesFilter(memoryItem, Filter))
-            {
-                // Check if this region is in the requested page
-                if (filteredIndex >= skipCount)
-                {
-                    PMCP_MEMORY_REGION_INFO regionInfo = &regions[outputCount];
+            PMCP_MEMORY_REGION_INFO regionInfo = &regions[i];
 
-                    memset(regionInfo, 0, sizeof(MCP_MEMORY_REGION_INFO));
+            memset(regionInfo, 0, sizeof(MCP_MEMORY_REGION_INFO));
 
-                    regionInfo->BaseAddress = memoryItem->BaseAddress;
-                    regionInfo->Size = memoryItem->RegionSize;
-                    regionInfo->Type = memoryItem->Type;
-                    regionInfo->Protection = memoryItem->Protect;
-                    regionInfo->State = memoryItem->State;
-                    regionInfo->WorkingSetSize = memoryItem->TotalWorkingSetPages * PAGE_SIZE;
+            regionInfo->BaseAddress = memoryItem->BaseAddress;
+            regionInfo->Size = memoryItem->RegionSize;
+            regionInfo->Type = memoryItem->Type;
+            regionInfo->Protection = memoryItem->Protect;
+            regionInfo->State = memoryItem->State;
+            regionInfo->WorkingSetSize = memoryItem->TotalWorkingSetPages * PAGE_SIZE;
 
-                    outputCount++;
-                }
-                
-                filteredIndex++;
-            }
-            
+            i++;
             listEntry = listEntry->Flink;
         }
     }
 
     PhDeleteMemoryItemList(&memoryItemList);
 
-    // Step 6: Success - assign to output.
+    // Step 5: Success - assign to output.
     MemoryList->Regions = regions;
-    MemoryList->Count = outputCount;
-    MemoryList->Page = Page;
-    MemoryList->PageSize = PageSize;
+    MemoryList->Count = regionCount;
 
     return STATUS_SUCCESS;
 }
@@ -1390,186 +1288,148 @@ NTSTATUS McpListOpenFiles(
 }
 
 // Network connection enumeration wrapper
+// Helper function to convert IP endpoint to string
+static PPH_STRING McpConvertIpEndpointToString(
+    _In_ PPH_IP_ENDPOINT Endpoint,
+    _In_ ULONG ScopeId
+    )
+{
+    // Use reasonable buffer sizes: IPv4 with port is ~22 chars, IPv6 with port is ~65 chars
+    WCHAR addressString[80];
+    ULONG addressStringLength;
+    NTSTATUS status;
+
+    if (Endpoint->Address.Type == PH_NETWORK_TYPE_IPV4)
+    {
+        addressStringLength = RTL_NUMBER_OF(addressString);
+        status = PhIpv4AddressToString(
+            &Endpoint->Address.InAddr,
+            (USHORT)Endpoint->Port,
+            addressString,
+            &addressStringLength
+            );
+        if (NT_SUCCESS(status))
+        {
+            return PhCreateStringEx(addressString, (addressStringLength - 1) * sizeof(WCHAR));
+        }
+    }
+    else if (Endpoint->Address.Type == PH_NETWORK_TYPE_IPV6)
+    {
+        addressStringLength = RTL_NUMBER_OF(addressString);
+        status = PhIpv6AddressToString(
+            &Endpoint->Address.In6Addr,
+            ScopeId,
+            (USHORT)Endpoint->Port,
+            addressString,
+            &addressStringLength
+            );
+        if (NT_SUCCESS(status))
+        {
+            return PhCreateStringEx(addressString, (addressStringLength - 1) * sizeof(WCHAR));
+        }
+    }
+
+    return NULL;
+}
+
+// Helper function to convert PH_NETWORK_CONNECTION to MCP_NETWORK_CONNECTION_INFO
+static VOID McpConvertNetworkConnection(
+    _In_ PPH_NETWORK_CONNECTION Connection,
+    _Out_ PMCP_NETWORK_CONNECTION_INFO ConnInfo
+    )
+{
+    memset(ConnInfo, 0, sizeof(MCP_NETWORK_CONNECTION_INFO));
+
+    ConnInfo->ProtocolType = Connection->ProtocolType;
+    ConnInfo->ProcessId = Connection->ProcessId;
+    ConnInfo->State = Connection->State;
+    ConnInfo->CreateTime = Connection->CreateTime;
+    ConnInfo->LocalPort = Connection->LocalEndpoint.Port;
+    ConnInfo->RemotePort = Connection->RemoteEndpoint.Port;
+
+    // Convert local endpoint to string
+    ConnInfo->LocalAddress = McpConvertIpEndpointToString(
+        &Connection->LocalEndpoint,
+        Connection->LocalScopeId
+        );
+
+    // Convert remote endpoint to string (only if not null/zero)
+    if (!PhIsNullIpAddress(&Connection->RemoteEndpoint.Address))
+    {
+        ConnInfo->RemoteAddress = McpConvertIpEndpointToString(
+            &Connection->RemoteEndpoint,
+            Connection->RemoteScopeId
+            );
+    }
+}
+
 NTSTATUS McpListNetworkConnections(
     _In_opt_ HANDLE ProcessId,
     _Out_ PMCP_NETWORK_CONNECTION_LIST ConnectionList
     )
 {
-    NTSTATUS status;
+    NTSTATUS status = STATUS_SUCCESS;
     PMCP_NETWORK_CONNECTION_INFO connectionInfos = NULL;
+    PPH_NETWORK_CONNECTION connections = NULL;
+    ULONG numberOfConnections = 0;
     ULONG i;
     ULONG filteredCount = 0;
+    BOOLEAN success;
 
     memset(ConnectionList, 0, sizeof(MCP_NETWORK_CONNECTION_LIST));
 
-    // Step 1: Get network connections from System Informer.
-    // Note: PhGetNetworkConnections is not exported in a header, but we can use
-    // PhEnumNetworkItemsByProcessId from netprv.h which is exported.
+    // Step 1: Use System Informer SDK to get network connections directly
+    // PhGetNetworkConnections uses System Informer's PhLoadLibrary and PhGetDllBaseProcedureAddress
+    // internally, so it's using System Informer SDK, not raw Windows APIs
+    success = PhGetNetworkConnections(&connections, &numberOfConnections);
+    if (!success || numberOfConnections == 0)
+    {
+        return STATUS_SUCCESS;
+    }
+
+    // Step 2: Filter by ProcessId if specified
     if (ProcessId)
     {
-        PPH_NETWORK_ITEM* networkItems = NULL;
-        ULONG numberOfNetworkItems = 0;
-
-        PhEnumNetworkItemsByProcessId(ProcessId, &networkItems, &numberOfNetworkItems);
-
-        if (numberOfNetworkItems == 0)
-            return STATUS_SUCCESS;
-
-        connectionInfos = PhAllocate(numberOfNetworkItems * sizeof(MCP_NETWORK_CONNECTION_INFO));
-        if (!connectionInfos)
+        for (i = 0; i < numberOfConnections; i++)
         {
-            for (i = 0; i < numberOfNetworkItems; i++)
-            {
-                if (networkItems[i])
-                    PhDereferenceObject(networkItems[i]);
-            }
-            PhFree(networkItems);
-            return STATUS_NO_MEMORY;
+            if (connections[i].ProcessId == ProcessId)
+                filteredCount++;
         }
-
-        for (i = 0; i < numberOfNetworkItems; i++)
-        {
-            PPH_NETWORK_ITEM item = networkItems[i];
-            PMCP_NETWORK_CONNECTION_INFO connInfo = &connectionInfos[filteredCount];
-
-            if (!item)
-                continue;
-
-            memset(connInfo, 0, sizeof(MCP_NETWORK_CONNECTION_INFO));
-
-            connInfo->ProtocolType = item->ProtocolType;
-            connInfo->ProcessId = item->ProcessId;
-            connInfo->State = item->State;
-            connInfo->CreateTime = item->CreateTime;
-
-            // Convert IP endpoints to strings.
-            if (item->LocalAddressString)
-            {
-                PhReferenceObject(item->LocalAddressString);
-                connInfo->LocalAddress = item->LocalAddressString;
-            }
-            connInfo->LocalPort = item->LocalEndpoint.Port;
-
-            if (item->RemoteAddressString)
-            {
-                PhReferenceObject(item->RemoteAddressString);
-                connInfo->RemoteAddress = item->RemoteAddressString;
-            }
-            connInfo->RemotePort = item->RemoteEndpoint.Port;
-
-            PhDereferenceObject(item);
-            filteredCount++;
-        }
-
-        PhFree(networkItems);
     }
     else
     {
-        // For all processes, we need to use the internal PhGetNetworkConnections.
-        // Since it's not exported, we'll enumerate all processes and collect their connections.
-        // This is less efficient but works with the available API.
-        PPH_PROCESS_ITEM* processItems = NULL;
-        ULONG numberOfProcessItems = 0;
-        ULONG j;
-
-        PhEnumProcessItems(&processItems, &numberOfProcessItems);
-
-        // First pass: count total connections.
-        for (j = 0; j < numberOfProcessItems; j++)
-        {
-            PPH_NETWORK_ITEM* networkItems = NULL;
-            ULONG numberOfNetworkItems = 0;
-
-            if (!processItems[j])
-                continue;
-
-            PhEnumNetworkItemsByProcessId(processItems[j]->ProcessId, &networkItems, &numberOfNetworkItems);
-            filteredCount += numberOfNetworkItems;
-
-            for (i = 0; i < numberOfNetworkItems; i++)
-            {
-                if (networkItems[i])
-                    PhDereferenceObject(networkItems[i]);
-            }
-            PhFree(networkItems);
-        }
-
-        if (filteredCount == 0)
-        {
-            for (j = 0; j < numberOfProcessItems; j++)
-            {
-                if (processItems[j])
-                    PhDereferenceObject(processItems[j]);
-            }
-            PhFree(processItems);
-            return STATUS_SUCCESS;
-        }
-
-        // Second pass: collect connections.
-        connectionInfos = PhAllocate(filteredCount * sizeof(MCP_NETWORK_CONNECTION_INFO));
-        if (!connectionInfos)
-        {
-            for (j = 0; j < numberOfProcessItems; j++)
-            {
-                if (processItems[j])
-                    PhDereferenceObject(processItems[j]);
-            }
-            PhFree(processItems);
-            return STATUS_NO_MEMORY;
-        }
-
-        filteredCount = 0;
-        for (j = 0; j < numberOfProcessItems; j++)
-        {
-            PPH_NETWORK_ITEM* networkItems = NULL;
-            ULONG numberOfNetworkItems = 0;
-
-            if (!processItems[j])
-                continue;
-
-            PhEnumNetworkItemsByProcessId(processItems[j]->ProcessId, &networkItems, &numberOfNetworkItems);
-
-            for (i = 0; i < numberOfNetworkItems; i++)
-            {
-                PPH_NETWORK_ITEM item = networkItems[i];
-                PMCP_NETWORK_CONNECTION_INFO connInfo = &connectionInfos[filteredCount];
-
-                if (!item)
-                    continue;
-
-                memset(connInfo, 0, sizeof(MCP_NETWORK_CONNECTION_INFO));
-
-                connInfo->ProtocolType = item->ProtocolType;
-                connInfo->ProcessId = item->ProcessId;
-                connInfo->State = item->State;
-                connInfo->CreateTime = item->CreateTime;
-
-                if (item->LocalAddressString)
-                {
-                    PhReferenceObject(item->LocalAddressString);
-                    connInfo->LocalAddress = item->LocalAddressString;
-                }
-                connInfo->LocalPort = item->LocalEndpoint.Port;
-
-                if (item->RemoteAddressString)
-                {
-                    PhReferenceObject(item->RemoteAddressString);
-                    connInfo->RemoteAddress = item->RemoteAddressString;
-                }
-                connInfo->RemotePort = item->RemoteEndpoint.Port;
-
-                PhDereferenceObject(item);
-                filteredCount++;
-            }
-
-            PhFree(networkItems);
-            PhDereferenceObject(processItems[j]);
-        }
-
-        PhFree(processItems);
+        filteredCount = numberOfConnections;
     }
 
-    // Step 2: Success - assign to output.
+    // Step 3: Allocate MCP format array
+    if (filteredCount == 0)
+    {
+        PhFree(connections);
+        return STATUS_SUCCESS;
+    }
+
+    connectionInfos = PhAllocate(filteredCount * sizeof(MCP_NETWORK_CONNECTION_INFO));
+    if (!connectionInfos)
+    {
+        PhFree(connections);
+        return STATUS_NO_MEMORY;
+    }
+
+    // Step 4: Convert PH_NETWORK_CONNECTION to MCP_NETWORK_CONNECTION_INFO
+    filteredCount = 0;
+    for (i = 0; i < numberOfConnections; i++)
+    {
+        if (ProcessId && connections[i].ProcessId != ProcessId)
+            continue;
+
+        McpConvertNetworkConnection(&connections[i], &connectionInfos[filteredCount]);
+        filteredCount++;
+    }
+
+    // Step 5: Cleanup
+    PhFree(connections);
+
+    // Step 6: Success - assign to output
     ConnectionList->Connections = connectionInfos;
     ConnectionList->Count = filteredCount;
 
@@ -5983,4 +5843,5 @@ VOID McpFreeApcList(
     ApcList->Apcs = NULL;
     ApcList->Count = 0;
 }
+
 
