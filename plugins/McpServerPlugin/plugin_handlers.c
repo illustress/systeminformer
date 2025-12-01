@@ -5,15 +5,507 @@
  */
 
 #include <phdk.h>
+#include <phnet.h>
 #include <json.h>
+
+// Forward declarations for network connection enumeration (System Informer SDK)
+// Using forward declarations to avoid conflict with PH_NETWORK_ITEM in phapppub.h
+#define PH_NETWORK_OWNER_INFO_SIZE 16
+typedef struct _PH_NETWORK_CONNECTION
+{
+    ULONG ProtocolType;
+    PH_IP_ENDPOINT LocalEndpoint;
+    PH_IP_ENDPOINT RemoteEndpoint;
+    MIB_TCP_STATE State;
+    HANDLE ProcessId;
+    LARGE_INTEGER CreateTime;
+    ULONGLONG OwnerInfo[PH_NETWORK_OWNER_INFO_SIZE];
+    ULONG LocalScopeId;
+    ULONG RemoteScopeId;
+} PH_NETWORK_CONNECTION, *PPH_NETWORK_CONNECTION;
+
+BOOLEAN PhGetNetworkConnections(
+    _Out_ PPH_NETWORK_CONNECTION *Connections,
+    _Out_ PULONG NumberOfConnections
+    );
 #include <hndlinfo.h>
+#include <timezoneapi.h>
 #include <errno.h>
 #include "../../tools/thirdparty/jsonc/json_object.h"
 #include "plugin_handlers.h"
 
+// Type definitions for handlers (matching tools/McpServer/mcp_process_api.h)
+typedef struct _MCP_PROCESS_EVENT_INFO
+{
+    PPH_STRING EventType; // "create" or "exit"
+    HANDLE ProcessId;
+    PPH_STRING ProcessName;
+    HANDLE ParentProcessId;
+    LARGE_INTEGER CreateTime;
+} MCP_PROCESS_EVENT_INFO, *PMCP_PROCESS_EVENT_INFO;
+
+typedef struct _MCP_PROCESS_LIST
+{
+    PMCP_PROCESS_INFO Processes;
+    ULONG Count;
+} MCP_PROCESS_LIST, *PMCP_PROCESS_LIST;
+
+typedef struct _MCP_PROCESS_INFO
+{
+    HANDLE ProcessId;
+    HANDLE ParentProcessId;
+    PPH_STRING ProcessName;
+    PPH_STRING FileName;
+    PPH_STRING CommandLine;
+    ULONG SessionId;
+    LARGE_INTEGER CreateTime;
+    PPH_STRING UserName;
+    BOOLEAN IsElevated;
+    BOOLEAN IsDotNet;
+    BOOLEAN IsWow64;
+    BOOLEAN IsProtected;
+    ULONG PriorityClass;
+    FLOAT CpuUsage;
+    ULONGLONG WorkingSetSize;
+    ULONGLONG PrivateBytes;
+    ULONG NumberOfThreads;
+    ULONG NumberOfHandles;
+    ULONGLONG PeakWorkingSetSize;
+    ULONGLONG PeakVirtualSize;
+    ULONGLONG PeakPageFileUsage;
+    ULONGLONG PageFaultCount;
+    ULONGLONG VirtualSize;
+    ULONGLONG PageFileUsage;
+    ULONGLONG ReadOperationCount;
+    ULONGLONG WriteOperationCount;
+    ULONGLONG ReadTransferCount;
+    ULONGLONG WriteTransferCount;
+    PPH_STRING* Environment;
+    ULONG EnvironmentCount;
+} MCP_PROCESS_INFO, *PMCP_PROCESS_INFO;
+
+typedef struct _MCP_PROCESS_EVENT_LIST
+{
+    PMCP_PROCESS_EVENT_INFO Events;
+    ULONG Count;
+    ULONG Capacity;
+} MCP_PROCESS_EVENT_LIST, *PMCP_PROCESS_EVENT_LIST;
+
+typedef struct _PLUGIN_PROCESS_EVENT_CACHE
+{
+    MCP_PROCESS_LIST Snapshot;
+    BOOLEAN HasSnapshot;
+    SRWLOCK Lock;
+} PLUGIN_PROCESS_EVENT_CACHE, *PPLUGIN_PROCESS_EVENT_CACHE;
+
+#define MCP_MONITOR_DEFAULT_DURATION_SECONDS 60
+#define MCP_MONITOR_MAX_DURATION_SECONDS 3600
+#define MCP_MONITOR_SLEEP_INTERVAL_MS 1000
+#define MCP_MONITOR_INITIAL_EVENT_CAPACITY 32
+
+#define MCP_EVENT_TYPE_CREATE L"create"
+#define MCP_EVENT_TYPE_EXIT   L"exit"
+
+#define MCP_PLUGIN_ERROR_KEY "__plugin_error"
+
+static PLUGIN_PROCESS_EVENT_CACHE PluginProcessEventCache =
+{
+    { NULL, 0 },
+    FALSE,
+    SRWLOCK_INIT
+};
+
+static NTSTATUS PluginCaptureProcessSnapshot(
+    _Out_ PMCP_PROCESS_LIST Snapshot
+    )
+{
+    PVOID processes = NULL;
+    PSYSTEM_PROCESS_INFORMATION processInfo;
+    ULONG processCount = 0;
+    ULONG index = 0;
+    NTSTATUS status;
+
+    if (!Snapshot)
+        return STATUS_INVALID_PARAMETER;
+
+    memset(Snapshot, 0, sizeof(MCP_PROCESS_LIST));
+
+    status = PhEnumProcesses(&processes);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    processInfo = PH_FIRST_PROCESS(processes);
+    while (processInfo)
+    {
+        processCount++;
+        processInfo = PH_NEXT_PROCESS(processInfo);
+    }
+
+    if (processCount == 0)
+    {
+        PhFree(processes);
+        return STATUS_SUCCESS;
+    }
+
+    Snapshot->Processes = PhAllocate(processCount * sizeof(MCP_PROCESS_INFO));
+    if (!Snapshot->Processes)
+    {
+        PhFree(processes);
+        return STATUS_NO_MEMORY;
+    }
+
+    memset(Snapshot->Processes, 0, processCount * sizeof(MCP_PROCESS_INFO));
+    Snapshot->Count = processCount;
+
+    processInfo = PH_FIRST_PROCESS(processes);
+    while (processInfo && index < processCount)
+    {
+        PMCP_PROCESS_INFO info = &Snapshot->Processes[index];
+
+        info->ProcessId = processInfo->UniqueProcessId;
+        info->ParentProcessId = processInfo->InheritedFromUniqueProcessId;
+        info->SessionId = processInfo->SessionId;
+        info->CreateTime = processInfo->CreateTime;
+
+        if (processInfo->ImageName.Buffer && processInfo->ImageName.Length > 0)
+        {
+            info->ProcessName = PhCreateStringFromUnicodeString(&processInfo->ImageName);
+        }
+
+        index++;
+        processInfo = PH_NEXT_PROCESS(processInfo);
+    }
+
+    PhFree(processes);
+    return STATUS_SUCCESS;
+}
+
+static VOID PluginFreeProcessSnapshot(
+    _Inout_ PMCP_PROCESS_LIST Snapshot
+    )
+{
+    ULONG i;
+
+    if (!Snapshot)
+        return;
+
+    if (Snapshot->Processes)
+    {
+        for (i = 0; i < Snapshot->Count; i++)
+        {
+            if (Snapshot->Processes[i].ProcessName)
+                PhDereferenceObject(Snapshot->Processes[i].ProcessName);
+        }
+        PhFree(Snapshot->Processes);
+    }
+
+    Snapshot->Processes = NULL;
+    Snapshot->Count = 0;
+}
+
+static PMCP_PROCESS_INFO PluginFindProcessInfo(
+    _In_ PMCP_PROCESS_LIST Snapshot,
+    _In_ HANDLE ProcessId
+    )
+{
+    ULONG i;
+
+    if (!Snapshot || !Snapshot->Processes)
+        return NULL;
+
+    for (i = 0; i < Snapshot->Count; i++)
+    {
+        if (Snapshot->Processes[i].ProcessId == ProcessId)
+            return &Snapshot->Processes[i];
+    }
+
+    return NULL;
+}
+
+static BOOLEAN PluginProcessMatchesFilters(
+    _In_ PMCP_PROCESS_INFO ProcessInfo,
+    _In_opt_ PPH_STRING NameFilter,
+    _In_ BOOLEAN HasSessionFilter,
+    _In_ ULONG SessionFilter
+    )
+{
+    if (NameFilter)
+    {
+        if (!ProcessInfo->ProcessName)
+            return FALSE;
+
+        if (PhFindStringInStringRef(&ProcessInfo->ProcessName->sr, &NameFilter->sr, TRUE) == SIZE_MAX)
+            return FALSE;
+    }
+
+    if (HasSessionFilter && ProcessInfo->SessionId != SessionFilter)
+        return FALSE;
+
+    return TRUE;
+}
+
+static BOOLEAN PluginEnsureEventCapacity(
+    _Inout_ PMCP_PROCESS_EVENT_INFO* Events,
+    _Inout_ PULONG Capacity,
+    _In_ ULONG EventCount
+    )
+{
+    PMCP_PROCESS_EVENT_INFO newBuffer;
+    ULONG newCapacity;
+
+    if (EventCount < *Capacity)
+        return TRUE;
+
+    newCapacity = (*Capacity == 0) ? MCP_MONITOR_INITIAL_EVENT_CAPACITY : (*Capacity * 2);
+    if (*Events)
+        newBuffer = PhReAllocate(*Events, newCapacity * sizeof(MCP_PROCESS_EVENT_INFO));
+    else
+        newBuffer = PhAllocate(newCapacity * sizeof(MCP_PROCESS_EVENT_INFO));
+    if (!newBuffer)
+        return FALSE;
+
+    memset(&newBuffer[*Capacity], 0, (newCapacity - *Capacity) * sizeof(MCP_PROCESS_EVENT_INFO));
+    *Events = newBuffer;
+    *Capacity = newCapacity;
+    return TRUE;
+}
+
+static BOOLEAN PluginAppendProcessEvent(
+    _Inout_ PMCP_PROCESS_EVENT_INFO* Events,
+    _Inout_ PULONG Capacity,
+    _Inout_ PULONG EventCount,
+    _In_ PCWSTR EventType,
+    _In_ PMCP_PROCESS_INFO SourceInfo
+    )
+{
+    PMCP_PROCESS_EVENT_INFO eventEntry;
+    PPH_STRING eventTypeString;
+
+    if (!PluginEnsureEventCapacity(Events, Capacity, *EventCount))
+        return FALSE;
+
+    eventEntry = &(*Events)[*EventCount];
+    memset(eventEntry, 0, sizeof(MCP_PROCESS_EVENT_INFO));
+
+    eventTypeString = PhCreateString(EventType);
+    if (!eventTypeString)
+        return FALSE;
+
+    eventEntry->EventType = eventTypeString;
+    eventEntry->ProcessId = SourceInfo->ProcessId;
+    if (SourceInfo->ProcessName)
+    {
+        PhReferenceObject(SourceInfo->ProcessName);
+        eventEntry->ProcessName = SourceInfo->ProcessName;
+    }
+    eventEntry->ParentProcessId = SourceInfo->ParentProcessId;
+    eventEntry->CreateTime = SourceInfo->CreateTime;
+
+    (*EventCount)++;
+    return TRUE;
+}
+
+static BOOLEAN PluginTakeCachedProcessSnapshot(
+    _Out_ PMCP_PROCESS_LIST Snapshot
+    )
+{
+    BOOLEAN hasSnapshot = FALSE;
+
+    if (!Snapshot)
+        return FALSE;
+
+    memset(Snapshot, 0, sizeof(MCP_PROCESS_LIST));
+
+    AcquireSRWLockExclusive(&PluginProcessEventCache.Lock);
+    if (PluginProcessEventCache.HasSnapshot && PluginProcessEventCache.Snapshot.Processes)
+    {
+        *Snapshot = PluginProcessEventCache.Snapshot;
+        PluginProcessEventCache.Snapshot.Processes = NULL;
+        PluginProcessEventCache.Snapshot.Count = 0;
+        PluginProcessEventCache.HasSnapshot = FALSE;
+        hasSnapshot = TRUE;
+    }
+    ReleaseSRWLockExclusive(&PluginProcessEventCache.Lock);
+
+    return hasSnapshot;
+}
+
+static VOID PluginStoreProcessSnapshotInCache(
+    _Inout_ PMCP_PROCESS_LIST Snapshot
+    )
+{
+    if (!Snapshot)
+        return;
+
+    AcquireSRWLockExclusive(&PluginProcessEventCache.Lock);
+    if (PluginProcessEventCache.HasSnapshot && PluginProcessEventCache.Snapshot.Processes)
+    {
+        PluginFreeProcessSnapshot(&PluginProcessEventCache.Snapshot);
+    }
+
+    PluginProcessEventCache.Snapshot = *Snapshot;
+    PluginProcessEventCache.HasSnapshot = Snapshot->Processes != NULL;
+    Snapshot->Processes = NULL;
+    Snapshot->Count = 0;
+    ReleaseSRWLockExclusive(&PluginProcessEventCache.Lock);
+}
+
+static BOOLEAN PluginRecordCreateEvents(
+    _In_opt_ PMCP_PROCESS_LIST PreviousSnapshot,
+    _In_ PMCP_PROCESS_LIST CurrentSnapshot,
+    _In_ BOOLEAN WantCreate,
+    _In_opt_ PPH_STRING NameFilter,
+    _In_ BOOLEAN HasSessionFilter,
+    _In_ ULONG SessionFilter,
+    _Inout_ PMCP_PROCESS_EVENT_INFO* Events,
+    _Inout_ PULONG EventCapacity,
+    _Inout_ PULONG EventCount
+    )
+{
+    ULONG i;
+
+    if (!WantCreate || !CurrentSnapshot || CurrentSnapshot->Count == 0)
+        return TRUE;
+
+    for (i = 0; i < CurrentSnapshot->Count; i++)
+    {
+        PMCP_PROCESS_INFO currentInfo = &CurrentSnapshot->Processes[i];
+
+        if (PreviousSnapshot && PluginFindProcessInfo(PreviousSnapshot, currentInfo->ProcessId))
+            continue;
+
+        if (!PluginProcessMatchesFilters(currentInfo, NameFilter, HasSessionFilter, SessionFilter))
+            continue;
+
+        if (!PluginAppendProcessEvent(
+            Events,
+            EventCapacity,
+            EventCount,
+            MCP_EVENT_TYPE_CREATE,
+            currentInfo))
+        {
+            return FALSE;
+        }
+    }
+
+    return TRUE;
+}
+
+static BOOLEAN PluginRecordExitEvents(
+    _In_opt_ PMCP_PROCESS_LIST PreviousSnapshot,
+    _In_ PMCP_PROCESS_LIST CurrentSnapshot,
+    _In_ BOOLEAN WantExit,
+    _In_opt_ PPH_STRING NameFilter,
+    _In_ BOOLEAN HasSessionFilter,
+    _In_ ULONG SessionFilter,
+    _Inout_ PMCP_PROCESS_EVENT_INFO* Events,
+    _Inout_ PULONG EventCapacity,
+    _Inout_ PULONG EventCount
+    )
+{
+    ULONG i;
+
+    if (!WantExit || !PreviousSnapshot || PreviousSnapshot->Count == 0)
+        return TRUE;
+
+    for (i = 0; i < PreviousSnapshot->Count; i++)
+    {
+        PMCP_PROCESS_INFO previousInfo = &PreviousSnapshot->Processes[i];
+
+        if (PluginFindProcessInfo(CurrentSnapshot, previousInfo->ProcessId))
+            continue;
+
+        if (!PluginProcessMatchesFilters(previousInfo, NameFilter, HasSessionFilter, SessionFilter))
+            continue;
+
+        if (!PluginAppendProcessEvent(
+            Events,
+            EventCapacity,
+            EventCount,
+            MCP_EVENT_TYPE_EXIT,
+            previousInfo))
+        {
+            return FALSE;
+        }
+    }
+
+    return TRUE;
+}
+
+static BOOLEAN PluginCompareSnapshots(
+    _In_opt_ PMCP_PROCESS_LIST PreviousSnapshot,
+    _In_ PMCP_PROCESS_LIST CurrentSnapshot,
+    _In_ BOOLEAN WantCreate,
+    _In_ BOOLEAN WantExit,
+    _In_opt_ PPH_STRING NameFilter,
+    _In_ BOOLEAN HasSessionFilter,
+    _In_ ULONG SessionFilter,
+    _Inout_ PMCP_PROCESS_EVENT_INFO* Events,
+    _Inout_ PULONG EventCapacity,
+    _Inout_ PULONG EventCount
+    )
+{
+    if (!PluginRecordCreateEvents(
+        PreviousSnapshot,
+        CurrentSnapshot,
+        WantCreate,
+        NameFilter,
+        HasSessionFilter,
+        SessionFilter,
+        Events,
+        EventCapacity,
+        EventCount))
+    {
+        return FALSE;
+    }
+
+    if (!PluginRecordExitEvents(
+        PreviousSnapshot,
+        CurrentSnapshot,
+        WantExit,
+        NameFilter,
+        HasSessionFilter,
+        SessionFilter,
+        Events,
+        EventCapacity,
+        EventCount))
+    {
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+static PVOID PluginCreateErrorResult(
+    _In_ LONG Code,
+    _In_ PCSTR Message
+    )
+{
+    PVOID wrapper = NULL;
+    PVOID errorObject = NULL;
+
+    wrapper = PhCreateJsonObject();
+    errorObject = PhCreateJsonObject();
+    if (!wrapper || !errorObject)
+    {
+        if (wrapper)
+            PhFreeJsonObject(wrapper);
+        if (errorObject)
+            PhFreeJsonObject(errorObject);
+        return NULL;
+    }
+
+    PhAddJsonObjectInt64(errorObject, "code", Code);
+    PhAddJsonObject(errorObject, "message", Message);
+    PhAddJsonObjectValue(wrapper, MCP_PLUGIN_ERROR_KEY, errorObject);
+    return wrapper;
+}
+
 // File-based debug logging for plugin
 static HANDLE PluginLogHandle = INVALID_HANDLE_VALUE;
 static SRWLOCK PluginLogLock = SRWLOCK_INIT;
+static ULONG PluginFileObjectTypeIndex = ULONG_MAX;
+static PH_INITONCE PluginFileObjectTypeInitOnce = PH_INITONCE_INIT;
 
 VOID PluginLogInitialize(VOID)
 {
@@ -104,8 +596,21 @@ VOID PluginLogWrite(PCSTR Message)
     }
 }
 
+static ULONG PluginGetFileObjectTypeIndex(
+    VOID
+    )
+{
+    if (PhBeginInitOnce(&PluginFileObjectTypeInitOnce))
+    {
+        PluginFileObjectTypeIndex = PhGetObjectTypeNumberZ(L"File");
+        PhEndInitOnce(&PluginFileObjectTypeInitOnce);
+    }
+
+    return PluginFileObjectTypeIndex;
+}
+
 // Handler for get_process_list - returns array of process items
-// Uses PhEnumProcessItems() if provider is populated, otherwise falls back to PhEnumProcesses()
+// Uses PhEnumProcessItems() exclusively via the System Informer provider surface
 PVOID HandleGetProcessList(
     _In_opt_ PVOID Params
     )
@@ -114,7 +619,9 @@ PVOID HandleGetProcessList(
     PPH_PROCESS_ITEM* processItems = NULL;
     ULONG numberOfProcessItems = 0;
     ULONG i;
-    BOOLEAN useFallback = FALSE;
+    NTSTATUS status;
+    PVOID fallbackProcesses = NULL;
+    PSYSTEM_PROCESS_INFORMATION systemProcess = NULL;
     CHAR debugMsg[512];
 
     if (PluginLogHandle == INVALID_HANDLE_VALUE)
@@ -123,6 +630,11 @@ PVOID HandleGetProcessList(
     PluginLogWrite("[HandleGetProcessList] called");
 
     resultArray = PhCreateJsonArray();
+    if (!resultArray)
+    {
+        PluginLogWrite("[HandleGetProcessList] failed to allocate result array");
+        return PluginCreateErrorResult(-32603, "Failed to allocate process list array");
+    }
 
     __try
     {
@@ -132,113 +644,67 @@ PVOID HandleGetProcessList(
         _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE, "[HandleGetProcessList] PhEnumProcessItems returned %lu processes", numberOfProcessItems);
         PluginLogWrite(debugMsg);
 
-        // Step 2: If provider hasn't populated the hash set yet, fall back to PhEnumProcesses()
         if (numberOfProcessItems == 0)
         {
-            PluginLogWrite("[HandleGetProcessList] PhEnumProcessItems returned 0, using fallback PhEnumProcesses");
-            useFallback = TRUE;
-            
-            // Free the empty process items array if it was allocated
-            if (processItems)
-            {
-                PhDereferenceObjects(processItems, numberOfProcessItems);
-                PhFree(processItems);
-                processItems = NULL;
-            }
-            
-            PVOID processes = NULL;
-            PSYSTEM_PROCESS_INFORMATION process = NULL;
-            NTSTATUS status;
-            PPH_STRING fileName = NULL;
+            PluginLogWrite("[HandleGetProcessList] PhEnumProcessItems returned 0 processes; falling back to PhEnumProcesses");
 
-            // Step 2a: Enumerate processes directly using Windows API (no provider needed)
-            PluginLogWrite("[HandleGetProcessList] calling PhEnumProcesses (fallback)");
-            status = PhEnumProcesses(&processes);
-            _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE, "[HandleGetProcessList] PhEnumProcesses returned status=0x%08X", (ULONG)status);
-            PluginLogWrite(debugMsg);
-            if (NT_SUCCESS(status))
+            status = PhEnumProcesses(&fallbackProcesses);
+            if (NT_SUCCESS(status) && fallbackProcesses)
             {
-                // Step 2b: Convert each SYSTEM_PROCESS_INFORMATION to JSON
-                process = PH_FIRST_PROCESS(processes);
-                ULONG processCount = 0;
-                while (process)
+                systemProcess = PH_FIRST_PROCESS(fallbackProcesses);
+                while (systemProcess)
                 {
-                    PVOID processObject = NULL;
-
-                    __try
+                    PVOID processObject = PhCreateJsonObject();
+                    if (processObject)
                     {
-                        // Step 2b.1: Create JSON object for this process
-                        processObject = PhCreateJsonObject();
+                        PhAddJsonObjectUInt64(processObject, "processId", HandleToUlong(systemProcess->UniqueProcessId));
+                        PhAddJsonObjectUInt64(processObject, "parentProcessId", HandleToUlong(systemProcess->InheritedFromUniqueProcessId));
+                        PhAddJsonObjectUInt64(processObject, "sessionId", systemProcess->SessionId);
+                        PhAddJsonObjectUInt64(processObject, "threadCount", systemProcess->NumberOfThreads);
+                        PhAddJsonObjectInt64(processObject, "basePriority", systemProcess->BasePriority);
+                        PhAddJsonObjectInt64(processObject, "kernelTime", systemProcess->KernelTime.QuadPart);
+                        PhAddJsonObjectInt64(processObject, "userTime", systemProcess->UserTime.QuadPart);
+                        PhAddJsonObjectUInt64(processObject, "createTime", systemProcess->CreateTime.QuadPart);
+                        PhAddJsonObjectUInt64(processObject, "workingSetSize", systemProcess->WorkingSetSize);
 
-                        // Step 2b.2: Add basic process fields from SYSTEM_PROCESS_INFORMATION
-                        PhAddJsonObjectUInt64(processObject, "processId", HandleToUlong(process->UniqueProcessId));
-                        PhAddJsonObjectUInt64(processObject, "parentProcessId", HandleToUlong(process->InheritedFromUniqueProcessId));
-
-                        // Process name from ImageName
-                        if (process->ImageName.Buffer && process->ImageName.Length > 0)
+                        if (systemProcess->ImageName.Buffer && systemProcess->ImageName.Length > 0)
                         {
-                            PPH_STRING processName = PhCreateStringFromUnicodeString(&process->ImageName);
-                            if (processName)
+                            PPH_BYTES utf8Name = PhConvertUtf16ToUtf8Ex(systemProcess->ImageName.Buffer, systemProcess->ImageName.Length);
+                            if (utf8Name)
                             {
-                                PPH_BYTES utf8Name = PhConvertUtf16ToUtf8Ex(processName->Buffer, processName->Length);
-                                if (utf8Name)
-                                {
-                                    PhAddJsonObject2(processObject, "name", utf8Name->Buffer, utf8Name->Length);
-                                    PhDereferenceObject(utf8Name);
-                                }
-                                PhDereferenceObject(processName);
+                                PhAddJsonObject2(processObject, "name", utf8Name->Buffer, utf8Name->Length);
+                                PhDereferenceObject(utf8Name);
+                            }
+                            else
+                            {
+                                PhAddJsonObject(processObject, "name", "");
                             }
                         }
-
-                        // Get file name (optional - may fail for some processes)
-                        if (PH_IS_REAL_PROCESS_ID(process->UniqueProcessId))
+                        else
                         {
-                            if (NT_SUCCESS(PhGetProcessImageFileNameByProcessId(process->UniqueProcessId, &fileName)))
-                            {
-                                PPH_BYTES utf8Path = PhConvertUtf16ToUtf8Ex(fileName->Buffer, fileName->Length);
-                                if (utf8Path)
-                                {
-                                    PhAddJsonObject2(processObject, "filePath", utf8Path->Buffer, utf8Path->Length);
-                                    PhDereferenceObject(utf8Path);
-                                }
-                                PhDereferenceObject(fileName);
-                                fileName = NULL;
-                            }
+                            PhAddJsonObject(processObject, "name", "");
                         }
 
-                        // Step 2b.3: Add to result array
                         PhAddJsonArrayObject(resultArray, processObject);
                     }
-                    __except(EXCEPTION_EXECUTE_HANDLER)
-                    {
-                        // Skip this process on exception
-                        if (processObject)
-                            PhFreeJsonObject(processObject);
-                        if (fileName)
-                        {
-                            PhDereferenceObject(fileName);
-                            fileName = NULL;
-                        }
-                    }
 
-                    process = PH_NEXT_PROCESS(process);
-                    processCount++;
+                    systemProcess = PH_NEXT_PROCESS(systemProcess);
                 }
-                _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE, "[HandleGetProcessList] fallback processed %lu processes", processCount);
-                PluginLogWrite(debugMsg);
-
-                // Step 2c: Free the processes buffer
-                if (processes)
-                    PhFree(processes);
             }
             else
             {
-                PluginLogWrite("[HandleGetProcessList] PhEnumProcesses failed");
+                PluginLogWrite("[HandleGetProcessList] fallback enumeration failed");
+            }
+
+            if (fallbackProcesses)
+            {
+                PhFree(fallbackProcesses);
+                fallbackProcesses = NULL;
             }
         }
         else
         {
-            // Step 3: Convert each process item to JSON (provider was populated)
+            // Step 2: Convert each process item to JSON (provider was populated)
             PluginLogWrite("[HandleGetProcessList] using PhEnumProcessItems results (provider populated)");
             for (i = 0; i < numberOfProcessItems; i++)
             {
@@ -247,10 +713,10 @@ PVOID HandleGetProcessList(
 
                 __try
                 {
-                    // Step 3.1: Create JSON object for this process
+                    // Step 2.1: Create JSON object for this process
                     processObject = PhCreateJsonObject();
 
-                    // Step 3.2: Add process fields
+                    // Step 2.2: Add process fields
                     PhAddJsonObjectUInt64(processObject, "processId", HandleToUlong(processItem->ProcessId));
                     if (processItem->ProcessName)
                     {
@@ -272,7 +738,7 @@ PVOID HandleGetProcessList(
                     }
                     PhAddJsonObjectUInt64(processObject, "parentProcessId", HandleToUlong(processItem->ParentProcessId));
 
-                    // Step 3.3: Add to result array
+                    // Step 2.3: Add to result array
                     PhAddJsonArrayObject(resultArray, processObject);
                 }
                 __except(EXCEPTION_EXECUTE_HANDLER)
@@ -283,13 +749,6 @@ PVOID HandleGetProcessList(
                 }
             }
 
-            // Step 4: Free the process items array
-            if (processItems)
-            {
-                PhDereferenceObjects(processItems, numberOfProcessItems);
-                PhFree(processItems);
-                processItems = NULL;
-            }
         }
     }
     __except(EXCEPTION_EXECUTE_HANDLER)
@@ -303,12 +762,41 @@ PVOID HandleGetProcessList(
             PhFreeJsonObject(resultArray);
             resultArray = PhCreateJsonArray();
         }
+        else
+        {
+            resultArray = PhCreateJsonArray();
+        }
+
+        if (!resultArray)
+        {
+            PluginLogWrite("[HandleGetProcessList] failed to allocate result array in exception handler");
+            if (processItems)
+            {
+                PhDereferenceObjects(processItems, numberOfProcessItems);
+                PhFree(processItems);
+                processItems = NULL;
+            }
+            return PluginCreateErrorResult(-32603, "Failed to allocate process list array");
+        }
         if (processItems)
         {
             PhDereferenceObjects(processItems, numberOfProcessItems);
             PhFree(processItems);
             processItems = NULL;
         }
+    }
+
+    if (processItems)
+    {
+        PhDereferenceObjects(processItems, numberOfProcessItems);
+        PhFree(processItems);
+        processItems = NULL;
+    }
+
+    if (fallbackProcesses)
+    {
+        PhFree(fallbackProcesses);
+        fallbackProcesses = NULL;
     }
 
     SIZE_T arrayLength = json_object_array_length(resultArray);
@@ -338,13 +826,12 @@ PVOID HandleGetProcessDetails(
 
     if (processId == 0)
     {
-        // Invalid params - return error object
-        resultObject = PhCreateJsonObject();
-        PhAddJsonObject(resultObject, "error", "processId parameter required");
-        return resultObject;
+        return PluginCreateErrorResult(-32602, "processId parameter required");
     }
 
     resultObject = PhCreateJsonObject();
+    if (!resultObject)
+        return PluginCreateErrorResult(-32603, "Out of memory");
 
     __try
     {
@@ -362,14 +849,14 @@ PVOID HandleGetProcessDetails(
 
         if (!processItem)
         {
-            PhAddJsonObject(resultObject, "error", "Process not found");
             if (processItems)
             {
                 PhDereferenceObjects(processItems, numberOfProcessItems);
                 PhFree(processItems);
                 processItems = NULL;
             }
-            return resultObject;
+            PhFreeJsonObject(resultObject);
+            return PluginCreateErrorResult(-32602, "Process not found");
         }
 
         // Step 3: Build detailed process object
@@ -409,10 +896,9 @@ PVOID HandleGetProcessDetails(
     __except(EXCEPTION_EXECUTE_HANDLER)
     {
         ULONG exceptionCode = GetExceptionCode();
-        // Return error object on exception
         PhFreeJsonObject(resultObject);
-        resultObject = PhCreateJsonObject();
-        PhAddJsonObject(resultObject, "error", "Exception occurred");
+        resultObject = PluginCreateErrorResult(-32603, "Exception occurred while retrieving process details");
+        PluginLogWrite("[HandleGetProcessDetails] exception - returning error");
         if (processItems)
         {
             PhDereferenceObjects(processItems, numberOfProcessItems);
@@ -852,6 +1338,237 @@ static VOID McpAddUtf16JsonField(
     {
         PhAddJsonObject2(JsonObject, Key, utf8Bytes->Buffer, utf8Bytes->Length);
         PhDereferenceObject(utf8Bytes);
+    }
+    else
+    {
+        PhAddJsonObject(JsonObject, Key, "");
+    }
+}
+
+typedef struct _PLUGIN_WINDOW_ENUM_CONTEXT
+{
+    HANDLE ProcessId;
+    PVOID ResultArray;
+    ULONG ZOrder;
+} PLUGIN_WINDOW_ENUM_CONTEXT, *PPLUGIN_WINDOW_ENUM_CONTEXT;
+
+typedef struct _PLUGIN_CHILD_ENUM_CONTEXT
+{
+    PVOID ChildArray;
+} PLUGIN_CHILD_ENUM_CONTEXT, *PPLUGIN_CHILD_ENUM_CONTEXT;
+
+static BOOLEAN NTAPI PluginEnumChildProc(
+    _In_ HWND WindowHandle,
+    _In_opt_ PVOID Context
+    )
+{
+    PPLUGIN_CHILD_ENUM_CONTEXT childContext = (PPLUGIN_CHILD_ENUM_CONTEXT)Context;
+
+    if (!childContext || !childContext->ChildArray)
+        return TRUE;
+
+    PVOID childValue = (PVOID)json_object_new_uint64((ULONGLONG)(ULONG_PTR)WindowHandle);
+    if (childValue)
+        PhAddJsonArrayObject(childContext->ChildArray, childValue);
+
+    return TRUE;
+}
+
+static BOOLEAN NTAPI PluginEnumWindowProc(
+    _In_ HWND WindowHandle,
+    _In_opt_ PVOID Context
+    )
+{
+    PPLUGIN_WINDOW_ENUM_CONTEXT context = (PPLUGIN_WINDOW_ENUM_CONTEXT)Context;
+    CLIENT_ID clientId;
+    PVOID windowJson = NULL;
+    PPH_STRING windowTitle = NULL;
+    PPH_STRING classNameString = NULL;
+    PVOID childArray = NULL;
+    PLUGIN_CHILD_ENUM_CONTEXT childContext;
+
+    if (!context || !context->ResultArray)
+        return TRUE;
+
+    if (!NT_SUCCESS(PhGetWindowClientId(WindowHandle, &clientId)))
+        return TRUE;
+
+    if (clientId.UniqueProcess != context->ProcessId)
+        return TRUE;
+
+    windowJson = PhCreateJsonObject();
+    if (!windowJson)
+        return TRUE;
+
+    PhAddJsonObjectUInt64(windowJson, "windowHandle", (ULONGLONG)(ULONG_PTR)WindowHandle);
+    PhAddJsonObjectUInt64(windowJson, "processId", HandleToUlong(clientId.UniqueProcess));
+    PhAddJsonObjectUInt64(windowJson, "threadId", HandleToUlong(clientId.UniqueThread));
+    PhAddJsonObjectUInt64(windowJson, "style", (ULONG)PhGetWindowStyle(WindowHandle));
+    PhAddJsonObjectUInt64(windowJson, "extendedStyle", (ULONG)PhGetWindowStyleEx(WindowHandle));
+    PhAddJsonObjectUInt64(windowJson, "parentHandle", (ULONGLONG)(ULONG_PTR)GetAncestor(WindowHandle, GA_PARENT));
+    PhAddJsonObjectUInt64(windowJson, "zOrder", context->ZOrder++);
+
+    PhGetWindowTextEx(WindowHandle, PH_GET_WINDOW_TEXT_INTERNAL, &windowTitle);
+    McpAddUtf16JsonField(windowJson, "title", windowTitle);
+    if (windowTitle)
+        PhDereferenceObject(windowTitle);
+
+    {
+        WCHAR classBuffer[256];
+        if (GetClassName(WindowHandle, classBuffer, RTL_NUMBER_OF(classBuffer)) > 0)
+            classNameString = PhCreateString(classBuffer);
+        McpAddUtf16JsonField(windowJson, "className", classNameString);
+        if (classNameString)
+            PhDereferenceObject(classNameString);
+    }
+
+    childArray = PhCreateJsonArray();
+    if (childArray)
+    {
+        childContext.ChildArray = childArray;
+        PhEnumChildWindows(WindowHandle, 0, PluginEnumChildProc, &childContext);
+        PhAddJsonObjectValue(windowJson, "childHandles", childArray);
+    }
+    else
+    {
+        PhAddJsonObject(windowJson, "childHandles", "[]");
+    }
+
+    PhAddJsonArrayObject(context->ResultArray, windowJson);
+    return TRUE;
+}
+
+static PPH_STRING McpFormatIso8601Time(
+    _In_ PLARGE_INTEGER Time
+    )
+{
+    SYSTEMTIME systemTime;
+    SYSTEMTIME localTime;
+    FILETIME fileTime;
+    FILETIME utcFileTime;
+    FILETIME localFileTime;
+    LARGE_INTEGER utcFileTimeValue;
+    LARGE_INTEGER localFileTimeValue;
+    LONGLONG offsetMinutes = 0;
+    LONG absOffsetMinutes;
+    LONG offsetHours;
+    LONG offsetMinuteRemainder;
+    WCHAR offsetSign;
+    WCHAR buffer[32];
+
+    fileTime.dwLowDateTime = Time->LowPart;
+    fileTime.dwHighDateTime = Time->HighPart;
+
+    if (!FileTimeToSystemTime(&fileTime, &systemTime))
+        return NULL;
+
+    if (!SystemTimeToTzSpecificLocalTime(NULL, &systemTime, &localTime))
+        return NULL;
+
+    if (!SystemTimeToFileTime(&systemTime, &utcFileTime))
+        return NULL;
+
+    if (!SystemTimeToFileTime(&localTime, &localFileTime))
+        return NULL;
+
+    utcFileTimeValue.LowPart = utcFileTime.dwLowDateTime;
+    utcFileTimeValue.HighPart = utcFileTime.dwHighDateTime;
+    localFileTimeValue.LowPart = localFileTime.dwLowDateTime;
+    localFileTimeValue.HighPart = localFileTime.dwHighDateTime;
+
+    {
+        LONGLONG offsetInHundredNs = localFileTimeValue.QuadPart - utcFileTimeValue.QuadPart;
+
+        if (offsetInHundredNs > 0)
+            offsetMinutes = (offsetInHundredNs + 300000000LL) / 600000000LL;
+        else if (offsetInHundredNs < 0)
+            offsetMinutes = (offsetInHundredNs - 300000000LL) / 600000000LL;
+        else
+            offsetMinutes = 0;
+    }
+
+    absOffsetMinutes = (LONG)(offsetMinutes >= 0 ? offsetMinutes : -offsetMinutes);
+    offsetHours = absOffsetMinutes / 60;
+    offsetMinuteRemainder = absOffsetMinutes % 60;
+    offsetSign = offsetMinutes >= 0 ? L'+' : L'-';
+
+    if (swprintf_s(
+        buffer,
+        RTL_NUMBER_OF(buffer),
+        L"%04d-%02d-%02dT%02d:%02d:%02d%c%02d:%02d",
+        localTime.wYear,
+        localTime.wMonth,
+        localTime.wDay,
+        localTime.wHour,
+        localTime.wMinute,
+        localTime.wSecond,
+        offsetSign,
+        offsetHours,
+        offsetMinuteRemainder) < 0)
+    {
+        return NULL;
+    }
+
+    return PhCreateString(buffer);
+}
+
+static PPH_STRING McpConvertIpEndpointToString(
+    _In_ PPH_IP_ENDPOINT Endpoint,
+    _In_ ULONG ScopeId
+    )
+{
+    WCHAR addressString[80];
+    ULONG addressStringLength;
+    NTSTATUS status;
+
+    if (Endpoint->Address.Type == PH_NETWORK_TYPE_IPV4)
+    {
+        addressStringLength = RTL_NUMBER_OF(addressString);
+        status = PhIpv4AddressToString(
+            &Endpoint->Address.InAddr,
+            (USHORT)Endpoint->Port,
+            addressString,
+            &addressStringLength
+            );
+        if (NT_SUCCESS(status))
+            return PhCreateStringEx(addressString, (addressStringLength - 1) * sizeof(WCHAR));
+    }
+    else if (Endpoint->Address.Type == PH_NETWORK_TYPE_IPV6)
+    {
+        addressStringLength = RTL_NUMBER_OF(addressString);
+        status = PhIpv6AddressToString(
+            &Endpoint->Address.In6Addr,
+            ScopeId,
+            (USHORT)Endpoint->Port,
+            addressString,
+            &addressStringLength
+            );
+        if (NT_SUCCESS(status))
+            return PhCreateStringEx(addressString, (addressStringLength - 1) * sizeof(WCHAR));
+    }
+
+    return NULL;
+}
+
+static VOID McpAddIso8601JsonField(
+    _In_ PVOID JsonObject,
+    _In_ PCSTR Key,
+    _In_opt_ PLARGE_INTEGER Time
+    )
+{
+    PPH_STRING timeString;
+
+    if (!Time || Time->QuadPart == 0)
+    {
+        PhAddJsonObject(JsonObject, Key, "");
+        return;
+    }
+
+    timeString = McpFormatIso8601Time(Time);
+    if (timeString)
+    {
+        McpAddUtf16JsonField(JsonObject, Key, timeString);
+        PhDereferenceObject(timeString);
     }
     else
     {
@@ -1966,9 +2683,7 @@ PVOID HandleGetProcessMemoryRegions(
             PhFreeJsonObject(regionsArray);
             regionsArray = NULL;
         }
-        resultObject = PhCreateJsonObject();
-        if (resultObject)
-            PhAddJsonObject(resultObject, "error", "Exception while enumerating memory regions");
+        resultObject = PluginCreateErrorResult(-32603, "Exception while enumerating memory regions");
     }
 
     McpFreeMemoryFilter(&filter);
@@ -1983,4 +2698,4394 @@ PVOID HandleGetProcessMemoryRegions(
     PluginLogWrite(debugMsg);
 
     return resultObject;
+}
+
+// Handler for list_open_files - enumerates file handles optionally scoped to a process
+PVOID HandleListOpenFiles(
+    _In_opt_ PVOID Params
+    )
+{
+    HANDLE targetProcessId = NULL;
+    HANDLE processHandle = NULL;
+    PPH_STRING filePathFilter = NULL;
+    PSYSTEM_HANDLE_INFORMATION_EX handles = NULL;
+    ULONG fileObjectTypeIndex;
+    ULONG i;
+    NTSTATUS status;
+    PVOID resultArray = NULL;
+    CHAR debugMsg[512];
+
+    if (PluginLogHandle == INVALID_HANDLE_VALUE)
+        PluginLogInitialize();
+
+    PluginLogWrite("[HandleListOpenFiles] called");
+
+    if (Params)
+    {
+        targetProcessId = UlongToHandle((ULONG)PhGetJsonValueAsUInt64(Params, "processId"));
+
+        PPH_STRING filterString = PhGetJsonValueAsString(Params, "filePathFilter");
+        if (filterString)
+        {
+            if (filterString->Length == 0)
+            {
+                PhDereferenceObject(filterString);
+            }
+            else
+            {
+                filePathFilter = filterString;
+            }
+        }
+    }
+
+    fileObjectTypeIndex = PluginGetFileObjectTypeIndex();
+    if (fileObjectTypeIndex == ULONG_MAX)
+    {
+        if (filePathFilter)
+            PhDereferenceObject(filePathFilter);
+        return PluginCreateErrorResult(-32603, "Unable to resolve file object type");
+    }
+
+    resultArray = PhCreateJsonArray();
+    if (!resultArray)
+    {
+        if (filePathFilter)
+            PhDereferenceObject(filePathFilter);
+        return PluginCreateErrorResult(-32603, "Out of memory");
+    }
+
+    if (targetProcessId)
+    {
+        status = PhOpenProcess(
+            &processHandle,
+            PROCESS_QUERY_INFORMATION | PROCESS_DUP_HANDLE,
+            targetProcessId
+            );
+
+        if (!NT_SUCCESS(status))
+        {
+            status = PhOpenProcess(
+                &processHandle,
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_DUP_HANDLE,
+                targetProcessId
+                );
+        }
+
+        if (!NT_SUCCESS(status))
+        {
+            PhFreeJsonObject(resultArray);
+            if (filePathFilter)
+                PhDereferenceObject(filePathFilter);
+            _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE, "[HandleListOpenFiles] failed to open process %lu, status=0x%08X", HandleToUlong(targetProcessId), (ULONG)status);
+            PluginLogWrite(debugMsg);
+            return PluginCreateErrorResult(-32603, "Failed to open process for handle enumeration");
+        }
+    }
+
+    if (targetProcessId)
+    {
+        status = PhEnumHandlesGeneric(targetProcessId, processHandle, TRUE, &handles);
+    }
+    else
+    {
+        status = PhEnumHandlesEx(&handles);
+    }
+
+    if (!NT_SUCCESS(status) || !handles)
+    {
+        if (handles)
+            PhFree(handles);
+        if (processHandle)
+            NtClose(processHandle);
+        if (filePathFilter)
+            PhDereferenceObject(filePathFilter);
+
+        if (status == STATUS_ACCESS_DENIED || status == STATUS_PRIVILEGE_NOT_HELD)
+            return PluginCreateErrorResult(-32603, "Insufficient privileges to enumerate handles");
+
+        return PluginCreateErrorResult(-32603, "Failed to enumerate handles");
+    }
+
+    _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE, "[HandleListOpenFiles] enumerating file handles (process filter=%lu)", HandleToUlong(targetProcessId));
+    PluginLogWrite(debugMsg);
+
+    for (i = 0; i < handles->NumberOfHandles; i++)
+    {
+        PSYSTEM_HANDLE_TABLE_ENTRY_INFO_EX entry = &handles->Handles[i];
+        HANDLE owningProcessId = targetProcessId ? targetProcessId : entry->UniqueProcessId;
+        HANDLE owningProcessHandle = processHandle;
+        PPH_STRING objectName = NULL;
+        PPH_STRING typeName = NULL;
+        PPH_STRING filePath = NULL;
+        OBJECT_BASIC_INFORMATION basicInfo = { 0 };
+        NTSTATUS queryStatus;
+        BOOLEAN matchesFilter = TRUE;
+
+        if (entry->ObjectTypeIndex != fileObjectTypeIndex)
+            continue;
+
+        if (targetProcessId && entry->UniqueProcessId != targetProcessId)
+            continue;
+
+        if (!targetProcessId)
+        {
+            queryStatus = PhOpenProcess(
+                &owningProcessHandle,
+                PROCESS_QUERY_INFORMATION | PROCESS_DUP_HANDLE,
+                owningProcessId
+                );
+            if (!NT_SUCCESS(queryStatus))
+            {
+                queryStatus = PhOpenProcess(
+                    &owningProcessHandle,
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_DUP_HANDLE,
+                    owningProcessId
+                    );
+            }
+
+            if (!NT_SUCCESS(queryStatus))
+                continue;
+        }
+
+        queryStatus = PhGetHandleInformationEx(
+            owningProcessHandle,
+            entry->HandleValue,
+            entry->ObjectTypeIndex,
+            0,
+            NULL,
+            &basicInfo,
+            &typeName,
+            &objectName,
+            NULL,
+            NULL
+            );
+
+        if (NT_SUCCESS(queryStatus) && objectName)
+        {
+            PhReferenceObject(objectName);
+            filePath = objectName;
+        }
+
+        if (filePathFilter)
+        {
+            if (!filePath ||
+                PhFindStringInStringRef(&filePath->sr, &filePathFilter->sr, TRUE) == SIZE_MAX)
+            {
+                matchesFilter = FALSE;
+            }
+        }
+
+        if (matchesFilter)
+        {
+            PVOID fileObject = PhCreateJsonObject();
+            PPH_BYTES utf8Path = NULL;
+
+            PhAddJsonObjectUInt64(fileObject, "handleValue", HandleToUlong(entry->HandleValue));
+            PhAddJsonObjectUInt64(fileObject, "processId", HandleToUlong(owningProcessId));
+            PhAddJsonObjectUInt64(fileObject, "accessMask", entry->GrantedAccess);
+            PhAddJsonObjectUInt64(fileObject, "shareMode", 0);
+
+            if (filePath)
+            {
+                utf8Path = PhConvertUtf16ToUtf8Ex(filePath->Buffer, filePath->Length);
+                if (utf8Path)
+                {
+                    PhAddJsonObject2(fileObject, "filePath", utf8Path->Buffer, utf8Path->Length);
+                    PhDereferenceObject(utf8Path);
+                }
+                else
+                {
+                    PhAddJsonObject(fileObject, "filePath", "");
+                }
+            }
+            else
+            {
+                PhAddJsonObject(fileObject, "filePath", "");
+            }
+
+            PhAddJsonObject(fileObject, "lockInfo", "");
+
+            PhAddJsonArrayObject(resultArray, fileObject);
+        }
+
+        if (filePath)
+            PhDereferenceObject(filePath);
+        if (objectName)
+            PhDereferenceObject(objectName);
+        if (typeName)
+            PhDereferenceObject(typeName);
+
+        if (!targetProcessId && owningProcessHandle)
+            NtClose(owningProcessHandle);
+    }
+
+    if (handles)
+        PhFree(handles);
+    if (processHandle)
+        NtClose(processHandle);
+    if (filePathFilter)
+        PhDereferenceObject(filePathFilter);
+
+    SIZE_T arrayLength = json_object_array_length(resultArray);
+    _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE, "[HandleListOpenFiles] returning array with %zu items", arrayLength);
+    PluginLogWrite(debugMsg);
+
+    return resultArray;
+}
+
+PVOID HandleGetWindowTree(
+    _In_opt_ PVOID Params
+    )
+{
+    HANDLE targetProcessId = NULL;
+    PVOID resultArray = NULL;
+    PLUGIN_WINDOW_ENUM_CONTEXT context;
+
+    if (PluginLogHandle == INVALID_HANDLE_VALUE)
+        PluginLogInitialize();
+
+    PluginLogWrite("[HandleGetWindowTree] called");
+
+    if (Params)
+        targetProcessId = UlongToHandle((ULONG)PhGetJsonValueAsUInt64(Params, "processId"));
+
+    if (!targetProcessId)
+        return PluginCreateErrorResult(-32602, "processId parameter required");
+
+    resultArray = PhCreateJsonArray();
+    if (!resultArray)
+        return PluginCreateErrorResult(-32603, "Out of memory");
+
+    context.ProcessId = targetProcessId;
+    context.ResultArray = resultArray;
+    context.ZOrder = 0;
+
+    PhEnumWindows(PluginEnumWindowProc, &context);
+
+    return resultArray;
+}
+
+// Handler for list_network_connections - enumerates TCP/UDP connections
+PVOID HandleListNetworkConnections(
+    _In_opt_ PVOID Params
+    )
+{
+    PVOID resultArray = NULL;
+    PPH_NETWORK_CONNECTION connections = NULL;
+    ULONG numberOfConnections = 0;
+    HANDLE filterProcessId = NULL;
+    BOOLEAN filterByProcess = FALSE;
+    BOOLEAN success;
+    ULONG i;
+    CHAR debugMsg[512];
+
+    if (PluginLogHandle == INVALID_HANDLE_VALUE)
+        PluginLogInitialize();
+
+    PluginLogWrite("[HandleListNetworkConnections] called");
+
+    if (Params)
+    {
+        ULONGLONG processIdValue = PhGetJsonValueAsUInt64(Params, "processId");
+        if (processIdValue != 0)
+        {
+            filterProcessId = UlongToHandle((ULONG)processIdValue);
+            filterByProcess = TRUE;
+            _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+                "[HandleListNetworkConnections] filtering for processId=%lu",
+                HandleToUlong(filterProcessId));
+            PluginLogWrite(debugMsg);
+        }
+    }
+
+    resultArray = PhCreateJsonArray();
+    if (!resultArray)
+        return PluginCreateErrorResult(-32603, "Out of memory");
+
+    success = PhGetNetworkConnections(&connections, &numberOfConnections);
+    if (!success || !connections)
+    {
+        PluginLogWrite("[HandleListNetworkConnections] PhGetNetworkConnections failed");
+        if (connections)
+            PhFree(connections);
+        PhFreeJsonObject(resultArray);
+        return PluginCreateErrorResult(-32603, "PhGetNetworkConnections failed");
+    }
+
+    _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+        "[HandleListNetworkConnections] enumerated %lu connections before filtering",
+        numberOfConnections);
+    PluginLogWrite(debugMsg);
+
+    for (i = 0; i < numberOfConnections; i++)
+    {
+        PPH_NETWORK_CONNECTION connection = &connections[i];
+        PVOID connectionObject;
+        PPH_STRING addressString;
+
+        if (filterByProcess && connection->ProcessId != filterProcessId)
+            continue;
+
+        connectionObject = PhCreateJsonObject();
+        if (!connectionObject)
+            continue;
+
+        PhAddJsonObjectUInt64(connectionObject, "protocolType", connection->ProtocolType);
+        PhAddJsonObjectUInt64(connectionObject, "localPort", connection->LocalEndpoint.Port);
+        PhAddJsonObjectUInt64(connectionObject, "remotePort", connection->RemoteEndpoint.Port);
+        PhAddJsonObjectUInt64(connectionObject, "state", connection->State);
+        PhAddJsonObjectUInt64(connectionObject, "processId", HandleToUlong(connection->ProcessId));
+
+        addressString = McpConvertIpEndpointToString(&connection->LocalEndpoint, connection->LocalScopeId);
+        McpAddUtf16JsonField(connectionObject, "localAddress", addressString);
+        if (addressString)
+            PhDereferenceObject(addressString);
+
+        if (!PhIsNullIpAddress(&connection->RemoteEndpoint.Address))
+        {
+            addressString = McpConvertIpEndpointToString(&connection->RemoteEndpoint, connection->RemoteScopeId);
+            McpAddUtf16JsonField(connectionObject, "remoteAddress", addressString);
+            if (addressString)
+                PhDereferenceObject(addressString);
+        }
+        else
+        {
+            PhAddJsonObject(connectionObject, "remoteAddress", "");
+        }
+
+        McpAddIso8601JsonField(connectionObject, "createTime", &connection->CreateTime);
+
+        PhAddJsonArrayObject(resultArray, connectionObject);
+    }
+
+    PhFree(connections);
+
+    {
+        SIZE_T arrayLength = json_object_array_length(resultArray);
+        _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+            "[HandleListNetworkConnections] returning array with %zu items",
+            arrayLength);
+        PluginLogWrite(debugMsg);
+    }
+
+    return resultArray;
+}
+
+// Handler for query_process_memory - reads process memory with hex/ASCII dumps
+PVOID HandleQueryProcessMemory(
+    _In_opt_ PVOID Params
+    )
+{
+    HANDLE targetProcessId = NULL;
+    HANDLE processHandle = NULL;
+    PVOID baseAddress = NULL;
+    ULONGLONG size = 0;
+    ULONGLONG sizeValue = 0;
+    PUCHAR buffer = NULL;
+    SIZE_T bytesRead = 0;
+    PVOID resultObject = NULL;
+    PVOID addressObj = NULL;
+    PPH_STRING addressString = NULL;
+    ULONGLONG addressValue = 0;
+    NTSTATUS status;
+    ULONG i;
+    PPH_STRING hexDump = NULL;
+    PPH_STRING asciiDump = NULL;
+    PPH_STRING hexAccumulator = NULL;
+    CHAR debugMsg[512];
+    const ULONGLONG MAX_MEMORY_QUERY_SIZE = 64 * 1024; // 64KB limit
+    const ULONGLONG DEFAULT_SIZE = 256;
+
+    if (PluginLogHandle == INVALID_HANDLE_VALUE)
+        PluginLogInitialize();
+
+    PluginLogWrite("[HandleQueryProcessMemory] called");
+
+    // Step 1: Parse required processId.
+    if (!Params)
+        return PluginCreateErrorResult(-32602, "Parameters required");
+
+    targetProcessId = UlongToHandle((ULONG)PhGetJsonValueAsUInt64(Params, "processId"));
+    if (!targetProcessId)
+        return PluginCreateErrorResult(-32602, "processId parameter required");
+
+    // Step 2: Parse required baseAddress (hex string).
+    addressObj = PhGetJsonObject(Params, "baseAddress");
+    if (!addressObj)
+        return PluginCreateErrorResult(-32602, "baseAddress parameter required");
+
+    addressString = PhGetJsonObjectString(addressObj);
+    if (!addressString)
+        return PluginCreateErrorResult(-32602, "baseAddress must be a string");
+
+    // Parse hex string (with or without 0x prefix)
+    {
+        PH_STRINGREF addressRef = addressString->sr;
+        PH_STRINGREF trimmedRef = addressRef;
+
+        // Skip 0x prefix if present
+        if (addressRef.Length >= 2 &&
+            addressRef.Buffer[0] == L'0' &&
+            (addressRef.Buffer[1] == L'x' || addressRef.Buffer[1] == L'X'))
+        {
+            trimmedRef.Buffer += 2;
+            trimmedRef.Length -= 2;
+        }
+
+        // Parse hex string
+        if (!PhStringToInteger64(&trimmedRef, 16, &addressValue))
+        {
+            PhDereferenceObject(addressString);
+            return PluginCreateErrorResult(-32602, "Invalid baseAddress format (must be hex)");
+        }
+    }
+
+    PhDereferenceObject(addressString);
+
+    // Validate address fits in pointer size
+#ifdef _WIN64
+    baseAddress = (PVOID)(ULONG_PTR)addressValue;
+#else
+    if (addressValue > ULONG_MAX)
+    {
+        return PluginCreateErrorResult(-32602, "baseAddress too large for 32-bit system");
+    }
+    baseAddress = (PVOID)(ULONG)addressValue;
+#endif
+
+    // Step 3: Parse optional size (default to 256 bytes, max 64KB).
+    sizeValue = PhGetJsonValueAsUInt64(Params, "size");
+    if (sizeValue == 0)
+        size = DEFAULT_SIZE;
+    else if (sizeValue > MAX_MEMORY_QUERY_SIZE)
+        return PluginCreateErrorResult(-32602, "size exceeds maximum (65536 bytes)");
+    else
+        size = sizeValue;
+
+    _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+        "[HandleQueryProcessMemory] processId=%lu, baseAddress=0x%p, size=%llu",
+        HandleToUlong(targetProcessId), baseAddress, size);
+    PluginLogWrite(debugMsg);
+
+    // Step 4: Open process with VM_READ access.
+    status = PhOpenProcess(
+        &processHandle,
+        PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
+        targetProcessId
+        );
+
+    if (!NT_SUCCESS(status))
+    {
+        _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+            "[HandleQueryProcessMemory] failed to open process, status=0x%08X", (ULONG)status);
+        PluginLogWrite(debugMsg);
+        return PluginCreateErrorResult(-32603, "Failed to open process for memory query");
+    }
+
+    // Step 5: Allocate buffer and read memory.
+    buffer = PhAllocate((SIZE_T)size);
+    if (!buffer)
+    {
+        NtClose(processHandle);
+        return PluginCreateErrorResult(-32603, "Out of memory");
+    }
+
+    status = PhReadVirtualMemory(
+        processHandle,
+        baseAddress,
+        buffer,
+        (SIZE_T)size,
+        &bytesRead
+        );
+
+    if (!NT_SUCCESS(status))
+    {
+        _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+            "[HandleQueryProcessMemory] failed to read memory, status=0x%08X", (ULONG)status);
+        PluginLogWrite(debugMsg);
+        PhFree(buffer);
+        NtClose(processHandle);
+        return PluginCreateErrorResult(-32603, "Failed to read process memory");
+    }
+
+    // Step 6: Generate hex dump (16 bytes per line).
+    {
+        ULONG lines = (ULONG)((bytesRead + 15) / 16);
+
+        for (i = 0; i < lines; i++)
+        {
+            ULONG j;
+            ULONG lineSize = (ULONG)min(16, bytesRead - (i * 16));
+            PPH_STRING hexPart = NULL;
+            PPH_STRING asciiPart = NULL;
+
+            // Hex part.
+            {
+                PPH_STRING hexBytes = NULL;
+                for (j = 0; j < lineSize; j++)
+                {
+                    PPH_STRING byteStr = PhFormatString(L"%02X ", buffer[i * 16 + j]);
+                    if (hexBytes)
+                    {
+                        PPH_STRING temp = PhConcatStringRef2(&hexBytes->sr, &byteStr->sr);
+                        PhDereferenceObject(hexBytes);
+                        PhDereferenceObject(byteStr);
+                        hexBytes = temp;
+                    }
+                    else
+                    {
+                        hexBytes = byteStr;
+                    }
+                }
+                // Pad to 16 bytes if needed.
+                while (j < 16)
+                {
+                    PPH_STRING padStr = PhCreateString(L"   ");
+                    PPH_STRING temp = PhConcatStringRef2(&hexBytes->sr, &padStr->sr);
+                    PhDereferenceObject(hexBytes);
+                    PhDereferenceObject(padStr);
+                    hexBytes = temp;
+                    j++;
+                }
+                hexPart = hexBytes;
+            }
+
+            // ASCII part.
+            {
+                PWCHAR asciiChars = PhAllocate((lineSize + 1) * sizeof(WCHAR));
+                if (asciiChars)
+                {
+                    for (j = 0; j < lineSize; j++)
+                    {
+                        UCHAR ch = buffer[i * 16 + j];
+                        asciiChars[j] = (ch >= 32 && ch < 127) ? (WCHAR)ch : L'.';
+                    }
+                    asciiChars[lineSize] = UNICODE_NULL;
+                    asciiPart = PhCreateString(asciiChars);
+                    PhFree(asciiChars);
+                }
+            }
+
+            // Combine hex and ASCII.
+            {
+                PPH_STRING line = NULL;
+                if (hexPart && asciiPart)
+                {
+                    line = PhFormatString(L"%s  %s\r\n", PhGetString(hexPart), PhGetString(asciiPart));
+                }
+                else if (hexPart)
+                {
+                    line = PhFormatString(L"%s\r\n", PhGetString(hexPart));
+                }
+
+                if (line)
+                {
+                    if (hexAccumulator)
+                    {
+                        PPH_STRING temp = PhConcatStringRef2(&hexAccumulator->sr, &line->sr);
+                        PhDereferenceObject(hexAccumulator);
+                        PhDereferenceObject(line);
+                        hexAccumulator = temp;
+                    }
+                    else
+                    {
+                        hexAccumulator = line;
+                    }
+                }
+
+                if (hexPart)
+                    PhDereferenceObject(hexPart);
+                if (asciiPart)
+                    PhDereferenceObject(asciiPart);
+            }
+        }
+
+        hexDump = hexAccumulator;
+    }
+
+    // Step 7: Generate ASCII dump.
+    {
+        PWCHAR asciiChars = PhAllocate((bytesRead + 1) * sizeof(WCHAR));
+        if (asciiChars)
+        {
+            for (i = 0; i < bytesRead; i++)
+            {
+                UCHAR ch = buffer[i];
+                asciiChars[i] = (ch >= 32 && ch < 127) ? (WCHAR)ch : L'.';
+            }
+            asciiChars[bytesRead] = UNICODE_NULL;
+            asciiDump = PhCreateString(asciiChars);
+            PhFree(asciiChars);
+        }
+    }
+
+    // Step 8: Create result object.
+    resultObject = PhCreateJsonObject();
+    if (!resultObject)
+    {
+        if (hexDump)
+            PhDereferenceObject(hexDump);
+        if (asciiDump)
+            PhDereferenceObject(asciiDump);
+        PhFree(buffer);
+        NtClose(processHandle);
+        return PluginCreateErrorResult(-32603, "Out of memory");
+    }
+
+    // Format base address as hex string
+    {
+        PPH_STRING baseAddressString = PhFormatString(L"0x%p", baseAddress);
+        if (baseAddressString)
+        {
+            McpAddUtf16JsonField(resultObject, "baseAddress", baseAddressString);
+            PhDereferenceObject(baseAddressString);
+        }
+        else
+        {
+            PhAddJsonObjectUInt64(resultObject, "baseAddress", (ULONG_PTR)baseAddress);
+        }
+    }
+
+    PhAddJsonObjectUInt64(resultObject, "size", bytesRead);
+    PhAddJsonObject(resultObject, "isReadable", "true");
+
+    if (hexDump)
+    {
+        McpAddUtf16JsonField(resultObject, "hexDump", hexDump);
+        PhDereferenceObject(hexDump);
+    }
+    else
+    {
+        PhAddJsonObject(resultObject, "hexDump", "");
+    }
+
+    if (asciiDump)
+    {
+        McpAddUtf16JsonField(resultObject, "asciiDump", asciiDump);
+        PhDereferenceObject(asciiDump);
+    }
+    else
+    {
+        PhAddJsonObject(resultObject, "asciiDump", "");
+    }
+
+    PhFree(buffer);
+    NtClose(processHandle);
+
+    _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+        "[HandleQueryProcessMemory] successfully read %zu bytes", bytesRead);
+    PluginLogWrite(debugMsg);
+
+    return resultObject;
+}
+
+// Handler for get_job_details - reports job object information for a process
+PVOID HandleGetJobDetails(
+    _In_opt_ PVOID Params
+    )
+{
+    HANDLE targetProcessId = NULL;
+    HANDLE processHandle = NULL;
+    HANDLE jobHandle = NULL;
+    PVOID resultObject = NULL;
+    PVOID basicLimitsJson = NULL;
+    PVOID extendedLimitsJson = NULL;
+    PVOID uiRestrictionsJson = NULL;
+    PVOID siblingArray = NULL;
+    PPH_STRING jobObjectName = NULL;
+    JOBOBJECT_BASIC_LIMIT_INFORMATION basicLimits;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION extendedLimits;
+    JOBOBJECT_BASIC_UI_RESTRICTIONS uiRestrictions;
+    NTSTATUS status;
+    KPH_LEVEL level;
+    BOOLEAN isInJob = FALSE;
+    ULONG limitFlags = 0;
+    CHAR debugMsg[512];
+
+    if (PluginLogHandle == INVALID_HANDLE_VALUE)
+        PluginLogInitialize();
+
+    PluginLogWrite("[HandleGetJobDetails] called");
+
+    // Step 1: Parse required processId.
+    if (!Params)
+        return PluginCreateErrorResult(-32602, "Parameters required");
+
+    targetProcessId = UlongToHandle((ULONG)PhGetJsonValueAsUInt64(Params, "processId"));
+    if (!targetProcessId)
+        return PluginCreateErrorResult(-32602, "processId parameter required");
+
+    _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+        "[HandleGetJobDetails] processId=%lu", HandleToUlong(targetProcessId));
+    PluginLogWrite(debugMsg);
+
+    // Step 2: Open process with query access.
+    status = PhOpenProcess(
+        &processHandle,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+        targetProcessId
+        );
+
+    if (!NT_SUCCESS(status))
+    {
+        _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+            "[HandleGetJobDetails] failed to open process, status=0x%08X", (ULONG)status);
+        PluginLogWrite(debugMsg);
+        return PluginCreateErrorResult(-32603, "Failed to open process");
+    }
+
+    // Step 3: Check KPH level and open job object.
+    level = KsiLevel();
+    if (level >= KphLevelMed)
+    {
+        status = KphOpenProcessJob(
+            processHandle,
+            JOB_OBJECT_QUERY,
+            &jobHandle
+            );
+
+        if (NT_SUCCESS(status) && status != STATUS_PROCESS_NOT_IN_JOB && jobHandle)
+        {
+            isInJob = TRUE;
+
+            // Step 4: Get job name.
+            PhGetHandleInformation(
+                NtCurrentProcess(),
+                jobHandle,
+                ULONG_MAX,
+                NULL,
+                NULL,
+                NULL,
+                &jobObjectName
+                );
+            if (jobObjectName && jobObjectName->Length == 0)
+            {
+                PhDereferenceObject(jobObjectName);
+                jobObjectName = NULL;
+            }
+
+            // Step 5: Get job limits.
+            if (NT_SUCCESS(PhGetJobBasicLimits(jobHandle, &basicLimits)))
+            {
+                limitFlags = basicLimits.LimitFlags;
+            }
+            else
+            {
+                memset(&basicLimits, 0, sizeof(basicLimits));
+            }
+
+            if (!NT_SUCCESS(PhGetJobExtendedLimits(jobHandle, &extendedLimits)))
+            {
+                memset(&extendedLimits, 0, sizeof(extendedLimits));
+            }
+
+            if (!NT_SUCCESS(PhGetJobBasicUiRestrictions(jobHandle, &uiRestrictions)))
+            {
+                memset(&uiRestrictions, 0, sizeof(uiRestrictions));
+            }
+        }
+        else if (status == STATUS_PROCESS_NOT_IN_JOB)
+        {
+            isInJob = FALSE;
+            status = STATUS_SUCCESS;
+        }
+    }
+    else
+    {
+        // KPH not available, use NtIsProcessInJob (System Informer SDK wrapper).
+        status = NtIsProcessInJob(processHandle, NULL);
+        if (NT_SUCCESS(status))
+        {
+            isInJob = (status == STATUS_PROCESS_IN_JOB);
+            status = STATUS_SUCCESS;
+        }
+    }
+
+    // Step 6: Create result object.
+    resultObject = PhCreateJsonObject();
+    if (!resultObject)
+    {
+        if (jobObjectName)
+            PhDereferenceObject(jobObjectName);
+        if (jobHandle)
+            NtClose(jobHandle);
+        NtClose(processHandle);
+        return PluginCreateErrorResult(-32603, "Out of memory");
+    }
+
+    PhAddJsonObjectUInt64(resultObject, "processId", HandleToUlong(targetProcessId));
+    PhAddJsonObjectUInt64(resultObject, "isInJob", isInJob ? 1 : 0);
+    PhAddJsonObjectUInt64(resultObject, "limitFlags", limitFlags);
+
+    if (jobObjectName)
+    {
+        McpAddUtf16JsonField(resultObject, "jobName", jobObjectName);
+        PhDereferenceObject(jobObjectName);
+    }
+    else
+    {
+        PhAddJsonObject(resultObject, "jobName", "");
+    }
+
+    // Serialize basic limits
+    basicLimitsJson = PhCreateJsonObject();
+    if (basicLimitsJson)
+    {
+        PhAddJsonObjectInt64(basicLimitsJson, "perProcessUserTimeLimit", basicLimits.PerProcessUserTimeLimit.QuadPart);
+        PhAddJsonObjectInt64(basicLimitsJson, "perJobUserTimeLimit", basicLimits.PerJobUserTimeLimit.QuadPart);
+        PhAddJsonObjectUInt64(basicLimitsJson, "limitFlags", basicLimits.LimitFlags);
+        PhAddJsonObjectUInt64(basicLimitsJson, "minimumWorkingSetSize", basicLimits.MinimumWorkingSetSize);
+        PhAddJsonObjectUInt64(basicLimitsJson, "maximumWorkingSetSize", basicLimits.MaximumWorkingSetSize);
+        PhAddJsonObjectUInt64(basicLimitsJson, "activeProcessLimit", basicLimits.ActiveProcessLimit);
+        PhAddJsonObjectUInt64(basicLimitsJson, "affinity", basicLimits.Affinity);
+        PhAddJsonObjectUInt64(basicLimitsJson, "priorityClass", basicLimits.PriorityClass);
+        PhAddJsonObjectUInt64(basicLimitsJson, "schedulingClass", basicLimits.SchedulingClass);
+        PhAddJsonObjectValue(resultObject, "basicLimits", basicLimitsJson);
+    }
+
+    // Serialize extended limits
+    extendedLimitsJson = PhCreateJsonObject();
+    if (extendedLimitsJson)
+    {
+        PhAddJsonObjectUInt64(extendedLimitsJson, "processMemoryLimit", extendedLimits.ProcessMemoryLimit);
+        PhAddJsonObjectUInt64(extendedLimitsJson, "jobMemoryLimit", extendedLimits.JobMemoryLimit);
+        PhAddJsonObjectUInt64(extendedLimitsJson, "peakProcessMemoryUsed", extendedLimits.PeakProcessMemoryUsed);
+        PhAddJsonObjectUInt64(extendedLimitsJson, "peakJobMemoryUsed", extendedLimits.PeakJobMemoryUsed);
+        PhAddJsonObjectValue(resultObject, "extendedLimits", extendedLimitsJson);
+    }
+
+    // Serialize UI restrictions
+    uiRestrictionsJson = PhCreateJsonObject();
+    if (uiRestrictionsJson)
+    {
+        PhAddJsonObjectUInt64(uiRestrictionsJson, "uIRestrictionsClass", uiRestrictions.UIRestrictionsClass);
+        PhAddJsonObjectValue(resultObject, "uiRestrictions", uiRestrictionsJson);
+    }
+
+    // Sibling process IDs not included in get_job_details (use list_job_members for that)
+    siblingArray = PhCreateJsonArray();
+    if (siblingArray)
+    {
+        PhAddJsonObjectValue(resultObject, "siblingProcessIds", siblingArray);
+    }
+
+    if (jobHandle)
+        NtClose(jobHandle);
+    NtClose(processHandle);
+
+    _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+        "[HandleGetJobDetails] successfully retrieved job info, isInJob=%d", isInJob);
+    PluginLogWrite(debugMsg);
+
+    return resultObject;
+}
+
+// Handler for list_job_members - lists all processes in the same job object
+PVOID HandleListJobMembers(
+    _In_opt_ PVOID Params
+    )
+{
+    HANDLE targetProcessId = NULL;
+    HANDLE processHandle = NULL;
+    HANDLE jobHandle = NULL;
+    PVOID resultArray = NULL;
+    PPH_PROCESS_ITEM* processItems = NULL;
+    ULONG numberOfProcessItems = 0;
+    HANDLE* siblingProcessIds = NULL;
+    ULONG i;
+    ULONG siblingCount = 0;
+    NTSTATUS status;
+    KPH_LEVEL level;
+    CHAR debugMsg[512];
+
+    if (PluginLogHandle == INVALID_HANDLE_VALUE)
+        PluginLogInitialize();
+
+    PluginLogWrite("[HandleListJobMembers] called");
+
+    // Step 1: Parse required processId.
+    if (!Params)
+        return PluginCreateErrorResult(-32602, "Parameters required");
+
+    targetProcessId = UlongToHandle((ULONG)PhGetJsonValueAsUInt64(Params, "processId"));
+    if (!targetProcessId)
+        return PluginCreateErrorResult(-32602, "processId parameter required");
+
+    _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+        "[HandleListJobMembers] processId=%lu", HandleToUlong(targetProcessId));
+    PluginLogWrite(debugMsg);
+
+    // Step 2: Open process and job.
+    status = PhOpenProcess(
+        &processHandle,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+        targetProcessId
+        );
+
+    if (!NT_SUCCESS(status))
+    {
+        _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+            "[HandleListJobMembers] failed to open process, status=0x%08X", (ULONG)status);
+        PluginLogWrite(debugMsg);
+        return PluginCreateErrorResult(-32603, "Failed to open process");
+    }
+
+    level = KsiLevel();
+    if (level >= KphLevelMed)
+    {
+        status = KphOpenProcessJob(
+            processHandle,
+            JOB_OBJECT_QUERY,
+            &jobHandle
+            );
+
+        if (!NT_SUCCESS(status) || status == STATUS_PROCESS_NOT_IN_JOB || !jobHandle)
+        {
+            NtClose(processHandle);
+            if (status == STATUS_PROCESS_NOT_IN_JOB)
+            {
+                // Process not in job - return empty array
+                resultArray = PhCreateJsonArray();
+                return resultArray;
+            }
+            return PluginCreateErrorResult(-32603, "Failed to open job object");
+        }
+    }
+    else
+    {
+        // KPH is required for job member enumeration
+        NtClose(processHandle);
+        return PluginCreateErrorResult(-32603, "KPH required for job member enumeration");
+    }
+
+    // Step 3: Enumerate all processes and check which ones are in the same job.
+    PhEnumProcessItems(&processItems, &numberOfProcessItems);
+
+    // First pass: count siblings.
+    for (i = 0; i < numberOfProcessItems; i++)
+    {
+        if (!processItems[i])
+            continue;
+
+        if (processItems[i]->ProcessId == targetProcessId)
+            continue; // Skip the target process itself.
+
+        // Check if this process is in the same job.
+        {
+            HANDLE checkProcessHandle = NULL;
+            HANDLE checkJobHandle = NULL;
+            NTSTATUS checkStatus;
+            BOOLEAN isInSameJob = FALSE;
+
+            checkStatus = PhOpenProcess(
+                &checkProcessHandle,
+                PROCESS_QUERY_LIMITED_INFORMATION,
+                processItems[i]->ProcessId
+                );
+
+            if (NT_SUCCESS(checkStatus))
+            {
+                checkStatus = KphOpenProcessJob(
+                    checkProcessHandle,
+                    JOB_OBJECT_QUERY,
+                    &checkJobHandle
+                    );
+
+                if (NT_SUCCESS(checkStatus) && checkJobHandle)
+                {
+                    // Compare job objects using PhCompareObjects to check if they refer to the same object
+                    if (NT_SUCCESS(PhCompareObjects(checkJobHandle, jobHandle)))
+                    {
+                        isInSameJob = TRUE;
+                    }
+                }
+
+                if (checkJobHandle)
+                    NtClose(checkJobHandle);
+                NtClose(checkProcessHandle);
+                
+                if (isInSameJob)
+                {
+                    siblingCount++;
+                }
+            }
+        }
+    }
+
+    // Step 4: Allocate array for sibling process IDs.
+    if (siblingCount > 0)
+    {
+        siblingProcessIds = PhAllocate(siblingCount * sizeof(HANDLE));
+        if (!siblingProcessIds)
+        {
+            for (i = 0; i < numberOfProcessItems; i++)
+            {
+                if (processItems[i])
+                    PhDereferenceObject(processItems[i]);
+            }
+            PhFree(processItems);
+            NtClose(jobHandle);
+            NtClose(processHandle);
+            return PluginCreateErrorResult(-32603, "Out of memory");
+        }
+
+        // Second pass: collect sibling process IDs.
+        siblingCount = 0;
+        for (i = 0; i < numberOfProcessItems; i++)
+        {
+            if (!processItems[i])
+                continue;
+
+            if (processItems[i]->ProcessId == targetProcessId)
+                continue;
+
+            {
+                HANDLE checkProcessHandle = NULL;
+                HANDLE checkJobHandle = NULL;
+                NTSTATUS checkStatus;
+                BOOLEAN isInSameJob = FALSE;
+
+                checkStatus = PhOpenProcess(
+                    &checkProcessHandle,
+                    PROCESS_QUERY_LIMITED_INFORMATION,
+                    processItems[i]->ProcessId
+                    );
+
+                if (NT_SUCCESS(checkStatus))
+                {
+                    checkStatus = KphOpenProcessJob(
+                        checkProcessHandle,
+                        JOB_OBJECT_QUERY,
+                        &checkJobHandle
+                        );
+
+                    if (NT_SUCCESS(checkStatus) && checkJobHandle)
+                    {
+                        if (NT_SUCCESS(PhCompareObjects(checkJobHandle, jobHandle)))
+                        {
+                            isInSameJob = TRUE;
+                        }
+                    }
+
+                    if (checkJobHandle)
+                        NtClose(checkJobHandle);
+                    NtClose(checkProcessHandle);
+                    
+                    if (isInSameJob)
+                    {
+                        siblingProcessIds[siblingCount++] = processItems[i]->ProcessId;
+                    }
+                }
+            }
+        }
+    }
+
+    // Step 5: Create result array.
+    resultArray = PhCreateJsonArray();
+    if (!resultArray)
+    {
+        if (siblingProcessIds)
+            PhFree(siblingProcessIds);
+        for (i = 0; i < numberOfProcessItems; i++)
+        {
+            if (processItems[i])
+                PhDereferenceObject(processItems[i]);
+        }
+        PhFree(processItems);
+        NtClose(jobHandle);
+        NtClose(processHandle);
+        return PluginCreateErrorResult(-32603, "Out of memory");
+    }
+
+    // Step 6: Add process IDs to array.
+    for (i = 0; i < siblingCount; i++)
+    {
+        PVOID intObj = (PVOID)json_object_new_int64((INT64)HandleToUlong(siblingProcessIds[i]));
+        if (intObj)
+        {
+            PhAddJsonArrayObject(resultArray, intObj);
+        }
+    }
+
+    // Cleanup
+    if (siblingProcessIds)
+        PhFree(siblingProcessIds);
+    for (i = 0; i < numberOfProcessItems; i++)
+    {
+        if (processItems[i])
+            PhDereferenceObject(processItems[i]);
+    }
+    PhFree(processItems);
+    NtClose(jobHandle);
+    NtClose(processHandle);
+
+    _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+        "[HandleListJobMembers] found %lu processes in job", siblingCount);
+    PluginLogWrite(debugMsg);
+
+    return resultArray;
+}
+
+// Handler for suspend_process - suspends all threads in a process
+PVOID HandleSuspendProcess(
+    _In_opt_ PVOID Params
+    )
+{
+    HANDLE targetProcessId = NULL;
+    HANDLE processHandle = NULL;
+    PVOID resultObject = NULL;
+    NTSTATUS status;
+    CHAR debugMsg[512];
+
+    if (PluginLogHandle == INVALID_HANDLE_VALUE)
+        PluginLogInitialize();
+
+    PluginLogWrite("[HandleSuspendProcess] called");
+
+    // Step 1: Parse required processId.
+    if (!Params)
+        return PluginCreateErrorResult(-32602, "Parameters required");
+
+    targetProcessId = UlongToHandle((ULONG)PhGetJsonValueAsUInt64(Params, "processId"));
+    if (!targetProcessId)
+        return PluginCreateErrorResult(-32602, "processId parameter required");
+
+    _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+        "[HandleSuspendProcess] processId=%lu", HandleToUlong(targetProcessId));
+    PluginLogWrite(debugMsg);
+
+    // Step 2: Open process with suspend/resume access.
+    status = PhOpenProcess(
+        &processHandle,
+        PROCESS_SUSPEND_RESUME,
+        targetProcessId
+        );
+
+    if (!NT_SUCCESS(status))
+    {
+        _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+            "[HandleSuspendProcess] failed to open process, status=0x%08X", (ULONG)status);
+        PluginLogWrite(debugMsg);
+        return PluginCreateErrorResult(-32603, "Failed to open process");
+    }
+
+    // Step 3: Suspend process.
+    status = PhSuspendProcess(processHandle);
+
+    NtClose(processHandle);
+
+    if (!NT_SUCCESS(status))
+    {
+        _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+            "[HandleSuspendProcess] failed to suspend process, status=0x%08X", (ULONG)status);
+        PluginLogWrite(debugMsg);
+        return PluginCreateErrorResult(-32603, "Failed to suspend process");
+    }
+
+    // Step 4: Create success result.
+    resultObject = PhCreateJsonObject();
+    if (resultObject)
+    {
+        PhAddJsonObjectUInt64(resultObject, "processId", HandleToUlong(targetProcessId));
+        PhAddJsonObject(resultObject, "status", "suspended");
+    }
+
+    _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+        "[HandleSuspendProcess] successfully suspended process");
+    PluginLogWrite(debugMsg);
+
+    return resultObject;
+}
+
+// Handler for resume_process - resumes suspended threads in a process
+PVOID HandleResumeProcess(
+    _In_opt_ PVOID Params
+    )
+{
+    HANDLE targetProcessId = NULL;
+    HANDLE processHandle = NULL;
+    PVOID resultObject = NULL;
+    NTSTATUS status;
+    CHAR debugMsg[512];
+
+    if (PluginLogHandle == INVALID_HANDLE_VALUE)
+        PluginLogInitialize();
+
+    PluginLogWrite("[HandleResumeProcess] called");
+
+    // Step 1: Parse required processId.
+    if (!Params)
+        return PluginCreateErrorResult(-32602, "Parameters required");
+
+    targetProcessId = UlongToHandle((ULONG)PhGetJsonValueAsUInt64(Params, "processId"));
+    if (!targetProcessId)
+        return PluginCreateErrorResult(-32602, "processId parameter required");
+
+    _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+        "[HandleResumeProcess] processId=%lu", HandleToUlong(targetProcessId));
+    PluginLogWrite(debugMsg);
+
+    // Step 2: Open process with suspend/resume access.
+    status = PhOpenProcess(
+        &processHandle,
+        PROCESS_SUSPEND_RESUME,
+        targetProcessId
+        );
+
+    if (!NT_SUCCESS(status))
+    {
+        _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+            "[HandleResumeProcess] failed to open process, status=0x%08X", (ULONG)status);
+        PluginLogWrite(debugMsg);
+        return PluginCreateErrorResult(-32603, "Failed to open process");
+    }
+
+    // Step 3: Resume process.
+    status = PhResumeProcess(processHandle);
+
+    NtClose(processHandle);
+
+    if (!NT_SUCCESS(status))
+    {
+        _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+            "[HandleResumeProcess] failed to resume process, status=0x%08X", (ULONG)status);
+        PluginLogWrite(debugMsg);
+        return PluginCreateErrorResult(-32603, "Failed to resume process");
+    }
+
+    // Step 4: Create success result.
+    resultObject = PhCreateJsonObject();
+    if (resultObject)
+    {
+        PhAddJsonObjectUInt64(resultObject, "processId", HandleToUlong(targetProcessId));
+        PhAddJsonObject(resultObject, "status", "resumed");
+    }
+
+    _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+        "[HandleResumeProcess] successfully resumed process");
+    PluginLogWrite(debugMsg);
+
+    return resultObject;
+}
+
+// Handler for capture_minidump - captures a diagnostic dump for a process
+PVOID HandleCaptureMinidump(
+    _In_opt_ PVOID Params
+    )
+{
+    HANDLE targetProcessId = NULL;
+    HANDLE processHandle = NULL;
+    HANDLE fileHandle = NULL;
+    PVOID resultObject = NULL;
+    PPH_STRING dumpPath = NULL;
+    PPH_STRING dumpTypeString = NULL;
+    PPH_STRING processName = NULL;
+    PPH_STRING timestamp = NULL;
+    PPH_STRING tempDirectory = NULL;
+    PPH_STRING fileNamePart = NULL;
+    MINIDUMP_TYPE dumpTypeFlags = 0;
+    ULONG dumpType = 0; // 0=mini, 1=normal, 2=full
+    NTSTATUS status;
+    HRESULT hrStatus;
+    LARGE_INTEGER systemTime;
+    SYSTEMTIME localSystemTime;
+    PPH_STRING dateStr = NULL;
+    PPH_STRING timeStr = NULL;
+    PPH_PROCESS_ITEM processItem = NULL;
+    CHAR debugMsg[512];
+    ULONG accessMask = PROCESS_QUERY_INFORMATION | PROCESS_VM_READ;
+
+    if (PluginLogHandle == INVALID_HANDLE_VALUE)
+        PluginLogInitialize();
+
+    PluginLogWrite("[HandleCaptureMinidump] called");
+
+    // Step 1: Parse required processId.
+    if (!Params)
+        return PluginCreateErrorResult(-32602, "Parameters required");
+
+    targetProcessId = UlongToHandle((ULONG)PhGetJsonValueAsUInt64(Params, "processId"));
+    if (!targetProcessId)
+        return PluginCreateErrorResult(-32602, "processId parameter required");
+
+    // Step 2: Parse optional dumpType (default to mini).
+    dumpTypeString = PhGetJsonValueAsString(Params, "dumpType");
+    if (dumpTypeString)
+    {
+        if (PhEqualStringZ(dumpTypeString, L"mini", TRUE))
+            dumpType = 0;
+        else if (PhEqualStringZ(dumpTypeString, L"normal", TRUE))
+            dumpType = 1;
+        else if (PhEqualStringZ(dumpTypeString, L"full", TRUE))
+            dumpType = 2;
+        else
+        {
+            PhDereferenceObject(dumpTypeString);
+            return PluginCreateErrorResult(-32602, "Invalid dumpType (must be mini, normal, or full)");
+        }
+        PhDereferenceObject(dumpTypeString);
+    }
+
+    // Step 3: Map dump type to flags.
+    switch (dumpType)
+    {
+    case 0: // Minimal
+        dumpTypeFlags =
+            MiniDumpWithDataSegs |
+            MiniDumpWithUnloadedModules |
+            MiniDumpWithProcessThreadData |
+            MiniDumpWithThreadInfo |
+            MiniDumpIgnoreInaccessibleMemory;
+        break;
+    case 1: // Normal
+        dumpTypeFlags =
+            MiniDumpWithDataSegs |
+            MiniDumpWithHandleData |
+            MiniDumpScanMemory |
+            MiniDumpWithUnloadedModules |
+            MiniDumpWithProcessThreadData |
+            MiniDumpWithFullMemoryInfo |
+            MiniDumpWithThreadInfo |
+            MiniDumpIgnoreInaccessibleMemory |
+            MiniDumpWithTokenInformation;
+        break;
+    case 2: // Full
+        dumpTypeFlags =
+            MiniDumpWithDataSegs |
+            MiniDumpWithFullMemory |
+            MiniDumpWithHandleData |
+            MiniDumpWithUnloadedModules |
+            MiniDumpWithIndirectlyReferencedMemory |
+            MiniDumpWithProcessThreadData |
+            MiniDumpWithFullMemoryInfo |
+            MiniDumpWithThreadInfo |
+            MiniDumpIgnoreInaccessibleMemory |
+            MiniDumpWithTokenInformation |
+            MiniDumpWithAvxXStateContext;
+        break;
+    default:
+        return PluginCreateErrorResult(-32602, "Invalid dumpType");
+    }
+
+    _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+        "[HandleCaptureMinidump] processId=%lu, dumpType=%lu", HandleToUlong(targetProcessId), dumpType);
+    PluginLogWrite(debugMsg);
+
+    // Step 4: Generate output path.
+    PhQuerySystemTime(&systemTime);
+    PhLargeIntegerToLocalSystemTime(&localSystemTime, &systemTime);
+    
+    // Format as yyyyMMdd_HHmmss
+    dateStr = PhFormatDate(&localSystemTime, L"yyyyMMdd");
+    timeStr = PhFormatTime(&localSystemTime, L"HHmmss");
+    if (dateStr && timeStr)
+    {
+        timestamp = PhFormatString(L"%s_%s", PhGetString(dateStr), PhGetString(timeStr));
+    }
+    if (dateStr)
+        PhDereferenceObject(dateStr);
+    if (timeStr)
+        PhDereferenceObject(timeStr);
+    if (!timestamp)
+        timestamp = PhCreateString(L"unknown");
+
+    // Get process name for filename.
+    processItem = PhReferenceProcessItem(targetProcessId);
+    if (processItem && processItem->ProcessName)
+    {
+        PhReferenceObject(processItem->ProcessName);
+        processName = processItem->ProcessName;
+    }
+    if (processItem)
+        PhDereferenceObject(processItem);
+
+    if (!processName)
+        processName = PhCreateString(L"process");
+
+    // Get temp directory and build dump path
+    fileNamePart = PhFormatString(
+        L"%s_%lu_%s.dmp",
+        PhGetString(processName),
+        HandleToUlong(targetProcessId),
+        PhGetString(timestamp)
+        );
+    if (fileNamePart)
+    {
+        PH_STRINGREF fileNameRef = fileNamePart->sr;
+        tempDirectory = PhGetTemporaryDirectory(&fileNameRef);
+        PhDereferenceObject(fileNamePart);
+        dumpPath = tempDirectory;
+    }
+    else
+    {
+        tempDirectory = PhGetTemporaryDirectory(NULL);
+        if (tempDirectory)
+        {
+            dumpPath = PhFormatString(
+                L"%s\\%s_%lu_%s.dmp",
+                PhGetString(tempDirectory),
+                PhGetString(processName),
+                HandleToUlong(targetProcessId),
+                PhGetString(timestamp)
+                );
+            PhDereferenceObject(tempDirectory);
+        }
+    }
+
+    if (processName)
+        PhDereferenceObject(processName);
+    if (timestamp)
+        PhDereferenceObject(timestamp);
+    if (tempDirectory)
+        PhDereferenceObject(tempDirectory);
+
+    if (!dumpPath)
+    {
+        return PluginCreateErrorResult(-32603, "Failed to generate dump path");
+    }
+
+    // Step 5: Open process.
+    status = PhOpenProcess(
+        &processHandle,
+        accessMask,
+        targetProcessId
+        );
+
+    if (!NT_SUCCESS(status))
+    {
+        PhDereferenceObject(dumpPath);
+        _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+            "[HandleCaptureMinidump] failed to open process, status=0x%08X", (ULONG)status);
+        PluginLogWrite(debugMsg);
+        return PluginCreateErrorResult(-32603, "Failed to open process");
+    }
+
+    // Step 6: Create dump file.
+    {
+        PH_STRINGREF fileNameRef = dumpPath->sr;
+        status = PhCreateFile(
+            &fileHandle,
+            &fileNameRef,
+            FILE_GENERIC_WRITE,
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ,
+            FILE_OVERWRITE_IF,
+            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT
+            );
+    }
+
+    if (!NT_SUCCESS(status))
+    {
+        NtClose(processHandle);
+        PhDereferenceObject(dumpPath);
+        _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+            "[HandleCaptureMinidump] failed to create dump file, status=0x%08X", (ULONG)status);
+        PluginLogWrite(debugMsg);
+        return PluginCreateErrorResult(-32603, "Failed to create dump file");
+    }
+
+    // Step 7: Write minidump.
+    hrStatus = PhWriteMiniDumpProcess(
+        processHandle,
+        targetProcessId,
+        fileHandle,
+        dumpTypeFlags,
+        NULL,
+        NULL,
+        NULL
+        );
+
+    NtClose(fileHandle);
+    NtClose(processHandle);
+
+    if (HR_FAILED(hrStatus))
+    {
+        status = PhDosErrorToNtStatus(HRESULT_CODE(hrStatus));
+        PhDereferenceObject(dumpPath);
+        _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+            "[HandleCaptureMinidump] failed to write minidump, hrStatus=0x%08X", (ULONG)hrStatus);
+        PluginLogWrite(debugMsg);
+        return PluginCreateErrorResult(-32603, "Failed to write minidump");
+    }
+
+    // Step 8: Create result object.
+    resultObject = PhCreateJsonObject();
+    if (!resultObject)
+    {
+        PhDereferenceObject(dumpPath);
+        return PluginCreateErrorResult(-32603, "Out of memory");
+    }
+
+    PhAddJsonObjectUInt64(resultObject, "processId", HandleToUlong(targetProcessId));
+    PhAddJsonObjectUInt64(resultObject, "dumpType", dumpType);
+    
+    if (dumpType == 0)
+        PhAddJsonObject(resultObject, "dumpTypeName", "mini");
+    else if (dumpType == 1)
+        PhAddJsonObject(resultObject, "dumpTypeName", "normal");
+    else
+        PhAddJsonObject(resultObject, "dumpTypeName", "full");
+
+    {
+        PPH_STRING dumpPathCopy = dumpPath;
+        PhReferenceObject(dumpPathCopy);
+        McpAddUtf16JsonField(resultObject, "dumpFilePath", dumpPathCopy);
+        PhDereferenceObject(dumpPathCopy);
+    }
+    PhDereferenceObject(dumpPath);
+
+    _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+        "[HandleCaptureMinidump] successfully created dump");
+    PluginLogWrite(debugMsg);
+
+    return resultObject;
+}
+
+// Handler for list_services_by_process - lists services hosted by a process
+PVOID HandleListServicesByProcess(
+    _In_opt_ PVOID Params
+    )
+{
+    HANDLE targetProcessId = NULL;
+    PVOID resultArray = NULL;
+    LPENUM_SERVICE_STATUS_PROCESS services = NULL;
+    ULONG numberOfServices = 0;
+    ULONG i;
+    BOOLEAN includeConfig = FALSE;
+    NTSTATUS status;
+    SC_HANDLE serviceHandle = NULL;
+    CHAR debugMsg[512];
+
+    if (PluginLogHandle == INVALID_HANDLE_VALUE)
+        PluginLogInitialize();
+
+    PluginLogWrite("[HandleListServicesByProcess] called");
+
+    // Step 1: Parse required processId.
+    if (!Params)
+        return PluginCreateErrorResult(-32602, "Parameters required");
+
+    targetProcessId = UlongToHandle((ULONG)PhGetJsonValueAsUInt64(Params, "processId"));
+    if (!targetProcessId)
+        return PluginCreateErrorResult(-32602, "processId parameter required");
+
+    // Step 2: Parse optional includeConfig.
+    includeConfig = PhGetJsonObjectBool(Params, "includeConfig");
+
+    _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+        "[HandleListServicesByProcess] processId=%lu, includeConfig=%d",
+        HandleToUlong(targetProcessId), includeConfig);
+    PluginLogWrite(debugMsg);
+
+    // Step 3: Enumerate all services.
+    status = PhEnumServices(&services, &numberOfServices);
+    if (!NT_SUCCESS(status))
+    {
+        _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+            "[HandleListServicesByProcess] failed to enumerate services, status=0x%08X", (ULONG)status);
+        PluginLogWrite(debugMsg);
+        return PluginCreateErrorResult(-32603, "Failed to enumerate services");
+    }
+
+    // Step 4: Create result array.
+    resultArray = PhCreateJsonArray();
+    if (!resultArray)
+    {
+        PhFree(services);
+        return PluginCreateErrorResult(-32603, "Out of memory");
+    }
+
+    // Step 5: Filter services by process ID and serialize.
+    for (i = 0; i < numberOfServices; i++)
+    {
+        if (UlongToHandle(services[i].ServiceStatusProcess.dwProcessId) == targetProcessId)
+        {
+            PVOID serviceObject = NULL;
+            LPQUERY_SERVICE_CONFIG serviceConfig = NULL;
+            PPH_STRING description = NULL;
+            BOOLEAN delayedAutoStart = FALSE;
+            BOOLEAN hasDelayedAutoStart = FALSE;
+
+            serviceObject = PhCreateJsonObject();
+            if (!serviceObject)
+                continue;
+
+            PhAddJsonObjectUInt64(serviceObject, "processId", HandleToUlong(targetProcessId));
+            PhAddJsonObjectUInt64(serviceObject, "state", services[i].ServiceStatusProcess.dwCurrentState);
+            PhAddJsonObjectUInt64(serviceObject, "serviceType", services[i].ServiceStatusProcess.dwServiceType);
+
+            McpAddUtf16JsonField(serviceObject, "serviceName", PhCreateString(services[i].lpServiceName));
+            if (services[i].lpDisplayName)
+            {
+                McpAddUtf16JsonField(serviceObject, "displayName", PhCreateString(services[i].lpDisplayName));
+            }
+            else
+            {
+                PhAddJsonObject(serviceObject, "displayName", "");
+            }
+
+            // Step 6: If includeConfig is true, query additional config.
+            if (includeConfig)
+            {
+                status = PhOpenService(
+                    &serviceHandle,
+                    SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS,
+                    services[i].lpServiceName
+                    );
+
+                if (NT_SUCCESS(status))
+                {
+                    // Query basic service config.
+                    status = PhGetServiceConfig(serviceHandle, &serviceConfig);
+                    if (NT_SUCCESS(status) && serviceConfig)
+                    {
+                        if (serviceConfig->lpBinaryPathName)
+                        {
+                            McpAddUtf16JsonField(serviceObject, "binaryPathName", PhCreateString(serviceConfig->lpBinaryPathName));
+                        }
+                        else
+                        {
+                            PhAddJsonObject(serviceObject, "binaryPathName", "");
+                        }
+
+                        PhAddJsonObjectUInt64(serviceObject, "startType", serviceConfig->dwStartType);
+                        PhAddJsonObjectUInt64(serviceObject, "errorControl", serviceConfig->dwErrorControl);
+
+                        if (serviceConfig->lpServiceStartName && serviceConfig->lpServiceStartName[0] != L'\0')
+                        {
+                            McpAddUtf16JsonField(serviceObject, "serviceAccount", PhCreateString(serviceConfig->lpServiceStartName));
+                        }
+                        else
+                        {
+                            PhAddJsonObject(serviceObject, "serviceAccount", "");
+                        }
+
+                        // Query dependencies.
+                        if (serviceConfig->lpDependencies && serviceConfig->lpDependencies[0] != L'\0')
+                        {
+                            PVOID dependenciesArray = PhCreateJsonArray();
+                            if (dependenciesArray)
+                            {
+                                PWSTR depPtr = serviceConfig->lpDependencies;
+                                while (*depPtr != L'\0')
+                                {
+                                    SIZE_T depLen = wcslen(depPtr);
+                                    if (depLen > 0)
+                                    {
+                                        PVOID depStringJson = (PVOID)json_object_new_string(PhGetString(PhCreateString(depPtr)));
+                                        if (depStringJson)
+                                        {
+                                            PhAddJsonArrayObject(dependenciesArray, depStringJson);
+                                        }
+                                    }
+                                    depPtr += depLen + 1;
+                                }
+                                PhAddJsonObjectValue(serviceObject, "dependencies", dependenciesArray);
+                            }
+                        }
+
+                        PhFree(serviceConfig);
+                    }
+
+                    // Query service description and delayed auto-start.
+                    description = PhGetServiceDescription(serviceHandle);
+                    if (description)
+                    {
+                        McpAddUtf16JsonField(serviceObject, "description", description);
+                        PhDereferenceObject(description);
+                    }
+                    else
+                    {
+                        PhAddJsonObject(serviceObject, "description", "");
+                    }
+
+                    if (PhGetServiceDelayedAutoStart(serviceHandle, &delayedAutoStart))
+                    {
+                        PhAddJsonObjectUInt64(serviceObject, "delayedAutoStart", delayedAutoStart ? 1 : 0);
+                    }
+
+                    PhCloseServiceHandle(serviceHandle);
+                    serviceHandle = NULL;
+                }
+            }
+
+            PhAddJsonArrayObject(resultArray, serviceObject);
+        }
+    }
+
+    PhFree(services);
+
+    {
+        SIZE_T arrayLength = json_object_array_length(resultArray);
+        _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+            "[HandleListServicesByProcess] returning array with %zu items", arrayLength);
+        PluginLogWrite(debugMsg);
+    }
+
+    return resultArray;
+}
+
+// Handler for search_modules - searches loaded modules by name or hash
+PVOID HandleSearchModules(
+    _In_opt_ PVOID Params
+    )
+{
+    PVOID resultArray = NULL;
+    PPH_STRING moduleName = NULL;
+    PPH_STRING moduleHash = NULL;
+    HANDLE processIdFilter = NULL;
+    PPH_PROCESS_ITEM* processItems = NULL;
+    ULONG numberOfProcessItems = 0;
+    ULONG i;
+    NTSTATUS status;
+    CHAR debugMsg[512];
+
+    if (PluginLogHandle == INVALID_HANDLE_VALUE)
+        PluginLogInitialize();
+
+    PluginLogWrite("[HandleSearchModules] called");
+
+    // Step 1: Parse parameters.
+    if (!Params)
+        return PluginCreateErrorResult(-32602, "Parameters required");
+
+    {
+        ULONGLONG processIdValue = PhGetJsonValueAsUInt64(Params, "processId");
+        if (processIdValue != 0)
+        {
+            processIdFilter = UlongToHandle((ULONG)processIdValue);
+        }
+    }
+
+    moduleName = PhGetJsonValueAsString(Params, "moduleName");
+    if (!moduleName)
+        return PluginCreateErrorResult(-32602, "moduleName parameter required");
+
+    moduleHash = PhGetJsonValueAsString(Params, "moduleHash");
+
+    _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+        "[HandleSearchModules] moduleName=%ws, processIdFilter=%lu",
+        PhGetString(moduleName), HandleToUlong(processIdFilter));
+    PluginLogWrite(debugMsg);
+
+    // Step 2: Enumerate processes (all or filtered).
+    if (processIdFilter)
+    {
+        PPH_PROCESS_ITEM processItem = PhReferenceProcessItem(processIdFilter);
+        if (!processItem)
+        {
+            PhDereferenceObject(moduleName);
+            if (moduleHash)
+                PhDereferenceObject(moduleHash);
+            return PluginCreateErrorResult(-32603, "Process not found");
+        }
+
+        processItems = PhAllocate(sizeof(PPH_PROCESS_ITEM));
+        if (!processItems)
+        {
+            PhDereferenceObject(processItem);
+            PhDereferenceObject(moduleName);
+            if (moduleHash)
+                PhDereferenceObject(moduleHash);
+            return PluginCreateErrorResult(-32603, "Out of memory");
+        }
+        processItems[0] = processItem;
+        numberOfProcessItems = 1;
+    }
+    else
+    {
+        PhEnumProcessItems(&processItems, &numberOfProcessItems);
+    }
+
+    // Step 3: Create result array.
+    resultArray = PhCreateJsonArray();
+    if (!resultArray)
+    {
+        for (i = 0; i < numberOfProcessItems; i++)
+        {
+            if (processItems[i])
+                PhDereferenceObject(processItems[i]);
+        }
+        PhFree(processItems);
+        PhDereferenceObject(moduleName);
+        if (moduleHash)
+            PhDereferenceObject(moduleHash);
+        return PluginCreateErrorResult(-32603, "Out of memory");
+    }
+
+    // Step 4: Search each process for matching modules.
+    for (i = 0; i < numberOfProcessItems; i++)
+    {
+        PPH_PROCESS_ITEM processItem = processItems[i];
+        HANDLE processHandle = NULL;
+        PH_MEMORY_ITEM_LIST moduleList;
+        PLIST_ENTRY listEntry;
+
+        if (!processItem)
+            continue;
+
+        // Open process handle for module file name queries.
+        status = PhOpenProcess(
+            &processHandle,
+            PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
+            processItem->ProcessId
+            );
+
+        if (!NT_SUCCESS(status))
+        {
+            status = PhOpenProcess(
+                &processHandle,
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
+                processItem->ProcessId
+                );
+        }
+
+        // Get modules for this process using System Informer SDK.
+        memset(&moduleList, 0, sizeof(moduleList));
+        status = PhQueryMemoryItemList(
+            processItem->ProcessId,
+            PH_QUERY_MEMORY_MODULE_TYPE,
+            &moduleList
+            );
+
+        if (!NT_SUCCESS(status))
+        {
+            if (processHandle)
+                NtClose(processHandle);
+            continue;
+        }
+
+        // Search modules for matches.
+        listEntry = moduleList.ListHead.Flink;
+        while (listEntry != &moduleList.ListHead)
+        {
+            PPH_MEMORY_ITEM memoryItem = CONTAINING_RECORD(listEntry, PH_MEMORY_ITEM, ListEntry);
+            BOOLEAN nameMatches = FALSE;
+            PPH_STRING fileName = NULL;
+            PPH_STRING baseName = NULL;
+
+            // Get module file name.
+            if (memoryItem->Type == MEMORY_ITEM_TYPE_MODULE && processHandle)
+            {
+                status = PhGetProcessMappedFileName(processHandle, memoryItem->BaseAddress, &fileName);
+                if (NT_SUCCESS(status) && fileName)
+                {
+                    baseName = PhGetFileName(fileName);
+                }
+            }
+
+            // Check name match (prefix or exact).
+            if (baseName)
+            {
+                if (PhFindStringInStringRef(&baseName->sr, &moduleName->sr, TRUE) != SIZE_MAX)
+                    nameMatches = TRUE;
+            }
+            if (!nameMatches && fileName)
+            {
+                if (PhFindStringInStringRef(&fileName->sr, &moduleName->sr, TRUE) != SIZE_MAX)
+                    nameMatches = TRUE;
+            }
+
+            if (nameMatches)
+            {
+                // Hash matching is not yet implemented - skip if hash is provided
+                if (moduleHash)
+                {
+                    if (fileName)
+                        PhDereferenceObject(fileName);
+                    if (baseName)
+                        PhDereferenceObject(baseName);
+                    listEntry = listEntry->Flink;
+                    continue;
+                }
+
+                // Add match.
+                {
+                    PVOID matchObject = PhCreateJsonObject();
+                    if (matchObject)
+                    {
+                        PhAddJsonObjectUInt64(matchObject, "processId", HandleToUlong(processItem->ProcessId));
+                        if (processItem->ProcessName)
+                        {
+                            McpAddUtf16JsonField(matchObject, "processName", processItem->ProcessName);
+                        }
+                        else
+                        {
+                            PhAddJsonObject(matchObject, "processName", "");
+                        }
+
+                        if (fileName)
+                        {
+                            McpAddUtf16JsonField(matchObject, "fileName", fileName);
+                        }
+                        else
+                        {
+                            PhAddJsonObject(matchObject, "fileName", "");
+                        }
+
+                        {
+                            PPH_STRING baseAddressString = McpFormatPointer(memoryItem->BaseAddress);
+                            if (baseAddressString)
+                            {
+                                McpAddUtf16JsonField(matchObject, "baseAddress", baseAddressString);
+                                PhDereferenceObject(baseAddressString);
+                            }
+                            else
+                            {
+                                PhAddJsonObject(matchObject, "baseAddress", "");
+                            }
+                        }
+
+                        PhAddJsonObjectUInt64(matchObject, "size", memoryItem->RegionSize);
+
+                        PhAddJsonArrayObject(resultArray, matchObject);
+                    }
+                }
+            }
+
+            if (fileName)
+                PhDereferenceObject(fileName);
+            if (baseName)
+                PhDereferenceObject(baseName);
+
+            listEntry = listEntry->Flink;
+        }
+
+        PhFreeMemoryItemList(&moduleList);
+    }
+
+    // Cleanup
+    for (i = 0; i < numberOfProcessItems; i++)
+    {
+        if (processItems[i])
+            PhDereferenceObject(processItems[i]);
+    }
+    PhFree(processItems);
+    PhDereferenceObject(moduleName);
+    if (moduleHash)
+        PhDereferenceObject(moduleHash);
+
+    {
+        SIZE_T arrayLength = json_object_array_length(resultArray);
+        _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+            "[HandleSearchModules] returning array with %zu items", arrayLength);
+        PluginLogWrite(debugMsg);
+    }
+
+    return resultArray;
+}
+
+// Handler for list_process_modules_by_signature - searches modules by company/hash
+PVOID HandleListProcessModulesBySignature(
+    _In_opt_ PVOID Params
+    )
+{
+    PVOID resultArray = NULL;
+    PPH_STRING moduleHash = NULL;
+    PPH_STRING companyName = NULL;
+    PPH_STRING moduleName = NULL;
+    HANDLE processIdFilter = NULL;
+    PPH_PROCESS_ITEM* processItems = NULL;
+    ULONG numberOfProcessItems = 0;
+    ULONG i;
+    NTSTATUS status;
+    CHAR debugMsg[512];
+
+    if (PluginLogHandle == INVALID_HANDLE_VALUE)
+        PluginLogInitialize();
+
+    PluginLogWrite("[HandleListProcessModulesBySignature] called");
+
+    // Step 1: Parse parameters.
+    if (!Params)
+        return PluginCreateErrorResult(-32602, "Parameters required");
+
+    {
+        ULONGLONG processIdValue = PhGetJsonValueAsUInt64(Params, "processId");
+        if (processIdValue != 0)
+        {
+            processIdFilter = UlongToHandle((ULONG)processIdValue);
+        }
+    }
+
+    moduleHash = PhGetJsonValueAsString(Params, "moduleHash");
+    companyName = PhGetJsonValueAsString(Params, "companyName");
+    moduleName = PhGetJsonValueAsString(Params, "moduleName");
+
+    if (!moduleHash && !companyName && !moduleName)
+    {
+        if (moduleHash)
+            PhDereferenceObject(moduleHash);
+        if (companyName)
+            PhDereferenceObject(companyName);
+        if (moduleName)
+            PhDereferenceObject(moduleName);
+        return PluginCreateErrorResult(-32602, "At least one of moduleHash, companyName, or moduleName must be provided");
+    }
+
+    _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+        "[HandleListProcessModulesBySignature] processIdFilter=%lu",
+        HandleToUlong(processIdFilter));
+    PluginLogWrite(debugMsg);
+
+    // Step 2: Enumerate processes (all or filtered).
+    if (processIdFilter)
+    {
+        PPH_PROCESS_ITEM processItem = PhReferenceProcessItem(processIdFilter);
+        if (!processItem)
+        {
+            if (moduleHash)
+                PhDereferenceObject(moduleHash);
+            if (companyName)
+                PhDereferenceObject(companyName);
+            if (moduleName)
+                PhDereferenceObject(moduleName);
+            return PluginCreateErrorResult(-32603, "Process not found");
+        }
+
+        processItems = PhAllocate(sizeof(PPH_PROCESS_ITEM));
+        if (!processItems)
+        {
+            PhDereferenceObject(processItem);
+            if (moduleHash)
+                PhDereferenceObject(moduleHash);
+            if (companyName)
+                PhDereferenceObject(companyName);
+            if (moduleName)
+                PhDereferenceObject(moduleName);
+            return PluginCreateErrorResult(-32603, "Out of memory");
+        }
+        processItems[0] = processItem;
+        numberOfProcessItems = 1;
+    }
+    else
+    {
+        PhEnumProcessItems(&processItems, &numberOfProcessItems);
+    }
+
+    // Step 3: Create result array.
+    resultArray = PhCreateJsonArray();
+    if (!resultArray)
+    {
+        for (i = 0; i < numberOfProcessItems; i++)
+        {
+            if (processItems[i])
+                PhDereferenceObject(processItems[i]);
+        }
+        PhFree(processItems);
+        if (moduleHash)
+            PhDereferenceObject(moduleHash);
+        if (companyName)
+            PhDereferenceObject(companyName);
+        if (moduleName)
+            PhDereferenceObject(moduleName);
+        return PluginCreateErrorResult(-32603, "Out of memory");
+    }
+
+    // Step 4: Search each process for matching modules.
+    for (i = 0; i < numberOfProcessItems; i++)
+    {
+        PPH_PROCESS_ITEM processItem = processItems[i];
+        HANDLE processHandle = NULL;
+        PH_MEMORY_ITEM_LIST moduleList;
+        PLIST_ENTRY listEntry;
+
+        if (!processItem)
+            continue;
+
+        // Open process handle for module file name queries.
+        status = PhOpenProcess(
+            &processHandle,
+            PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
+            processItem->ProcessId
+            );
+
+        if (!NT_SUCCESS(status))
+        {
+            status = PhOpenProcess(
+                &processHandle,
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
+                processItem->ProcessId
+                );
+        }
+
+        // Get modules for this process using System Informer SDK.
+        memset(&moduleList, 0, sizeof(moduleList));
+        status = PhQueryMemoryItemList(
+            processItem->ProcessId,
+            PH_QUERY_MEMORY_MODULE_TYPE,
+            &moduleList
+            );
+
+        if (!NT_SUCCESS(status))
+        {
+            if (processHandle)
+                NtClose(processHandle);
+            continue;
+        }
+
+        // Search modules for matches.
+        listEntry = moduleList.ListHead.Flink;
+        while (listEntry != &moduleList.ListHead)
+        {
+            PPH_MEMORY_ITEM memoryItem = CONTAINING_RECORD(listEntry, PH_MEMORY_ITEM, ListEntry);
+            BOOLEAN matches = TRUE;
+            PPH_STRING fileName = NULL;
+            PPH_STRING baseName = NULL;
+
+            // Get module file name.
+            if (memoryItem->Type == MEMORY_ITEM_TYPE_MODULE && processHandle)
+            {
+                status = PhGetProcessMappedFileName(processHandle, memoryItem->BaseAddress, &fileName);
+                if (NT_SUCCESS(status) && fileName)
+                {
+                    baseName = PhGetFileName(fileName);
+                }
+            }
+
+            // Check module name match.
+            if (moduleName && matches)
+            {
+                BOOLEAN nameMatches = FALSE;
+                if (baseName)
+                {
+                    if (PhFindStringInStringRef(&baseName->sr, &moduleName->sr, TRUE) != SIZE_MAX)
+                        nameMatches = TRUE;
+                }
+                if (!nameMatches && fileName)
+                {
+                    if (PhFindStringInStringRef(&fileName->sr, &moduleName->sr, TRUE) != SIZE_MAX)
+                        nameMatches = TRUE;
+                }
+                if (!nameMatches)
+                    matches = FALSE;
+            }
+
+            // Check company name match (requires reading file version info - simplified for now).
+            // Note: Full company name matching would require PhGetFileVersionInfo which is more complex.
+            if (companyName && matches && fileName)
+            {
+                // For now, skip company name matching as it requires file version info parsing
+                // This can be enhanced later if needed
+                matches = FALSE; // Skip for now
+            }
+
+            // Hash matching is not yet implemented.
+            if (moduleHash && matches)
+            {
+                matches = FALSE; // Skip if hash is provided
+            }
+
+            if (matches)
+            {
+                // Add match.
+                {
+                    PVOID matchObject = PhCreateJsonObject();
+                    if (matchObject)
+                    {
+                        PhAddJsonObjectUInt64(matchObject, "processId", HandleToUlong(processItem->ProcessId));
+                        if (processItem->ProcessName)
+                        {
+                            McpAddUtf16JsonField(matchObject, "processName", processItem->ProcessName);
+                        }
+                        else
+                        {
+                            PhAddJsonObject(matchObject, "processName", "");
+                        }
+
+                        if (fileName)
+                        {
+                            McpAddUtf16JsonField(matchObject, "fileName", fileName);
+                        }
+                        else
+                        {
+                            PhAddJsonObject(matchObject, "fileName", "");
+                        }
+
+                        {
+                            PPH_STRING baseAddressString = McpFormatPointer(memoryItem->BaseAddress);
+                            if (baseAddressString)
+                            {
+                                McpAddUtf16JsonField(matchObject, "baseAddress", baseAddressString);
+                                PhDereferenceObject(baseAddressString);
+                            }
+                            else
+                            {
+                                PhAddJsonObject(matchObject, "baseAddress", "");
+                            }
+                        }
+
+                        PhAddJsonObjectUInt64(matchObject, "size", memoryItem->RegionSize);
+
+                        PhAddJsonArrayObject(resultArray, matchObject);
+                    }
+                }
+            }
+
+            if (fileName)
+                PhDereferenceObject(fileName);
+            if (baseName)
+                PhDereferenceObject(baseName);
+
+            listEntry = listEntry->Flink;
+        }
+
+        PhFreeMemoryItemList(&moduleList);
+        if (processHandle)
+            NtClose(processHandle);
+    }
+
+    // Cleanup
+    for (i = 0; i < numberOfProcessItems; i++)
+    {
+        if (processItems[i])
+            PhDereferenceObject(processItems[i]);
+    }
+    PhFree(processItems);
+    if (moduleHash)
+        PhDereferenceObject(moduleHash);
+    if (companyName)
+        PhDereferenceObject(companyName);
+    if (moduleName)
+        PhDereferenceObject(moduleName);
+
+    {
+        SIZE_T arrayLength = json_object_array_length(resultArray);
+        _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+            "[HandleListProcessModulesBySignature] returning array with %zu items", arrayLength);
+        PluginLogWrite(debugMsg);
+    }
+
+    return resultArray;
+}
+
+// Handler for query_module_exports - dumps a module's export table
+PVOID HandleQueryModuleExports(
+    _In_opt_ PVOID Params
+    )
+{
+    HANDLE targetProcessId = NULL;
+    HANDLE processHandle = NULL;
+    PVOID baseAddress = NULL;
+    PVOID resultArray = NULL;
+    PPH_STRING moduleName = NULL;
+    PPH_STRING resolvedModulePath = NULL;
+    PH_MAPPED_IMAGE mappedImage;
+    PH_MAPPED_IMAGE_EXPORTS exports;
+    PVOID addressObj = NULL;
+    PPH_STRING addressString = NULL;
+    ULONGLONG addressValue = 0;
+    NTSTATUS status;
+    ULONG i;
+    BOOLEAN mappedImageInitialized = FALSE;
+    CHAR debugMsg[512];
+
+    if (PluginLogHandle == INVALID_HANDLE_VALUE)
+        PluginLogInitialize();
+
+    PluginLogWrite("[HandleQueryModuleExports] called");
+
+    // Step 1: Parse required processId and moduleName.
+    if (!Params)
+        return PluginCreateErrorResult(-32602, "Parameters required");
+
+    targetProcessId = UlongToHandle((ULONG)PhGetJsonValueAsUInt64(Params, "processId"));
+    if (!targetProcessId)
+        return PluginCreateErrorResult(-32602, "processId parameter required");
+
+    moduleName = PhGetJsonValueAsString(Params, "moduleName");
+    if (!moduleName)
+        return PluginCreateErrorResult(-32602, "moduleName parameter required");
+
+    _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+        "[HandleQueryModuleExports] processId=%lu, moduleName=%ws",
+        HandleToUlong(targetProcessId), PhGetString(moduleName));
+    PluginLogWrite(debugMsg);
+
+    // Step 2: Open process.
+    status = PhOpenProcess(
+        &processHandle,
+        PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
+        targetProcessId
+        );
+
+    if (!NT_SUCCESS(status))
+    {
+        PhDereferenceObject(moduleName);
+        _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+            "[HandleQueryModuleExports] failed to open process, status=0x%08X", (ULONG)status);
+        PluginLogWrite(debugMsg);
+        return PluginCreateErrorResult(-32603, "Failed to open process");
+    }
+
+    // Step 3: Find module by name to get baseAddress.
+    {
+        PH_MEMORY_ITEM_LIST moduleList;
+        PLIST_ENTRY listEntry;
+        BOOLEAN found = FALSE;
+
+        memset(&moduleList, 0, sizeof(moduleList));
+        status = PhQueryMemoryItemList(
+            targetProcessId,
+            PH_QUERY_MEMORY_MODULE_TYPE,
+            &moduleList
+            );
+
+        if (NT_SUCCESS(status))
+        {
+            listEntry = moduleList.ListHead.Flink;
+            while (listEntry != &moduleList.ListHead)
+            {
+                PPH_MEMORY_ITEM memoryItem = CONTAINING_RECORD(listEntry, PH_MEMORY_ITEM, ListEntry);
+                PPH_STRING fileName = NULL;
+                PPH_STRING baseName = NULL;
+
+                if (memoryItem->Type == MEMORY_ITEM_TYPE_MODULE)
+                {
+                    fileName = PhGetProcessMappedFileName(processHandle, memoryItem->BaseAddress);
+                    if (fileName)
+                    {
+                        baseName = PhGetFileName(fileName);
+                        if (baseName && PhEqualStringRef(&baseName->sr, &moduleName->sr, TRUE))
+                        {
+                            baseAddress = memoryItem->BaseAddress;
+                            PhReferenceObject(fileName);
+                            resolvedModulePath = fileName;
+                            found = TRUE;
+                        }
+                        PhDereferenceObject(baseName);
+                    }
+                    if (fileName && !found)
+                        PhDereferenceObject(fileName);
+                }
+
+                if (found)
+                    break;
+
+                listEntry = listEntry->Flink;
+            }
+        }
+
+        PhFreeMemoryItemList(&moduleList);
+
+        if (!found)
+        {
+            NtClose(processHandle);
+            PhDereferenceObject(moduleName);
+            return PluginCreateErrorResult(-32603, "Module not found");
+        }
+    }
+
+    // Step 4: If modulePath is available, use file-based mapping (preferred).
+    if (resolvedModulePath)
+    {
+        PH_STRINGREF modulePathRef = resolvedModulePath->sr;
+        status = PhLoadMappedImageEx(&modulePathRef, NULL, &mappedImage);
+        if (NT_SUCCESS(status))
+        {
+            mappedImageInitialized = TRUE;
+        }
+        else
+        {
+            PhDereferenceObject(resolvedModulePath);
+            resolvedModulePath = NULL;
+        }
+    }
+
+    // Step 5: If file-based mapping failed, return error (remote parsing is complex).
+    if (!mappedImageInitialized)
+    {
+        NtClose(processHandle);
+        PhDereferenceObject(moduleName);
+        if (resolvedModulePath)
+            PhDereferenceObject(resolvedModulePath);
+        return PluginCreateErrorResult(-32603, "Unable to map module image (file path required)");
+    }
+
+    // Step 6: Get exports.
+    memset(&exports, 0, sizeof(exports));
+    status = PhGetMappedImageExports(&exports, &mappedImage);
+    if (!NT_SUCCESS(status))
+    {
+        PhUnloadMappedImage(&mappedImage);
+        NtClose(processHandle);
+        PhDereferenceObject(moduleName);
+        if (resolvedModulePath)
+            PhDereferenceObject(resolvedModulePath);
+        _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+            "[HandleQueryModuleExports] failed to get exports, status=0x%08X", (ULONG)status);
+        PluginLogWrite(debugMsg);
+        return PluginCreateErrorResult(-32603, "Failed to get module exports");
+    }
+
+    // Step 7: Create result array.
+    resultArray = PhCreateJsonArray();
+    if (!resultArray)
+    {
+        PhUnloadMappedImage(&mappedImage);
+        NtClose(processHandle);
+        PhDereferenceObject(moduleName);
+        if (resolvedModulePath)
+            PhDereferenceObject(resolvedModulePath);
+        return PluginCreateErrorResult(-32603, "Out of memory");
+    }
+
+    // Step 8: Serialize exports.
+    for (i = 0; i < exports.NumberOfEntries; i++)
+    {
+        PH_MAPPED_IMAGE_EXPORT_ENTRY entry;
+        PH_MAPPED_IMAGE_EXPORT_FUNCTION function;
+        PVOID exportObject = NULL;
+        PPH_STRING addressString = NULL;
+
+        status = PhGetMappedImageExportEntry(&exports, i, &entry);
+        if (!NT_SUCCESS(status))
+            continue;
+
+        exportObject = PhCreateJsonObject();
+        if (!exportObject)
+            continue;
+
+        PhAddJsonObjectUInt64(exportObject, "ordinal", entry.Ordinal);
+
+        if (entry.Name)
+        {
+            PPH_STRING nameString = PhConvertUtf8ToUtf16(entry.Name);
+            if (nameString)
+            {
+                McpAddUtf16JsonField(exportObject, "name", nameString);
+                PhDereferenceObject(nameString);
+            }
+            else
+            {
+                PhAddJsonObject(exportObject, "name", "");
+            }
+        }
+        else
+        {
+            PhAddJsonObject(exportObject, "name", "");
+        }
+
+        // Get function address and check for forwarding.
+        status = PhGetMappedImageExportFunction(&exports, entry.Name, entry.Ordinal, &function);
+        if (NT_SUCCESS(status))
+        {
+            addressString = McpFormatPointer(function.Function);
+            if (addressString)
+            {
+                McpAddUtf16JsonField(exportObject, "address", addressString);
+                PhDereferenceObject(addressString);
+            }
+            else
+            {
+                PhAddJsonObject(exportObject, "address", "");
+            }
+
+            if (function.ForwardedName)
+            {
+                PPH_STRING forwardedString = PhConvertUtf8ToUtf16(function.ForwardedName);
+                if (forwardedString)
+                {
+                    McpAddUtf16JsonField(exportObject, "forwardedName", forwardedString);
+                    PhDereferenceObject(forwardedString);
+                }
+                else
+                {
+                    PhAddJsonObject(exportObject, "forwardedName", "");
+                }
+            }
+        }
+        else
+        {
+            // Fallback: calculate address from RVA.
+            if (exports.AddressTable && i < exports.ExportDirectory->NumberOfFunctions)
+            {
+                ULONG rva = exports.AddressTable[i];
+                if (rva != 0)
+                {
+                    PVOID calculatedAddress = PTR_ADD_OFFSET(baseAddress, rva);
+                    addressString = McpFormatPointer(calculatedAddress);
+                    if (addressString)
+                    {
+                        McpAddUtf16JsonField(exportObject, "address", addressString);
+                        PhDereferenceObject(addressString);
+                    }
+                }
+            }
+            if (!addressString)
+            {
+                PhAddJsonObject(exportObject, "address", "");
+            }
+        }
+
+        PhAddJsonArrayObject(resultArray, exportObject);
+    }
+
+    // Cleanup
+    PhUnloadMappedImage(&mappedImage);
+    NtClose(processHandle);
+    PhDereferenceObject(moduleName);
+    if (resolvedModulePath)
+        PhDereferenceObject(resolvedModulePath);
+
+    {
+        SIZE_T arrayLength = json_object_array_length(resultArray);
+        _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+            "[HandleQueryModuleExports] returning array with %zu exports", arrayLength);
+        PluginLogWrite(debugMsg);
+    }
+
+    return resultArray;
+}
+
+// Handler for query_module_imports - lists imported DLLs/functions from a module
+PVOID HandleQueryModuleImports(
+    _In_opt_ PVOID Params
+    )
+{
+    HANDLE targetProcessId = NULL;
+    HANDLE processHandle = NULL;
+    PVOID resultArray = NULL;
+    PPH_STRING moduleName = NULL;
+    PPH_STRING resolvedModulePath = NULL;
+    PH_MAPPED_IMAGE mappedImage;
+    PH_MAPPED_IMAGE_IMPORTS imports;
+    BOOLEAN includeDelayImports = FALSE;
+    NTSTATUS status;
+    ULONG i;
+    BOOLEAN mappedImageInitialized = FALSE;
+    CHAR debugMsg[512];
+
+    if (PluginLogHandle == INVALID_HANDLE_VALUE)
+        PluginLogInitialize();
+
+    PluginLogWrite("[HandleQueryModuleImports] called");
+
+    // Step 1: Parse required processId and moduleName.
+    if (!Params)
+        return PluginCreateErrorResult(-32602, "Parameters required");
+
+    targetProcessId = UlongToHandle((ULONG)PhGetJsonValueAsUInt64(Params, "processId"));
+    if (!targetProcessId)
+        return PluginCreateErrorResult(-32602, "processId parameter required");
+
+    moduleName = PhGetJsonValueAsString(Params, "moduleName");
+    if (!moduleName)
+        return PluginCreateErrorResult(-32602, "moduleName parameter required");
+
+    includeDelayImports = PhGetJsonObjectBool(Params, "includeDelayImports");
+
+    _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+        "[HandleQueryModuleImports] processId=%lu, moduleName=%ws, includeDelayImports=%d",
+        HandleToUlong(targetProcessId), PhGetString(moduleName), includeDelayImports);
+    PluginLogWrite(debugMsg);
+
+    // Step 2: Open process.
+    status = PhOpenProcess(
+        &processHandle,
+        PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
+        targetProcessId
+        );
+
+    if (!NT_SUCCESS(status))
+    {
+        PhDereferenceObject(moduleName);
+        _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+            "[HandleQueryModuleImports] failed to open process, status=0x%08X", (ULONG)status);
+        PluginLogWrite(debugMsg);
+        return PluginCreateErrorResult(-32603, "Failed to open process");
+    }
+
+    // Step 3: Find module by name to get path.
+    {
+        PH_MEMORY_ITEM_LIST moduleList;
+        PLIST_ENTRY listEntry;
+        BOOLEAN found = FALSE;
+
+        memset(&moduleList, 0, sizeof(moduleList));
+        status = PhQueryMemoryItemList(
+            targetProcessId,
+            PH_QUERY_MEMORY_MODULE_TYPE,
+            &moduleList
+            );
+
+        if (NT_SUCCESS(status))
+        {
+            listEntry = moduleList.ListHead.Flink;
+            while (listEntry != &moduleList.ListHead)
+            {
+                PPH_MEMORY_ITEM memoryItem = CONTAINING_RECORD(listEntry, PH_MEMORY_ITEM, ListEntry);
+                PPH_STRING fileName = NULL;
+                PPH_STRING baseName = NULL;
+
+                if (memoryItem->Type == MEMORY_ITEM_TYPE_MODULE)
+                {
+                    fileName = PhGetProcessMappedFileName(processHandle, memoryItem->BaseAddress);
+                    if (fileName)
+                    {
+                        baseName = PhGetFileName(fileName);
+                        if (baseName && PhEqualStringRef(&baseName->sr, &moduleName->sr, TRUE))
+                        {
+                            PhReferenceObject(fileName);
+                            resolvedModulePath = fileName;
+                            found = TRUE;
+                        }
+                        PhDereferenceObject(baseName);
+                    }
+                    if (fileName && !found)
+                        PhDereferenceObject(fileName);
+                }
+
+                if (found)
+                    break;
+
+                listEntry = listEntry->Flink;
+            }
+        }
+
+        PhFreeMemoryItemList(&moduleList);
+
+        if (!found)
+        {
+            NtClose(processHandle);
+            PhDereferenceObject(moduleName);
+            return PluginCreateErrorResult(-32603, "Module not found");
+        }
+    }
+
+    // Step 4: Map module image using file-based approach.
+    if (resolvedModulePath)
+    {
+        PH_STRINGREF modulePathRef = resolvedModulePath->sr;
+        status = PhLoadMappedImageEx(&modulePathRef, NULL, &mappedImage);
+        if (NT_SUCCESS(status))
+        {
+            mappedImageInitialized = TRUE;
+        }
+        else
+        {
+            PhDereferenceObject(resolvedModulePath);
+            resolvedModulePath = NULL;
+        }
+    }
+
+    if (!mappedImageInitialized)
+    {
+        NtClose(processHandle);
+        PhDereferenceObject(moduleName);
+        if (resolvedModulePath)
+            PhDereferenceObject(resolvedModulePath);
+        return PluginCreateErrorResult(-32603, "Unable to map module image (file path required)");
+    }
+
+    // Step 5: Get imports.
+    imports.Flags = includeDelayImports ? PH_MAPPED_IMAGE_DELAY_IMPORTS : 0;
+    status = PhGetMappedImageImports(&imports, &mappedImage);
+    if (!NT_SUCCESS(status))
+    {
+        PhUnloadMappedImage(&mappedImage);
+        NtClose(processHandle);
+        PhDereferenceObject(moduleName);
+        if (resolvedModulePath)
+            PhDereferenceObject(resolvedModulePath);
+        _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+            "[HandleQueryModuleImports] failed to get imports, status=0x%08X", (ULONG)status);
+        PluginLogWrite(debugMsg);
+        return PluginCreateErrorResult(-32603, "Failed to get module imports");
+    }
+
+    // Step 6: Create result array.
+    resultArray = PhCreateJsonArray();
+    if (!resultArray)
+    {
+        PhUnloadMappedImage(&mappedImage);
+        NtClose(processHandle);
+        PhDereferenceObject(moduleName);
+        if (resolvedModulePath)
+            PhDereferenceObject(resolvedModulePath);
+        return PluginCreateErrorResult(-32603, "Out of memory");
+    }
+
+    // Step 7: Serialize imports.
+    for (i = 0; i < imports.NumberOfDlls; i++)
+    {
+        PH_MAPPED_IMAGE_IMPORT_DLL importDll;
+        PVOID dllObject = NULL;
+        PVOID entriesArray = NULL;
+        ULONG j;
+
+        status = PhGetMappedImageImportDll(&imports, i, &importDll);
+        if (!NT_SUCCESS(status))
+            continue;
+
+        dllObject = PhCreateJsonObject();
+        if (!dllObject)
+            continue;
+
+        if (importDll.Name)
+        {
+            PPH_STRING dllNameString = PhConvertUtf8ToUtf16(importDll.Name);
+            if (dllNameString)
+            {
+                McpAddUtf16JsonField(dllObject, "dllName", dllNameString);
+                PhDereferenceObject(dllNameString);
+            }
+            else
+            {
+                PhAddJsonObject(dllObject, "dllName", "");
+            }
+        }
+        else
+        {
+            PhAddJsonObject(dllObject, "dllName", "");
+        }
+
+        // Iterate entries for this DLL.
+        entriesArray = PhCreateJsonArray();
+        if (entriesArray)
+        {
+            for (j = 0; j < importDll.NumberOfEntries; j++)
+            {
+                PH_MAPPED_IMAGE_IMPORT_ENTRY entry;
+                PVOID entryObject = NULL;
+
+                status = PhGetMappedImageImportEntry(&importDll, j, &entry);
+                if (NT_SUCCESS(status))
+                {
+                    entryObject = PhCreateJsonObject();
+                    if (entryObject)
+                    {
+                        if (entry.Name)
+                        {
+                            PPH_STRING nameString = PhConvertUtf8ToUtf16(entry.Name);
+                            if (nameString)
+                            {
+                                McpAddUtf16JsonField(entryObject, "name", nameString);
+                                PhDereferenceObject(nameString);
+                            }
+                            else
+                            {
+                                PhAddJsonObject(entryObject, "name", "");
+                            }
+                            PhAddJsonObjectUInt64(entryObject, "hint", entry.NameHint);
+                        }
+                        else
+                        {
+                            PhAddJsonObject(entryObject, "name", "");
+                            PhAddJsonObjectUInt64(entryObject, "ordinal", entry.Ordinal);
+                        }
+
+                        PhAddJsonArrayObject(entriesArray, entryObject);
+                    }
+                }
+            }
+
+            PhAddJsonObjectValue(dllObject, "entries", entriesArray);
+        }
+
+        PhAddJsonArrayObject(resultArray, dllObject);
+    }
+
+    // Cleanup
+    PhUnloadMappedImage(&mappedImage);
+    NtClose(processHandle);
+    PhDereferenceObject(moduleName);
+    if (resolvedModulePath)
+        PhDereferenceObject(resolvedModulePath);
+
+    {
+        SIZE_T arrayLength = json_object_array_length(resultArray);
+        _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+            "[HandleQueryModuleImports] returning array with %zu DLLs", arrayLength);
+        PluginLogWrite(debugMsg);
+    }
+
+    return resultArray;
+}
+
+// Handler for capture_thread_stack - captures stack traces for threads
+PVOID HandleCaptureThreadStack(
+    _In_opt_ PVOID Params
+    )
+{
+    HANDLE targetProcessId = NULL;
+    HANDLE targetThreadId = NULL;
+    PVOID resultArray = NULL;
+    HANDLE processHandle = NULL;
+    HANDLE tokenHandle = NULL;
+    BOOLEAN hasSeDebugPrivilege = FALSE;
+    ULONG maxFrames = 64;
+    BOOLEAN includeSymbols = FALSE;
+    NTSTATUS status;
+    CHAR debugMsg[512];
+
+    if (PluginLogHandle == INVALID_HANDLE_VALUE)
+        PluginLogInitialize();
+
+    PluginLogWrite("[HandleCaptureThreadStack] called");
+
+    // Step 1: Parse required processId.
+    if (!Params)
+        return PluginCreateErrorResult(-32602, "Parameters required");
+
+    targetProcessId = UlongToHandle((ULONG)PhGetJsonValueAsUInt64(Params, "processId"));
+    if (!targetProcessId)
+        return PluginCreateErrorResult(-32602, "processId parameter required");
+
+    {
+        ULONGLONG threadIdValue = PhGetJsonValueAsUInt64(Params, "threadId");
+        if (threadIdValue != 0)
+        {
+            targetThreadId = UlongToHandle((ULONG)threadIdValue);
+        }
+    }
+
+    {
+        ULONGLONG maxFramesValue = PhGetJsonValueAsUInt64(Params, "maxFrames");
+        if (maxFramesValue >= 1 && maxFramesValue <= 256)
+        {
+            maxFrames = (ULONG)maxFramesValue;
+        }
+    }
+
+    includeSymbols = PhGetJsonObjectBool(Params, "includeSymbols");
+
+    _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+        "[HandleCaptureThreadStack] processId=%lu, threadId=%lu, maxFrames=%lu",
+        HandleToUlong(targetProcessId), HandleToUlong(targetThreadId), maxFrames);
+    PluginLogWrite(debugMsg);
+
+    // Step 2: Check if SeDebugPrivilege is enabled.
+    status = PhOpenProcessToken(
+        NtCurrentProcess(),
+        TOKEN_QUERY,
+        &tokenHandle
+        );
+    if (NT_SUCCESS(status))
+    {
+        hasSeDebugPrivilege = PhPrivilegeCheck(tokenHandle, SE_DEBUG_PRIVILEGE);
+        NtClose(tokenHandle);
+    }
+
+    // Step 3: Check if KPH is available.
+    if (!KphCommsIsConnected())
+    {
+        if (!hasSeDebugPrivilege)
+        {
+            return PluginCreateErrorResult(-32603, "KPH or SeDebugPrivilege required for stack capture");
+        }
+        // User-mode stack walking not yet implemented
+        return PluginCreateErrorResult(-32603, "Stack capture requires KPH (not yet implemented without KPH)");
+    }
+
+    // Step 4: Open process.
+    status = PhOpenProcess(
+        &processHandle,
+        PROCESS_QUERY_INFORMATION | PROCESS_SUSPEND_RESUME | PROCESS_VM_READ,
+        targetProcessId
+        );
+
+    if (!NT_SUCCESS(status))
+    {
+        _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+            "[HandleCaptureThreadStack] failed to open process, status=0x%08X", (ULONG)status);
+        PluginLogWrite(debugMsg);
+        return PluginCreateErrorResult(-32603, "Failed to open process");
+    }
+
+    // Step 5: Create result array.
+    resultArray = PhCreateJsonArray();
+    if (!resultArray)
+    {
+        NtClose(processHandle);
+        return PluginCreateErrorResult(-32603, "Out of memory");
+    }
+
+    // Step 6: Use KPH to capture stack.
+    if (targetThreadId)
+    {
+        // Single thread.
+        HANDLE threadHandle = NULL;
+        PVOID* backTrace = NULL;
+        ULONG capturedFrames = 0;
+
+        status = PhOpenThread(
+            &threadHandle,
+            THREAD_QUERY_INFORMATION,
+            targetThreadId
+            );
+
+        if (NT_SUCCESS(status))
+        {
+            backTrace = PhAllocate(maxFrames * sizeof(PVOID));
+            if (backTrace)
+            {
+                status = KphCaptureStackBackTraceThread(
+                    threadHandle,
+                    0, // FramesToSkip
+                    maxFrames,
+                    backTrace,
+                    &capturedFrames,
+                    NULL, // BackTraceHash
+                    0 // Flags
+                    );
+
+                if (NT_SUCCESS(status) && capturedFrames > 0)
+                {
+                    PVOID traceObject = PhCreateJsonObject();
+                    if (traceObject)
+                    {
+                        PVOID framesArray = PhCreateJsonArray();
+                        if (framesArray)
+                        {
+                            ULONG i;
+                            for (i = 0; i < capturedFrames; i++)
+                            {
+                                PVOID frameObject = PhCreateJsonObject();
+                                if (frameObject)
+                                {
+                                    PPH_STRING addressString = McpFormatPointer(backTrace[i]);
+                                    if (addressString)
+                                    {
+                                        McpAddUtf16JsonField(frameObject, "address", addressString);
+                                        PhDereferenceObject(addressString);
+                                    }
+                                    else
+                                    {
+                                        PhAddJsonObject(frameObject, "address", "");
+                                    }
+
+                                    // Symbol resolution if requested (not yet implemented).
+                                    if (includeSymbols)
+                                    {
+                                        PhAddJsonObject(frameObject, "symbolName", "");
+                                        PhAddJsonObject(frameObject, "moduleName", "");
+                                    }
+
+                                    PhAddJsonArrayObject(framesArray, frameObject);
+                                }
+                            }
+                            PhAddJsonObjectValue(traceObject, "frames", framesArray);
+                        }
+                        PhAddJsonObjectUInt64(traceObject, "threadId", HandleToUlong(targetThreadId));
+                        PhAddJsonObjectUInt64(traceObject, "frameCount", capturedFrames);
+                        PhAddJsonArrayObject(resultArray, traceObject);
+                    }
+                }
+
+                PhFree(backTrace);
+            }
+
+            NtClose(threadHandle);
+        }
+    }
+    else
+    {
+        // All threads - enumerate and capture for each.
+        {
+            ULONG threadCount = 0;
+            ULONG threadCapacity = 16;
+            PMCP_THREAD_INFO threads = NULL;
+            ULONG i;
+
+            threads = PhAllocate(threadCapacity * sizeof(MCP_THREAD_INFO));
+            if (threads)
+            {
+                MCP_ENUM_THREAD_CONTEXT context;
+                context.Threads = threads;
+                context.Count = &threadCount;
+                context.Capacity = &threadCapacity;
+
+                status = PhEnumNextThread(
+                    processHandle,
+                    NULL,
+                    THREAD_QUERY_INFORMATION,
+                    McpEnumThreadCallback,
+                    &context
+                    );
+
+                threads = context.Threads;
+
+                if (NT_SUCCESS(status) || status == STATUS_NO_MORE_ENTRIES)
+                {
+                    for (i = 0; i < threadCount; i++)
+                    {
+                        HANDLE threadHandle = NULL;
+                        PVOID* backTrace = NULL;
+                        ULONG capturedFrames = 0;
+
+                        status = PhOpenThread(
+                            &threadHandle,
+                            THREAD_QUERY_INFORMATION,
+                            threads[i].ThreadId
+                            );
+
+                if (NT_SUCCESS(status))
+                {
+                    backTrace = PhAllocate(maxFrames * sizeof(PVOID));
+                    if (backTrace)
+                    {
+                        NTSTATUS captureStatus;
+
+                        captureStatus = KphCaptureStackBackTraceThread(
+                            threadHandle,
+                            0,
+                            maxFrames,
+                            backTrace,
+                            &capturedFrames,
+                            NULL,
+                            0
+                            );
+
+                        if (NT_SUCCESS(captureStatus) && capturedFrames > 0)
+                        {
+                            PVOID traceObject = PhCreateJsonObject();
+                            if (traceObject)
+                            {
+                                PVOID framesArray = PhCreateJsonArray();
+                                if (framesArray)
+                                {
+                                    ULONG j;
+                                    for (j = 0; j < capturedFrames; j++)
+                                    {
+                                        PVOID frameObject = PhCreateJsonObject();
+                                        if (frameObject)
+                                        {
+                                            PPH_STRING addressString = McpFormatPointer(backTrace[j]);
+                                            if (addressString)
+                                            {
+                                                McpAddUtf16JsonField(frameObject, "address", addressString);
+                                                PhDereferenceObject(addressString);
+                                            }
+                                            else
+                                            {
+                                                PhAddJsonObject(frameObject, "address", "");
+                                            }
+
+                                            if (includeSymbols)
+                                            {
+                                                PhAddJsonObject(frameObject, "symbolName", "");
+                                                PhAddJsonObject(frameObject, "moduleName", "");
+                                            }
+
+                                            PhAddJsonArrayObject(framesArray, frameObject);
+                                        }
+                                    }
+                                    PhAddJsonObjectValue(traceObject, "frames", framesArray);
+                                }
+                                PhAddJsonObjectUInt64(traceObject, "threadId", HandleToUlong(threads[i].ThreadId));
+                                PhAddJsonObjectUInt64(traceObject, "frameCount", capturedFrames);
+                                PhAddJsonArrayObject(resultArray, traceObject);
+                            }
+                        }
+
+                        PhFree(backTrace);
+                    }
+
+                            NtClose(threadHandle);
+                        }
+                    }
+                }
+
+                if (threads)
+                    PhFree(threads);
+            }
+        }
+    }
+
+    NtClose(processHandle);
+
+    {
+        SIZE_T arrayLength = json_object_array_length(resultArray);
+        _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+            "[HandleCaptureThreadStack] returning array with %zu traces", arrayLength);
+        PluginLogWrite(debugMsg);
+    }
+
+    return resultArray;
+}
+
+// Handler for query_thread_waits - returns wait reason/channel for threads
+PVOID HandleQueryThreadWaits(
+    _In_opt_ PVOID Params
+    )
+{
+    HANDLE targetProcessId = NULL;
+    HANDLE targetThreadId = NULL;
+    PVOID resultArray = NULL;
+    HANDLE tokenHandle = NULL;
+    BOOLEAN hasSeDebugPrivilege = FALSE;
+    PVOID processes = NULL;
+    PSYSTEM_PROCESS_INFORMATION processInfo = NULL;
+    PSYSTEM_THREAD_INFORMATION threads = NULL;
+    NTSTATUS status;
+    ULONG i;
+    CHAR debugMsg[512];
+
+    if (PluginLogHandle == INVALID_HANDLE_VALUE)
+        PluginLogInitialize();
+
+    PluginLogWrite("[HandleQueryThreadWaits] called");
+
+    // Step 1: Parse required processId.
+    if (!Params)
+        return PluginCreateErrorResult(-32602, "Parameters required");
+
+    targetProcessId = UlongToHandle((ULONG)PhGetJsonValueAsUInt64(Params, "processId"));
+    if (!targetProcessId)
+        return PluginCreateErrorResult(-32602, "processId parameter required");
+
+    {
+        ULONGLONG threadIdValue = PhGetJsonValueAsUInt64(Params, "threadId");
+        if (threadIdValue != 0)
+        {
+            targetThreadId = UlongToHandle((ULONG)threadIdValue);
+        }
+    }
+
+    _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+        "[HandleQueryThreadWaits] processId=%lu, threadId=%lu",
+        HandleToUlong(targetProcessId), HandleToUlong(targetThreadId));
+    PluginLogWrite(debugMsg);
+
+    // Step 2: Check for SeDebugPrivilege.
+    status = PhOpenProcessToken(
+        NtCurrentProcess(),
+        TOKEN_QUERY,
+        &tokenHandle
+        );
+    if (NT_SUCCESS(status))
+    {
+        hasSeDebugPrivilege = PhPrivilegeCheck(tokenHandle, SE_DEBUG_PRIVILEGE);
+        NtClose(tokenHandle);
+    }
+
+    if (!hasSeDebugPrivilege)
+    {
+        return PluginCreateErrorResult(-32603, "SeDebugPrivilege required for thread wait information");
+    }
+
+    // Step 3: Get process snapshot using PhEnumProcesses.
+    status = PhEnumProcesses(&processes);
+    if (!NT_SUCCESS(status))
+    {
+        _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+            "[HandleQueryThreadWaits] failed to enumerate processes, status=0x%08X", (ULONG)status);
+        PluginLogWrite(debugMsg);
+        return PluginCreateErrorResult(-32603, "Failed to enumerate processes");
+    }
+
+    // Step 4: Find the target process.
+    processInfo = PhFindProcessInformation(processes, targetProcessId);
+    if (!processInfo)
+    {
+        PhFree(processes);
+        return PluginCreateErrorResult(-32603, "Process not found");
+    }
+
+    // Step 5: Create result array.
+    resultArray = PhCreateJsonArray();
+    if (!resultArray)
+    {
+        PhFree(processes);
+        return PluginCreateErrorResult(-32603, "Out of memory");
+    }
+
+    // Step 6: Serialize thread wait information.
+    threads = processInfo->Threads;
+    if (targetThreadId)
+    {
+        // Single thread - find it.
+        for (i = 0; i < processInfo->NumberOfThreads; i++)
+        {
+            if (threads[i].ClientId.UniqueThread == targetThreadId)
+            {
+                PVOID waitObject = PhCreateJsonObject();
+                if (waitObject)
+                {
+                    PhAddJsonObjectUInt64(waitObject, "threadId", HandleToUlong(targetThreadId));
+                    PhAddJsonObjectUInt64(waitObject, "processId", HandleToUlong(targetProcessId));
+                    PhAddJsonObjectUInt64(waitObject, "threadState", threads[i].ThreadState);
+
+                    // Add thread state string.
+                    if (threads[i].ThreadState < (ULONG)MaximumThreadState && PhKThreadStateNames[threads[i].ThreadState].Buffer)
+                    {
+                        PPH_STRING stateString = PhCreateString2(&PhKThreadStateNames[threads[i].ThreadState]);
+                        if (stateString)
+                        {
+                            McpAddUtf16JsonField(waitObject, "threadStateString", stateString);
+                            PhDereferenceObject(stateString);
+                        }
+                        else
+                        {
+                            PhAddJsonObject(waitObject, "threadStateString", "");
+                        }
+                    }
+                    else
+                    {
+                        PhAddJsonObject(waitObject, "threadStateString", "");
+                    }
+
+                    PhAddJsonObjectUInt64(waitObject, "waitReason", threads[i].WaitReason);
+
+                    // Add wait reason string.
+                    if (threads[i].WaitReason < (ULONG)MaximumWaitReason && PhKWaitReasonNames[threads[i].WaitReason].Buffer)
+                    {
+                        PPH_STRING reasonString = PhCreateString2(&PhKWaitReasonNames[threads[i].WaitReason]);
+                        if (reasonString)
+                        {
+                            McpAddUtf16JsonField(waitObject, "waitReasonString", reasonString);
+                            PhDereferenceObject(reasonString);
+                        }
+                        else
+                        {
+                            PhAddJsonObject(waitObject, "waitReasonString", "");
+                        }
+                    }
+                    else
+                    {
+                        PhAddJsonObject(waitObject, "waitReasonString", "");
+                    }
+
+                    PhAddJsonObjectUInt64(waitObject, "waitTime", threads[i].WaitTime);
+
+                    // Wait channel requires KPH (not yet implemented).
+                    PhAddJsonObject(waitObject, "waitChannel", NULL);
+                    PhAddJsonObject(waitObject, "blockedObjectHandle", NULL);
+                    PhAddJsonObject(waitObject, "blockedObjectType", NULL);
+
+                    PhAddJsonArrayObject(resultArray, waitObject);
+                }
+                break;
+            }
+        }
+    }
+    else
+    {
+        // All threads.
+        for (i = 0; i < processInfo->NumberOfThreads; i++)
+        {
+            PVOID waitObject = PhCreateJsonObject();
+            if (waitObject)
+            {
+                PhAddJsonObjectUInt64(waitObject, "threadId", HandleToUlong(threads[i].ClientId.UniqueThread));
+                PhAddJsonObjectUInt64(waitObject, "processId", HandleToUlong(targetProcessId));
+                PhAddJsonObjectUInt64(waitObject, "threadState", threads[i].ThreadState);
+
+                // Add thread state string.
+                if (threads[i].ThreadState < MaximumThreadState && PhKThreadStateNames[threads[i].ThreadState].Buffer)
+                {
+                    PPH_STRING stateString = PhCreateString2(&PhKThreadStateNames[threads[i].ThreadState]);
+                    if (stateString)
+                    {
+                        McpAddUtf16JsonField(waitObject, "threadStateString", stateString);
+                        PhDereferenceObject(stateString);
+                    }
+                    else
+                    {
+                        PhAddJsonObject(waitObject, "threadStateString", "");
+                    }
+                }
+                else
+                {
+                    PhAddJsonObject(waitObject, "threadStateString", "");
+                }
+
+                PhAddJsonObjectUInt64(waitObject, "waitReason", threads[i].WaitReason);
+
+                // Add wait reason string.
+                if (threads[i].WaitReason < MaximumWaitReason && PhKWaitReasonNames[threads[i].WaitReason].Buffer)
+                {
+                    PPH_STRING reasonString = PhCreateString2(&PhKWaitReasonNames[threads[i].WaitReason]);
+                    if (reasonString)
+                    {
+                        McpAddUtf16JsonField(waitObject, "waitReasonString", reasonString);
+                        PhDereferenceObject(reasonString);
+                    }
+                    else
+                    {
+                        PhAddJsonObject(waitObject, "waitReasonString", "");
+                    }
+                }
+                else
+                {
+                    PhAddJsonObject(waitObject, "waitReasonString", "");
+                }
+
+                PhAddJsonObjectUInt64(waitObject, "waitTime", threads[i].WaitTime);
+
+                // Wait channel requires KPH (not yet implemented).
+                PhAddJsonObject(waitObject, "waitChannel", NULL);
+                PhAddJsonObject(waitObject, "blockedObjectHandle", NULL);
+                PhAddJsonObject(waitObject, "blockedObjectType", NULL);
+
+                PhAddJsonArrayObject(resultArray, waitObject);
+            }
+        }
+    }
+
+    PhFree(processes);
+
+    {
+        SIZE_T arrayLength = json_object_array_length(resultArray);
+        _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+            "[HandleQueryThreadWaits] returning array with %zu threads", arrayLength);
+        PluginLogWrite(debugMsg);
+    }
+
+    return resultArray;
+}
+
+// Handler for dump_token_info - returns security token details for a process
+PVOID HandleDumpTokenInfo(
+    _In_opt_ PVOID Params
+    )
+{
+    HANDLE targetProcessId = NULL;
+    HANDLE processHandle = NULL;
+    HANDLE tokenHandle = NULL;
+    PVOID resultObject = NULL;
+    PH_TOKEN_USER tokenUser;
+    PH_TOKEN_OWNER tokenOwner;
+    PTOKEN_PRIMARY_GROUP tokenPrimaryGroup = NULL;
+    PTOKEN_GROUPS tokenGroups = NULL;
+    PTOKEN_PRIVILEGES tokenPrivileges = NULL;
+    PH_INTEGRITY_LEVEL integrityLevel;
+    PPH_STRINGREF integrityString = NULL;
+    TOKEN_ELEVATION_TYPE elevationType;
+    BOOLEAN isElevated = FALSE;
+    PTOKEN_GROUPS tokenCapabilities = NULL;
+    BOOLEAN includeGroups = FALSE;
+    BOOLEAN includePrivileges = FALSE;
+    BOOLEAN includeAppContainer = FALSE;
+    NTSTATUS status;
+    ULONG i;
+    CHAR debugMsg[512];
+
+    if (PluginLogHandle == INVALID_HANDLE_VALUE)
+        PluginLogInitialize();
+
+    PluginLogWrite("[HandleDumpTokenInfo] called");
+
+    // Step 1: Parse required processId.
+    if (!Params)
+        return PluginCreateErrorResult(-32602, "Parameters required");
+
+    targetProcessId = UlongToHandle((ULONG)PhGetJsonValueAsUInt64(Params, "processId"));
+    if (!targetProcessId)
+        return PluginCreateErrorResult(-32602, "processId parameter required");
+
+    includeGroups = PhGetJsonObjectBool(Params, "includeGroups");
+    includePrivileges = PhGetJsonObjectBool(Params, "includePrivileges");
+    includeAppContainer = PhGetJsonObjectBool(Params, "includeAppContainer");
+
+    _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+        "[HandleDumpTokenInfo] processId=%lu, includeGroups=%d, includePrivileges=%d, includeAppContainer=%d",
+        HandleToUlong(targetProcessId), includeGroups, includePrivileges, includeAppContainer);
+    PluginLogWrite(debugMsg);
+
+    // Step 2: Open process.
+    status = PhOpenProcess(
+        &processHandle,
+        PROCESS_QUERY_INFORMATION,
+        targetProcessId
+        );
+    if (!NT_SUCCESS(status))
+    {
+        _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+            "[HandleDumpTokenInfo] failed to open process, status=0x%08X", (ULONG)status);
+        PluginLogWrite(debugMsg);
+        return PluginCreateErrorResult(-32603, "Failed to open process");
+    }
+
+    // Step 3: Open process token.
+    status = PhOpenProcessToken(
+        processHandle,
+        TOKEN_QUERY,
+        &tokenHandle
+        );
+    if (!NT_SUCCESS(status))
+    {
+        NtClose(processHandle);
+        _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+            "[HandleDumpTokenInfo] failed to open token, status=0x%08X", (ULONG)status);
+        PluginLogWrite(debugMsg);
+        return PluginCreateErrorResult(-32603, "Failed to open process token");
+    }
+
+    // Step 4: Create result object.
+    resultObject = PhCreateJsonObject();
+    if (!resultObject)
+    {
+        NtClose(tokenHandle);
+        NtClose(processHandle);
+        return PluginCreateErrorResult(-32603, "Out of memory");
+    }
+
+    // Step 5: Query basic token information (always included).
+    memset(&tokenUser, 0, sizeof(tokenUser));
+    status = PhGetTokenUser(tokenHandle, &tokenUser);
+    if (NT_SUCCESS(status))
+    {
+        PPH_STRING userSid = PhSidToStringSid(tokenUser.User.Sid);
+        if (userSid)
+        {
+            McpAddUtf16JsonField(resultObject, "userSid", userSid);
+            PhDereferenceObject(userSid);
+        }
+        else
+        {
+            PhAddJsonObject(resultObject, "userSid", "");
+        }
+
+        PPH_STRING userName = PhGetSidFullName(tokenUser.User.Sid, TRUE, NULL);
+        if (userName)
+        {
+            McpAddUtf16JsonField(resultObject, "userName", userName);
+            PhDereferenceObject(userName);
+        }
+        else
+        {
+            PhAddJsonObject(resultObject, "userName", "");
+        }
+    }
+    else
+    {
+        PhAddJsonObject(resultObject, "userSid", "");
+        PhAddJsonObject(resultObject, "userName", "");
+    }
+
+    memset(&tokenOwner, 0, sizeof(tokenOwner));
+    status = PhGetTokenOwner(tokenHandle, &tokenOwner);
+    if (NT_SUCCESS(status))
+    {
+        PPH_STRING ownerSid = PhSidToStringSid(tokenOwner.Owner.Sid);
+        if (ownerSid)
+        {
+            McpAddUtf16JsonField(resultObject, "ownerSid", ownerSid);
+            PhDereferenceObject(ownerSid);
+        }
+        else
+        {
+            PhAddJsonObject(resultObject, "ownerSid", "");
+        }
+
+        PPH_STRING ownerName = PhGetSidFullName(tokenOwner.Owner.Sid, TRUE, NULL);
+        if (ownerName)
+        {
+            McpAddUtf16JsonField(resultObject, "ownerName", ownerName);
+            PhDereferenceObject(ownerName);
+        }
+        else
+        {
+            PhAddJsonObject(resultObject, "ownerName", "");
+        }
+    }
+    else
+    {
+        PhAddJsonObject(resultObject, "ownerSid", "");
+        PhAddJsonObject(resultObject, "ownerName", "");
+    }
+
+    status = PhGetTokenPrimaryGroup(tokenHandle, &tokenPrimaryGroup);
+    if (NT_SUCCESS(status) && tokenPrimaryGroup)
+    {
+        PPH_STRING primaryGroupSid = PhSidToStringSid(tokenPrimaryGroup->PrimaryGroup);
+        if (primaryGroupSid)
+        {
+            McpAddUtf16JsonField(resultObject, "primaryGroupSid", primaryGroupSid);
+            PhDereferenceObject(primaryGroupSid);
+        }
+        else
+        {
+            PhAddJsonObject(resultObject, "primaryGroupSid", "");
+        }
+
+        PPH_STRING primaryGroupName = PhGetSidFullName(tokenPrimaryGroup->PrimaryGroup, TRUE, NULL);
+        if (primaryGroupName)
+        {
+            McpAddUtf16JsonField(resultObject, "primaryGroupName", primaryGroupName);
+            PhDereferenceObject(primaryGroupName);
+        }
+        else
+        {
+            PhAddJsonObject(resultObject, "primaryGroupName", "");
+        }
+
+        PhFree(tokenPrimaryGroup);
+    }
+    else
+    {
+        PhAddJsonObject(resultObject, "primaryGroupSid", "");
+        PhAddJsonObject(resultObject, "primaryGroupName", "");
+    }
+
+    status = PhGetTokenIntegrityLevelEx(tokenHandle, &integrityLevel, &integrityString);
+    if (NT_SUCCESS(status))
+    {
+        PhAddJsonObjectUInt64(resultObject, "integrityLevel", integrityLevel);
+        if (integrityString)
+        {
+            PPH_STRING integrityStringObj = PhCreateStringEx(integrityString->Buffer, integrityString->Length);
+            if (integrityStringObj)
+            {
+                McpAddUtf16JsonField(resultObject, "integrityLevelString", integrityStringObj);
+                PhDereferenceObject(integrityStringObj);
+            }
+            else
+            {
+                PhAddJsonObject(resultObject, "integrityLevelString", "");
+            }
+        }
+        else
+        {
+            PhAddJsonObject(resultObject, "integrityLevelString", "");
+        }
+    }
+    else
+    {
+        PhAddJsonObjectUInt64(resultObject, "integrityLevel", 0);
+        PhAddJsonObject(resultObject, "integrityLevelString", "");
+    }
+
+    status = PhGetTokenElevationType(tokenHandle, &elevationType);
+    if (NT_SUCCESS(status))
+    {
+        PhAddJsonObjectUInt64(resultObject, "elevationType", elevationType);
+    }
+    else
+    {
+        PhAddJsonObjectUInt64(resultObject, "elevationType", 0);
+    }
+
+    status = PhGetTokenElevation(tokenHandle, &isElevated);
+    if (NT_SUCCESS(status))
+    {
+        PhAddJsonObjectUInt64(resultObject, "isElevated", isElevated ? 1 : 0);
+    }
+    else
+    {
+        PhAddJsonObjectUInt64(resultObject, "isElevated", 0);
+    }
+
+    // Step 6: Query optional token information.
+    if (includeGroups)
+    {
+        status = PhGetTokenGroups(tokenHandle, &tokenGroups);
+        if (NT_SUCCESS(status) && tokenGroups)
+        {
+            PVOID groupsArray = PhCreateJsonArray();
+            if (groupsArray)
+            {
+                for (i = 0; i < tokenGroups->GroupCount; i++)
+                {
+                    PVOID groupObject = PhCreateJsonObject();
+                    if (groupObject)
+                    {
+                        PPH_STRING groupSid = PhSidToStringSid(tokenGroups->Groups[i].Sid);
+                        if (groupSid)
+                        {
+                            McpAddUtf16JsonField(groupObject, "sid", groupSid);
+                            PhDereferenceObject(groupSid);
+                        }
+                        else
+                        {
+                            PhAddJsonObject(groupObject, "sid", "");
+                        }
+
+                        PPH_STRING groupName = PhGetSidFullName(tokenGroups->Groups[i].Sid, TRUE, NULL);
+                        if (groupName)
+                        {
+                            McpAddUtf16JsonField(groupObject, "name", groupName);
+                            PhDereferenceObject(groupName);
+                        }
+                        else
+                        {
+                            PhAddJsonObject(groupObject, "name", "");
+                        }
+
+                        PhAddJsonObjectUInt64(groupObject, "attributes", tokenGroups->Groups[i].Attributes);
+
+                        PhAddJsonArrayObject(groupsArray, groupObject);
+                    }
+                }
+                PhAddJsonObjectValue(resultObject, "groups", groupsArray);
+            }
+            PhFree(tokenGroups);
+        }
+    }
+
+    if (includePrivileges)
+    {
+        status = PhGetTokenPrivileges(tokenHandle, &tokenPrivileges);
+        if (NT_SUCCESS(status) && tokenPrivileges)
+        {
+            PVOID privilegesArray = PhCreateJsonArray();
+            if (privilegesArray)
+            {
+                for (i = 0; i < tokenPrivileges->PrivilegeCount; i++)
+                {
+                    PVOID privilegeObject = PhCreateJsonObject();
+                    if (privilegeObject)
+                    {
+                        PPH_STRING privilegeName = NULL;
+
+                        status = PhLookupPrivilegeName(&tokenPrivileges->Privileges[i].Luid, &privilegeName);
+                        if (NT_SUCCESS(status) && privilegeName)
+                        {
+                            McpAddUtf16JsonField(privilegeObject, "name", privilegeName);
+                            PhDereferenceObject(privilegeName);
+                        }
+                        else
+                        {
+                            // Fallback to LUID string.
+                            WCHAR luidBuffer[64];
+                            swprintf_s(luidBuffer, ARRAYSIZE(luidBuffer), L"%08x:%08x",
+                                tokenPrivileges->Privileges[i].Luid.HighPart,
+                                tokenPrivileges->Privileges[i].Luid.LowPart);
+                            McpAddUtf16JsonField(privilegeObject, "name", PhCreateString(luidBuffer));
+                        }
+
+                        PhAddJsonObjectUInt64(privilegeObject, "attributes", tokenPrivileges->Privileges[i].Attributes);
+
+                        PhAddJsonArrayObject(privilegesArray, privilegeObject);
+                    }
+                }
+                PhAddJsonObjectValue(resultObject, "privileges", privilegesArray);
+            }
+            PhFree(tokenPrivileges);
+        }
+    }
+
+    if (includeAppContainer)
+    {
+        // Check Windows version (Windows 8+).
+        if (WindowsVersion >= WINDOWS_8)
+        {
+            PH_TOKEN_APPCONTAINER appContainer;
+
+            status = PhGetTokenAppContainerSid(tokenHandle, &appContainer);
+            if (NT_SUCCESS(status) && appContainer.AppContainer.Sid)
+            {
+                PPH_STRING appContainerSid = PhSidToStringSid(appContainer.AppContainer.Sid);
+                if (appContainerSid)
+                {
+                    McpAddUtf16JsonField(resultObject, "appContainerSid", appContainerSid);
+                    PhDereferenceObject(appContainerSid);
+                }
+                else
+                {
+                    PhAddJsonObject(resultObject, "appContainerSid", "");
+                }
+            }
+            else
+            {
+                PhAddJsonObject(resultObject, "appContainerSid", "");
+            }
+
+            status = PhQueryTokenVariableSize(tokenHandle, TokenCapabilities, (PVOID*)&tokenCapabilities);
+            if (NT_SUCCESS(status) && tokenCapabilities)
+            {
+                PVOID capabilitiesArray = PhCreateJsonArray();
+                if (capabilitiesArray)
+                {
+                    for (i = 0; i < tokenCapabilities->GroupCount; i++)
+                    {
+                        PVOID capabilityObject = PhCreateJsonObject();
+                        if (capabilityObject)
+                        {
+                            PPH_STRING capabilitySid = PhSidToStringSid(tokenCapabilities->Groups[i].Sid);
+                            if (capabilitySid)
+                            {
+                                McpAddUtf16JsonField(capabilityObject, "sid", capabilitySid);
+                                PhDereferenceObject(capabilitySid);
+                            }
+                            else
+                            {
+                                PhAddJsonObject(capabilityObject, "sid", "");
+                            }
+
+                            PhAddJsonObjectUInt64(capabilityObject, "attributes", tokenCapabilities->Groups[i].Attributes);
+
+                            PhAddJsonArrayObject(capabilitiesArray, capabilityObject);
+                        }
+                    }
+                    PhAddJsonObjectValue(resultObject, "capabilities", capabilitiesArray);
+                }
+                PhFree(tokenCapabilities);
+            }
+        }
+        else
+        {
+            PhAddJsonObject(resultObject, "appContainerSid", "");
+        }
+    }
+
+    // Cleanup
+    NtClose(tokenHandle);
+    NtClose(processHandle);
+
+    _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+        "[HandleDumpTokenInfo] successfully retrieved token info");
+    PluginLogWrite(debugMsg);
+
+    return resultObject;
+}
+
+// Handler for list_performance_counters - returns per-process performance counters
+PVOID HandleListPerformanceCounters(
+    _In_opt_ PVOID Params
+    )
+{
+    HANDLE targetProcessId = NULL;
+    PVOID resultObject = NULL;
+    PPH_PROCESS_ITEM processItem = NULL;
+    CHAR debugMsg[512];
+
+    if (PluginLogHandle == INVALID_HANDLE_VALUE)
+        PluginLogInitialize();
+
+    PluginLogWrite("[HandleListPerformanceCounters] called");
+
+    // Step 1: Parse required processId.
+    if (!Params)
+        return PluginCreateErrorResult(-32602, "Parameters required");
+
+    targetProcessId = UlongToHandle((ULONG)PhGetJsonValueAsUInt64(Params, "processId"));
+    if (!targetProcessId)
+        return PluginCreateErrorResult(-32602, "processId parameter required");
+
+    _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+        "[HandleListPerformanceCounters] processId=%lu", HandleToUlong(targetProcessId));
+    PluginLogWrite(debugMsg);
+
+    // Step 2: Reference PH_PROCESS_ITEM for the process.
+    processItem = PhReferenceProcessItem(targetProcessId);
+    if (!processItem)
+    {
+        return PluginCreateErrorResult(-32603, "Process not found");
+    }
+
+    // Step 3: Create result object.
+    resultObject = PhCreateJsonObject();
+    if (!resultObject)
+    {
+        PhDereferenceObject(processItem);
+        return PluginCreateErrorResult(-32603, "Out of memory");
+    }
+
+    // Step 4: Check if deltas are available.
+    if (processItem->TimeSequenceNumber < 1)
+    {
+        // First snapshot - deltas not available yet.
+        PhAddJsonObjectUInt64(resultObject, "providerInitialized", 0);
+        PhAddJsonObjectUInt64(resultObject, "updateIntervalMs", 1000);
+        PhDereferenceObject(processItem);
+        return resultObject;
+    }
+
+    // Step 5: Extract deltas from PH_PROCESS_ITEM.
+    PhAddJsonObjectUInt64(resultObject, "readOpsDelta", processItem->IoReadCountDelta.Delta);
+    PhAddJsonObjectUInt64(resultObject, "writeOpsDelta", processItem->IoWriteCountDelta.Delta);
+    PhAddJsonObjectUInt64(resultObject, "otherOpsDelta", processItem->IoOtherCountDelta.Delta);
+    PhAddJsonObjectUInt64(resultObject, "readBytesDelta", processItem->IoReadDelta.Delta);
+    PhAddJsonObjectUInt64(resultObject, "writeBytesDelta", processItem->IoWriteDelta.Delta);
+    PhAddJsonObjectUInt64(resultObject, "otherBytesDelta", processItem->IoOtherDelta.Delta);
+    PhAddJsonObjectUInt64(resultObject, "pageFaultsDelta", processItem->PageFaultsDelta.Delta);
+    PhAddJsonObjectUInt64(resultObject, "hardFaultsDelta", processItem->HardFaultsDelta.Delta);
+    PhAddJsonObjectUInt64(resultObject, "privateBytesDelta", processItem->PrivateBytesDelta.Delta);
+    PhAddJsonObjectUInt64(resultObject, "cpuKernelDelta", processItem->CpuKernelDelta.Delta);
+    PhAddJsonObjectUInt64(resultObject, "cpuUserDelta", processItem->CpuUserDelta.Delta);
+    PhAddJsonObjectUInt64(resultObject, "contextSwitchesDelta", processItem->ContextSwitchesDelta.Delta);
+
+    // Step 6: Get provider update interval (default 1000ms).
+    PhAddJsonObjectUInt64(resultObject, "updateIntervalMs", 1000);
+
+    // Step 7: Extract network counters if Windows 11+.
+    if (WindowsVersion >= WINDOWS_11_24H2)
+    {
+        PhAddJsonObjectUInt64(resultObject, "bytesSent", processItem->NetworkCounters.BytesOut);
+        PhAddJsonObjectUInt64(resultObject, "bytesReceived", processItem->NetworkCounters.BytesIn);
+        PhAddJsonObjectUInt64(resultObject, "networkCountersAvailable", 1);
+    }
+    else
+    {
+        PhAddJsonObjectUInt64(resultObject, "bytesSent", 0);
+        PhAddJsonObjectUInt64(resultObject, "bytesReceived", 0);
+        PhAddJsonObjectUInt64(resultObject, "networkCountersAvailable", 0);
+    }
+
+    // Step 8: Extract disk counters.
+    PhAddJsonObjectUInt64(resultObject, "diskReadBytes", processItem->DiskCounters.BytesRead);
+    PhAddJsonObjectUInt64(resultObject, "diskWriteBytes", processItem->DiskCounters.BytesWritten);
+    PhAddJsonObjectUInt64(resultObject, "diskCountersAvailable", 1);
+
+    // Step 9: Mark as initialized.
+    PhAddJsonObjectUInt64(resultObject, "providerInitialized", 1);
+
+    // Step 10: Dereference process item.
+    PhDereferenceObject(processItem);
+
+    _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+        "[HandleListPerformanceCounters] successfully retrieved performance counters");
+    PluginLogWrite(debugMsg);
+
+    return resultObject;
+}
+
+// Handler for query_memory_usage - provides working set breakdown for a process
+PVOID HandleQueryMemoryUsage(
+    _In_opt_ PVOID Params
+    )
+{
+    HANDLE targetProcessId = NULL;
+    HANDLE processHandle = NULL;
+    PVOID resultObject = NULL;
+    PPH_PROCESS_ITEM processItem = NULL;
+    PH_PROCESS_WS_COUNTERS wsCounters;
+    PROCESS_JOB_MEMORY_INFO appMemoryInfo;
+    PH_MEMORY_ITEM_LIST memoryItemList;
+    PLIST_ENTRY listEntry;
+    PMCP_MEMORY_REGION_USAGE_INFO regionArray = NULL;
+    ULONG regionArrayCount = 0;
+    PMCP_MEMORY_REGION_USAGE_INFO topRegions = NULL;
+    ULONG topRegionCount = 0;
+    BOOLEAN includeTopRegions = FALSE;
+    ULONG topRegionCountParam = 0;
+    ULONGLONG minRegionSize = 64 * 1024; // 64KB default
+    NTSTATUS status;
+    CHAR debugMsg[512];
+
+    if (PluginLogHandle == INVALID_HANDLE_VALUE)
+        PluginLogInitialize();
+
+    PluginLogWrite("[HandleQueryMemoryUsage] called");
+
+    // Step 1: Parse required processId.
+    if (!Params)
+        return PluginCreateErrorResult(-32602, "Parameters required");
+
+    targetProcessId = UlongToHandle((ULONG)PhGetJsonValueAsUInt64(Params, "processId"));
+    if (!targetProcessId)
+        return PluginCreateErrorResult(-32602, "processId parameter required");
+
+    includeTopRegions = PhGetJsonObjectBool(Params, "includeTopRegions");
+
+    {
+        ULONGLONG topRegionCountValue = PhGetJsonValueAsUInt64(Params, "topRegionCount");
+        if (topRegionCountValue >= 1 && topRegionCountValue <= 50)
+        {
+            topRegionCountParam = (ULONG)topRegionCountValue;
+        }
+        else if (includeTopRegions)
+        {
+            topRegionCountParam = 10; // Default
+        }
+    }
+
+    {
+        ULONGLONG minRegionSizeValue = PhGetJsonValueAsUInt64(Params, "minRegionSize");
+        if (minRegionSizeValue >= 64 * 1024)
+        {
+            minRegionSize = minRegionSizeValue;
+        }
+    }
+
+    _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+        "[HandleQueryMemoryUsage] processId=%lu, includeTopRegions=%d, topRegionCount=%lu, minRegionSize=%llu",
+        HandleToUlong(targetProcessId), includeTopRegions, topRegionCountParam, minRegionSize);
+    PluginLogWrite(debugMsg);
+
+    // Step 2: Open process with PROCESS_QUERY_INFORMATION.
+    status = PhOpenProcess(
+        &processHandle,
+        PROCESS_QUERY_INFORMATION,
+        targetProcessId
+        );
+    if (!NT_SUCCESS(status))
+    {
+        _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+            "[HandleQueryMemoryUsage] failed to open process, status=0x%08X", (ULONG)status);
+        PluginLogWrite(debugMsg);
+        return PluginCreateErrorResult(-32603, "Failed to open process");
+    }
+
+    // Step 3: Create result object.
+    resultObject = PhCreateJsonObject();
+    if (!resultObject)
+    {
+        NtClose(processHandle);
+        return PluginCreateErrorResult(-32603, "Out of memory");
+    }
+
+    // Step 4: Get working set information using PhGetProcessWsCounters.
+    memset(&wsCounters, 0, sizeof(wsCounters));
+    status = PhGetProcessWsCounters(processHandle, &wsCounters);
+    if (NT_SUCCESS(status))
+    {
+        PhAddJsonObjectUInt64(resultObject, "privatePages", wsCounters.NumberOfPrivatePages);
+        PhAddJsonObjectUInt64(resultObject, "shareablePages", wsCounters.NumberOfShareablePages);
+        PhAddJsonObjectUInt64(resultObject, "sharedPages", wsCounters.NumberOfSharedPages);
+        PhAddJsonObjectUInt64(resultObject, "privatePagesSize", wsCounters.NumberOfPrivatePages * PAGE_SIZE);
+        PhAddJsonObjectUInt64(resultObject, "shareablePagesSize", wsCounters.NumberOfShareablePages * PAGE_SIZE);
+        PhAddJsonObjectUInt64(resultObject, "sharedPagesSize", wsCounters.NumberOfSharedPages * PAGE_SIZE);
+    }
+    else
+    {
+        PhAddJsonObjectUInt64(resultObject, "privatePages", 0);
+        PhAddJsonObjectUInt64(resultObject, "shareablePages", 0);
+        PhAddJsonObjectUInt64(resultObject, "sharedPages", 0);
+        PhAddJsonObjectUInt64(resultObject, "privatePagesSize", 0);
+        PhAddJsonObjectUInt64(resultObject, "shareablePagesSize", 0);
+        PhAddJsonObjectUInt64(resultObject, "sharedPagesSize", 0);
+    }
+
+    // Step 5: Get commit usage using PhGetProcessAppMemoryInformation (if available).
+    memset(&appMemoryInfo, 0, sizeof(appMemoryInfo));
+    status = PhGetProcessAppMemoryInformation(processHandle, &appMemoryInfo);
+    if (NT_SUCCESS(status))
+    {
+        PhAddJsonObjectUInt64(resultObject, "privateCommitUsage", appMemoryInfo.PrivateCommitUsage);
+        PhAddJsonObjectUInt64(resultObject, "sharedCommitUsage", appMemoryInfo.SharedCommitUsage);
+    }
+    else
+    {
+        PhAddJsonObjectUInt64(resultObject, "privateCommitUsage", 0);
+        PhAddJsonObjectUInt64(resultObject, "sharedCommitUsage", 0);
+    }
+
+    // Step 6: Get VM counters from PH_PROCESS_ITEM.
+    processItem = PhReferenceProcessItem(targetProcessId);
+    if (processItem)
+    {
+        PhAddJsonObjectUInt64(resultObject, "workingSetSize", processItem->VmCounters.WorkingSetSize);
+        PhAddJsonObjectUInt64(resultObject, "peakWorkingSetSize", processItem->VmCounters.PeakWorkingSetSize);
+        PhDereferenceObject(processItem);
+    }
+    else
+    {
+        PhAddJsonObjectUInt64(resultObject, "workingSetSize", 0);
+        PhAddJsonObjectUInt64(resultObject, "peakWorkingSetSize", 0);
+    }
+
+    // Step 7: If includeTopRegions is true, enumerate and sort regions.
+    if (includeTopRegions && topRegionCountParam > 0)
+    {
+        // Enumerate memory regions using PhQueryMemoryItemList.
+        memset(&memoryItemList, 0, sizeof(memoryItemList));
+        status = PhQueryMemoryItemList(
+            targetProcessId,
+            PH_QUERY_MEMORY_REGION_TYPE,
+            &memoryItemList
+            );
+        if (NT_SUCCESS(status))
+        {
+            // First pass - count regions that meet minimum size requirement.
+            listEntry = memoryItemList.ListHead.Flink;
+            while (listEntry != &memoryItemList.ListHead)
+            {
+                PPH_MEMORY_ITEM memoryItem = CONTAINING_RECORD(listEntry, PH_MEMORY_ITEM, ListEntry);
+                if (memoryItem->RegionSize >= minRegionSize)
+                {
+                    regionArrayCount++;
+                }
+                listEntry = listEntry->Flink;
+            }
+
+            // Allocate array for all qualifying regions.
+            if (regionArrayCount > 0)
+            {
+                regionArray = PhAllocate(regionArrayCount * sizeof(MCP_MEMORY_REGION_USAGE_INFO));
+                if (regionArray)
+                {
+                    // Collect all qualifying regions.
+                    ULONG collectedCount = 0;
+                    listEntry = memoryItemList.ListHead.Flink;
+                    while (listEntry != &memoryItemList.ListHead)
+                    {
+                        PPH_MEMORY_ITEM memoryItem = CONTAINING_RECORD(listEntry, PH_MEMORY_ITEM, ListEntry);
+
+                        // Filter by minimum size.
+                        if (memoryItem->RegionSize >= minRegionSize)
+                        {
+                            regionArray[collectedCount].BaseAddress = memoryItem->BaseAddress;
+                            regionArray[collectedCount].Size = memoryItem->RegionSize;
+                            regionArray[collectedCount].Type = memoryItem->Type;
+                            regionArray[collectedCount].Protection = memoryItem->Protect;
+                            collectedCount++;
+                        }
+
+                        listEntry = listEntry->Flink;
+                    }
+
+                    // Sort by size (descending) - simple bubble sort for small arrays.
+                    for (ULONG i = 0; i < collectedCount - 1; i++)
+                    {
+                        for (ULONG j = 0; j < collectedCount - i - 1; j++)
+                        {
+                            if (regionArray[j].Size < regionArray[j + 1].Size)
+                            {
+                                MCP_MEMORY_REGION_USAGE_INFO temp = regionArray[j];
+                                regionArray[j] = regionArray[j + 1];
+                                regionArray[j + 1] = temp;
+                            }
+                        }
+                    }
+
+                    // Take top N regions (already sorted, just limit count).
+                    topRegionCount = min(collectedCount, topRegionCountParam);
+                    if (topRegionCount > 0)
+                    {
+                        topRegions = PhAllocate(topRegionCount * sizeof(MCP_MEMORY_REGION_USAGE_INFO));
+                        if (topRegions)
+                        {
+                            memcpy(topRegions, regionArray, topRegionCount * sizeof(MCP_MEMORY_REGION_USAGE_INFO));
+                        }
+                        else
+                        {
+                            topRegionCount = 0;
+                        }
+                    }
+                }
+            }
+
+            PhFreeMemoryItemList(&memoryItemList);
+        }
+
+        if (regionArray)
+            PhFree(regionArray);
+
+        // Serialize top regions.
+        if (topRegionCount > 0)
+        {
+            PVOID topRegionsArray = PhCreateJsonArray();
+            if (topRegionsArray)
+            {
+                ULONG i;
+                for (i = 0; i < topRegionCount; i++)
+                {
+                    PVOID regionObject = PhCreateJsonObject();
+                    if (regionObject)
+                    {
+                        PPH_STRING baseAddressString = McpFormatPointer(topRegions[i].BaseAddress);
+                        if (baseAddressString)
+                        {
+                            McpAddUtf16JsonField(regionObject, "baseAddress", baseAddressString);
+                            PhDereferenceObject(baseAddressString);
+                        }
+                        else
+                        {
+                            PhAddJsonObject(regionObject, "baseAddress", "");
+                        }
+
+                        PhAddJsonObjectUInt64(regionObject, "size", topRegions[i].Size);
+                        PhAddJsonObjectUInt64(regionObject, "type", topRegions[i].Type);
+                        PhAddJsonObjectUInt64(regionObject, "protection", topRegions[i].Protection);
+
+                        PhAddJsonArrayObject(topRegionsArray, regionObject);
+                    }
+                }
+                PhAddJsonObjectValue(resultObject, "topRegions", topRegionsArray);
+            }
+
+            PhFree(topRegions);
+        }
+    }
+
+    NtClose(processHandle);
+
+    _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+        "[HandleQueryMemoryUsage] successfully retrieved memory usage");
+    PluginLogWrite(debugMsg);
+
+    return resultObject;
+}
+
+// Handler for enumerate_apc_queue - inspects pending APCs for threads
+PVOID HandleEnumerateApcQueue(
+    _In_opt_ PVOID Params
+    )
+{
+    HANDLE targetProcessId = NULL;
+    HANDLE targetThreadId = NULL;
+    PVOID resultArray = NULL;
+    CHAR debugMsg[512];
+
+    if (PluginLogHandle == INVALID_HANDLE_VALUE)
+        PluginLogInitialize();
+
+    PluginLogWrite("[HandleEnumerateApcQueue] called");
+
+    // Step 1: Parse required processId.
+    if (!Params)
+        return PluginCreateErrorResult(-32602, "Parameters required");
+
+    targetProcessId = UlongToHandle((ULONG)PhGetJsonValueAsUInt64(Params, "processId"));
+    if (!targetProcessId)
+        return PluginCreateErrorResult(-32602, "processId parameter required");
+
+    {
+        ULONGLONG threadIdValue = PhGetJsonValueAsUInt64(Params, "threadId");
+        if (threadIdValue != 0)
+        {
+            targetThreadId = UlongToHandle((ULONG)threadIdValue);
+        }
+    }
+
+    _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+        "[HandleEnumerateApcQueue] processId=%lu, threadId=%lu",
+        HandleToUlong(targetProcessId), HandleToUlong(targetThreadId));
+    PluginLogWrite(debugMsg);
+
+    // Step 2: Check if KPH is available.
+    if (!KphCommsIsConnected())
+    {
+        return PluginCreateErrorResult(-32603, "KPH required for APC enumeration");
+    }
+
+    // Step 3: Check if KPH message KphMsgQueryThreadApcQueue exists.
+    // The message does not exist in kphmsg.h, so return not implemented.
+    return PluginCreateErrorResult(-32603, "KPH message KphMsgQueryThreadApcQueue not available - KPH extension required");
+}
+
+// Handler for monitor_process_events - monitors process start/exit events
+PVOID HandleMonitorProcessEvents(
+    _In_opt_ PVOID Params
+    )
+{
+    PVOID resultArray = NULL;
+    PPH_STRING nameFilter = NULL;
+    ULONG sessionFilter = 0;
+    BOOLEAN hasSessionFilter = FALSE;
+    ULONG durationSeconds = MCP_MONITOR_DEFAULT_DURATION_SECONDS;
+    MCP_PROCESS_LIST currentSnapshot;
+    MCP_PROCESS_LIST previousSnapshot;
+    PMCP_PROCESS_EVENT_INFO events = NULL;
+    ULONG eventCapacity = 0;
+    ULONG eventCount = 0;
+    BOOLEAN wantCreate = FALSE;
+    BOOLEAN wantExit = FALSE;
+    BOOLEAN havePreviousSnapshot = FALSE;
+    ULONG elapsedSeconds;
+    NTSTATUS status;
+    CHAR debugMsg[512];
+    PVOID resultObject = NULL;
+    BOOLEAN success = FALSE;
+    ULONG i;
+
+    memset(&currentSnapshot, 0, sizeof(currentSnapshot));
+    memset(&previousSnapshot, 0, sizeof(previousSnapshot));
+
+    if (PluginLogHandle == INVALID_HANDLE_VALUE)
+        PluginLogInitialize();
+
+    PluginLogWrite("[HandleMonitorProcessEvents] called");
+
+    if (!Params)
+        return PluginCreateErrorResult(-32602, "Parameters required");
+
+    nameFilter = PhGetJsonValueAsString(Params, "nameFilter");
+
+    {
+        ULONGLONG sessionValue = PhGetJsonValueAsUInt64(Params, "session");
+        if (sessionValue != 0)
+        {
+            sessionFilter = (ULONG)sessionValue;
+            hasSessionFilter = TRUE;
+        }
+    }
+
+    {
+        ULONGLONG durationValue = PhGetJsonValueAsUInt64(Params, "duration");
+        if (durationValue <= MCP_MONITOR_MAX_DURATION_SECONDS)
+        {
+            durationSeconds = (ULONG)durationValue;
+        }
+        else if (durationValue > MCP_MONITOR_MAX_DURATION_SECONDS)
+        {
+            durationSeconds = MCP_MONITOR_MAX_DURATION_SECONDS;
+        }
+    }
+
+    {
+        PVOID eventTypesObj = PhGetJsonObject(Params, "eventTypes");
+        if (eventTypesObj && json_object_get_type(eventTypesObj) == json_type_array)
+        {
+            size_t eventTypeLength = json_object_array_length(eventTypesObj);
+            size_t idx;
+
+            for (idx = 0; idx < eventTypeLength; idx++)
+            {
+                PVOID value = json_object_array_get_idx(eventTypesObj, idx);
+                PCSTR typeName = json_object_get_string(value);
+
+                if (!typeName)
+                    continue;
+
+                if (_stricmp(typeName, "create") == 0)
+                    wantCreate = TRUE;
+                else if (_stricmp(typeName, "exit") == 0)
+                    wantExit = TRUE;
+            }
+        }
+
+        if (!wantCreate && !wantExit)
+        {
+            wantCreate = TRUE;
+            wantExit = TRUE;
+        }
+    }
+
+    _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+        "[HandleMonitorProcessEvents] duration=%lu seconds create=%d exit=%d sessionFilter=%d",
+        durationSeconds, wantCreate, wantExit, hasSessionFilter ? sessionFilter : 0);
+    PluginLogWrite(debugMsg);
+
+    status = PluginCaptureProcessSnapshot(&currentSnapshot);
+    if (!NT_SUCCESS(status))
+    {
+        resultObject = PluginCreateErrorResult(-32603, "Failed to enumerate processes");
+        goto Cleanup;
+    }
+
+    havePreviousSnapshot = PluginTakeCachedProcessSnapshot(&previousSnapshot);
+    if (havePreviousSnapshot)
+    {
+        if (!PluginCompareSnapshots(
+            &previousSnapshot,
+            &currentSnapshot,
+            wantCreate,
+            wantExit,
+            nameFilter,
+            hasSessionFilter,
+            sessionFilter,
+            &events,
+            &eventCapacity,
+            &eventCount))
+        {
+            resultObject = PluginCreateErrorResult(-32603, "Out of memory");
+            goto Cleanup;
+        }
+    }
+
+    PluginFreeProcessSnapshot(&previousSnapshot);
+
+    if (durationSeconds > 0)
+    {
+        for (elapsedSeconds = 0; elapsedSeconds < durationSeconds; elapsedSeconds++)
+        {
+            MCP_PROCESS_LIST nextSnapshot;
+            memset(&nextSnapshot, 0, sizeof(nextSnapshot));
+
+            Sleep(MCP_MONITOR_SLEEP_INTERVAL_MS);
+
+            status = PluginCaptureProcessSnapshot(&nextSnapshot);
+            if (!NT_SUCCESS(status))
+            {
+                resultObject = PluginCreateErrorResult(-32603, "Failed to enumerate processes");
+                PluginFreeProcessSnapshot(&nextSnapshot);
+                goto Cleanup;
+            }
+
+            if (!PluginCompareSnapshots(
+                &currentSnapshot,
+                &nextSnapshot,
+                wantCreate,
+                wantExit,
+                nameFilter,
+                hasSessionFilter,
+                sessionFilter,
+                &events,
+                &eventCapacity,
+                &eventCount))
+            {
+                PluginFreeProcessSnapshot(&nextSnapshot);
+                resultObject = PluginCreateErrorResult(-32603, "Out of memory");
+                goto Cleanup;
+            }
+
+            PluginFreeProcessSnapshot(&currentSnapshot);
+            currentSnapshot = nextSnapshot;
+        }
+    }
+
+    PluginStoreProcessSnapshotInCache(&currentSnapshot);
+
+    resultArray = PhCreateJsonArray();
+    if (!resultArray)
+    {
+        resultObject = PluginCreateErrorResult(-32603, "Out of memory");
+        goto Cleanup;
+    }
+
+    for (i = 0; i < eventCount; i++)
+    {
+        PVOID eventObject = PhCreateJsonObject();
+        PPH_STRING createTimeString;
+
+        if (!eventObject)
+            continue;
+
+        if (events[i].EventType)
+            McpAddUtf16JsonField(eventObject, "eventType", events[i].EventType);
+        else
+            PhAddJsonObject(eventObject, "eventType", "");
+
+        PhAddJsonObjectUInt64(eventObject, "processId", HandleToUlong(events[i].ProcessId));
+
+        if (events[i].ProcessName)
+            McpAddUtf16JsonField(eventObject, "processName", events[i].ProcessName);
+        else
+            PhAddJsonObject(eventObject, "processName", "");
+
+        PhAddJsonObjectUInt64(eventObject, "parentProcessId", HandleToUlong(events[i].ParentProcessId));
+
+        createTimeString = McpFormatIso8601Time(&events[i].CreateTime);
+        if (createTimeString)
+        {
+            McpAddUtf16JsonField(eventObject, "createTime", createTimeString);
+            PhDereferenceObject(createTimeString);
+        }
+        else
+        {
+            PhAddJsonObject(eventObject, "createTime", "");
+        }
+
+        PhAddJsonArrayObject(resultArray, eventObject);
+    }
+
+    success = TRUE;
+    resultObject = resultArray;
+
+Cleanup:
+    if (!success && resultArray)
+        PhFreeJsonObject(resultArray);
+
+    if (events)
+    {
+        for (i = 0; i < eventCount; i++)
+        {
+            if (events[i].EventType)
+                PhDereferenceObject(events[i].EventType);
+            if (events[i].ProcessName)
+                PhDereferenceObject(events[i].ProcessName);
+        }
+        PhFree(events);
+    }
+
+    PluginFreeProcessSnapshot(&currentSnapshot);
+    PluginFreeProcessSnapshot(&previousSnapshot);
+
+    if (nameFilter)
+        PhDereferenceObject(nameFilter);
+
+    if (success)
+    {
+        SIZE_T arrayLength = json_object_array_length(resultArray);
+        _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
+            "[HandleMonitorProcessEvents] returning array with %zu events", arrayLength);
+        PluginLogWrite(debugMsg);
+    }
+
+    return resultObject ? resultObject : PluginCreateErrorResult(-32603, "Internal error");
 }

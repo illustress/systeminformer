@@ -1202,3 +1202,21 @@ EXPORTS
     KphQueryInformationObject
     KsiEnumerateProcessHandles
     KsiQueryHashInformationFile
+
+; MCP/plugin support exports
+    PhReadVirtualMemory
+    PhGetNetworkConnections
+    PhGetJobBasicLimits
+    PhGetJobExtendedLimits
+    PhGetJobBasicUiRestrictions
+    PhEnumServices
+    PhEnumHandlesGeneric
+    PhMwpProcessProviderRegistration DATA
+    PhMwpServiceProviderRegistration DATA
+    PhMwpNetworkProviderRegistration DATA
+    PhMwpUpdateAutomatically DATA
+    PhSecondaryProviderThread DATA
+    PhEnableNetworkProviderResolve DATA
+    PhEnableNetworkBoundConnections DATA
+    PhNetworkProviderFlagsMask DATA
+    PhNetworkProviderUpdate

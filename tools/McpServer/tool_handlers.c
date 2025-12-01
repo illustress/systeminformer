@@ -1375,6 +1375,8 @@ static NTSTATUS McpToolMonitorProcessEvents(
     ULONG sessionFilter = 0;
     PPH_STRING* eventTypes = NULL;
     ULONG eventTypeCount = 0;
+    // Default to 60 seconds for monitoring duration if not specified
+    // This enables polling behavior by default. Set to 0 for immediate snapshot only.
     ULONG durationSeconds = 60;
     MCP_PROCESS_EVENT_LIST eventList;
     PVOID resultObject = NULL;
@@ -1427,17 +1429,28 @@ static NTSTATUS McpToolMonitorProcessEvents(
         }
     }
 
+    // Step 2: Parse duration parameter (optional)
+    // - If not provided: defaults to 60 seconds (enables polling)
+    // - If set to 0: immediate snapshot only (no polling)
+    // - If set to 1-3600: polling for specified duration in seconds
     durationObj = PhGetJsonObject(RequestParams, "duration");
     if (durationObj)
     {
         ULONG parsedDuration = (ULONG)PhGetJsonUInt64Object(durationObj);
-        if (parsedDuration > 0 && parsedDuration <= 3600)
+        if (parsedDuration == 0)
         {
+            // Explicit 0 means immediate snapshot only
+            durationSeconds = 0;
+        }
+        else if (parsedDuration > 0 && parsedDuration <= 3600)
+        {
+            // Valid polling duration (1-3600 seconds)
             durationSeconds = parsedDuration;
         }
+        // If parsedDuration > 3600, keep default of 60 (could also return error, but keeping default for compatibility)
     }
 
-    // Step 2: Monitor process events
+    // Step 3: Monitor process events
     status = McpMonitorProcessEvents(nameFilter, sessionFilter, sessionFilterObj != NULL, eventTypes, eventTypeCount, durationSeconds, &eventList);
     
     // Cleanup event types
