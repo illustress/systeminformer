@@ -755,5 +755,20 @@ VOID McpFreeApcList(
     _Inout_ PMCP_APC_LIST ApcList
     );
 
+// Include category API headers
+#include "tools/process_api.h"
+#include "tools/thread_api.h"
+#include "tools/module_api.h"
+#include "tools/memory_api.h"
+#include "tools/handle_api.h"
+#include "tools/network_api.h"
+#include "tools/job_api.h"
+#include "tools/service_api.h"
+#include "tools/window_api.h"
+#include "tools/control_api.h"
+#include "tools/security_api.h"
+#include "tools/performance_api.h"
+#include "tools/apc_api.h"
+
 #endif
 
