@@ -6,6 +6,6 @@
 
 add_subdirectory(thirdparty)
 add_subdirectory(peview)
-add_subdirectory(McpServer)
-add_subdirectory(McpServerSimple)
+# Legacy MCP server binaries (McpServer, McpServerSimple) are no longer built.
+# SystemInformerMcp is the replacement entrypoint used by Cursor and other MCP clients.
 add_subdirectory(SystemInformerMcp)

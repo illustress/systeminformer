@@ -321,6 +321,7 @@ EXPORTS
 ; phconfig
     PhIsExecutingInWow64
     PhSystemBasicInformation DATA
+    WindowsVersion DATA
 
 ; phbasesup
     PhAddElementAvlTree
@@ -611,12 +612,15 @@ EXPORTS
     PhGetSectionFileName
     PhGetTokenGroups
     PhGetTokenIntegrityLevel
+    PhGetTokenIntegrityLevelEx
     PhGetTokenIntegrityLevelRID
     PhGetTokenOwner
     PhGetTokenPrimaryGroup
     PhGetTokenPrivileges
     PhGetTokenUser
+    PhGetTokenAppContainerSid
     PhImpersonateToken
+    PhPrivilegeCheck
     PhIsDebuggerPresent
     PhIsFirmwareSupported
     PhListenNamedPipe
@@ -661,6 +665,8 @@ EXPORTS
     PhSetTokenPrivilege2
     PhSetTokenSessionId
     PhSetValueKey
+    PhSuspendProcess
+    PhResumeProcess
     PhTerminateProcess
     PhTraceControl
     PhTransceiveNamedPipe
@@ -748,6 +754,7 @@ EXPORTS
     PhGetSystemParametersInfo
     PhGetSystemRoot
     PhGetTaskbarDpi
+    PhGetTemporaryDirectory
     PhGetTemporaryDirectoryRandomAlphaFileName
     PhGetUserLocaleInfoBool
     PhGetWin32Message
@@ -995,6 +1002,13 @@ EXPORTS
     PhLoadMappedImageEx
     PhLoadMappedImageHeaderPageSize
     PhUnloadMappedImage
+    PhGetMappedImageExportsEx
+    PhGetMappedImageExports
+    PhGetMappedImageExportEntry
+    PhGetMappedImageExportFunction
+    PhGetMappedImageImports
+    PhGetMappedImageImportDll
+    PhGetMappedImageImportEntry
 
 ; provider
     PhBoostProvider
@@ -1068,6 +1082,7 @@ EXPORTS
     PhGetServiceStateString
     PhGetServiceTypeInteger
     PhGetServiceTypeString
+    PhGetServiceDelayedAutoStart
     PhGetThreadServiceTag
     PhOpenService
     PhOpenServiceKey
@@ -1130,6 +1145,7 @@ EXPORTS
     PhGetJsonValueAsInt64
     PhGetJsonValueAsString
     PhGetJsonValueAsUInt64
+    PhGetJsonObjectString
 
 ; xml
     PhCreateXmlNode
@@ -1200,6 +1216,9 @@ EXPORTS
     KphOpenDeviceDriver
     KphQueryInformationDriver
     KphQueryInformationObject
+    KphCommsIsConnected
+    KphOpenProcessJob
+    KphCaptureStackBackTraceThread
     KsiEnumerateProcessHandles
     KsiQueryHashInformationFile
 
