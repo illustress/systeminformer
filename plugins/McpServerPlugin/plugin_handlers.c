@@ -7,6 +7,9 @@
 #include <phdk.h>
 #include <phnet.h>
 #include <json.h>
+#include <kphuser.h>
+#include <mapimg.h>
+#include <symprv.h>
 
 // Forward declarations for network connection enumeration (System Informer SDK)
 // Using forward declarations to avoid conflict with PH_NETWORK_ITEM in phapppub.h
@@ -28,6 +31,11 @@ BOOLEAN PhGetNetworkConnections(
     _Out_ PPH_NETWORK_CONNECTION *Connections,
     _Out_ PULONG NumberOfConnections
     );
+
+BOOLEAN PhPrivilegeCheck(
+    _In_ HANDLE TokenHandle,
+    _In_ ULONG Privilege
+    );
 #include <hndlinfo.h>
 #include <timezoneapi.h>
 #include <errno.h>
@@ -35,21 +43,6 @@ BOOLEAN PhGetNetworkConnections(
 #include "plugin_handlers.h"
 
 // Type definitions for handlers (matching tools/McpServer/mcp_process_api.h)
-typedef struct _MCP_PROCESS_EVENT_INFO
-{
-    PPH_STRING EventType; // "create" or "exit"
-    HANDLE ProcessId;
-    PPH_STRING ProcessName;
-    HANDLE ParentProcessId;
-    LARGE_INTEGER CreateTime;
-} MCP_PROCESS_EVENT_INFO, *PMCP_PROCESS_EVENT_INFO;
-
-typedef struct _MCP_PROCESS_LIST
-{
-    PMCP_PROCESS_INFO Processes;
-    ULONG Count;
-} MCP_PROCESS_LIST, *PMCP_PROCESS_LIST;
-
 typedef struct _MCP_PROCESS_INFO
 {
     HANDLE ProcessId;
@@ -83,6 +76,21 @@ typedef struct _MCP_PROCESS_INFO
     PPH_STRING* Environment;
     ULONG EnvironmentCount;
 } MCP_PROCESS_INFO, *PMCP_PROCESS_INFO;
+
+typedef struct _MCP_PROCESS_EVENT_INFO
+{
+    PPH_STRING EventType; // "create" or "exit"
+    HANDLE ProcessId;
+    PPH_STRING ProcessName;
+    HANDLE ParentProcessId;
+    LARGE_INTEGER CreateTime;
+} MCP_PROCESS_EVENT_INFO, *PMCP_PROCESS_EVENT_INFO;
+
+typedef struct _MCP_PROCESS_LIST
+{
+    PMCP_PROCESS_INFO Processes;
+    ULONG Count;
+} MCP_PROCESS_LIST, *PMCP_PROCESS_LIST;
 
 typedef struct _MCP_PROCESS_EVENT_LIST
 {
@@ -1127,6 +1135,147 @@ typedef struct _MCP_ENUM_MODULE_CONTEXT {
     ULONG* Capacity;
 } MCP_ENUM_MODULE_CONTEXT, *PMCP_ENUM_MODULE_CONTEXT;
 
+_Function_class_(PH_ENUM_GENERIC_MODULES_CALLBACK)
+static BOOLEAN NTAPI McpEnumGenericModuleCallback(
+    _In_ PPH_MODULE_INFO Module,
+    _In_opt_ PVOID Context
+    );
+
+// Memory usage information structures (for query_memory_usage)
+typedef struct _MCP_MEMORY_REGION_USAGE_INFO
+{
+    PVOID BaseAddress;
+    ULONGLONG Size;
+    ULONG Type;
+    ULONG Protection;
+} MCP_MEMORY_REGION_USAGE_INFO, *PMCP_MEMORY_REGION_USAGE_INFO;
+
+typedef struct _MCP_MEMORY_USAGE_INFO
+{
+    ULONGLONG WorkingSetSize;
+    ULONGLONG PeakWorkingSetSize;
+    ULONGLONG PrivatePages; // count
+    ULONGLONG ShareablePages; // count
+    ULONGLONG SharedPages; // count
+    ULONGLONG PrivatePagesSize; // bytes
+    ULONGLONG ShareablePagesSize; // bytes
+    ULONGLONG SharedPagesSize; // bytes
+    ULONGLONG PrivateCommitUsage;
+    ULONGLONG SharedCommitUsage;
+    PMCP_MEMORY_REGION_USAGE_INFO TopRegions; // NULL if not requested
+    ULONG TopRegionCount;
+} MCP_MEMORY_USAGE_INFO, *PMCP_MEMORY_USAGE_INFO;
+
+// Helper: enumerate modules for a process using System Informer SDK only
+static NTSTATUS PluginListModulesForProcess(
+    _In_ HANDLE ProcessId,
+    _Out_ PMCP_MODULE_INFO* Modules,
+    _Out_ PULONG ModuleCount
+    )
+{
+    HANDLE processHandle = NULL;
+    ULONG localModuleCount = 0;
+    ULONG moduleCapacity = 16;
+    PMCP_MODULE_INFO localModules = NULL;
+    NTSTATUS status;
+
+    if (!Modules || !ModuleCount)
+        return STATUS_INVALID_PARAMETER;
+
+    *Modules = NULL;
+    *ModuleCount = 0;
+
+    // Step 1: Open process with required access rights.
+    status = PhOpenProcess(
+        &processHandle,
+        PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
+        ProcessId
+        );
+
+    if (!NT_SUCCESS(status))
+    {
+        // Try with limited information access via System Informer SDK wrapper.
+        status = PhOpenProcess(
+            &processHandle,
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
+            ProcessId
+            );
+    }
+
+    if (!NT_SUCCESS(status))
+        return status;
+
+    // Step 2: Allocate initial module array.
+    localModules = PhAllocate(moduleCapacity * sizeof(MCP_MODULE_INFO));
+    if (!localModules)
+    {
+        NtClose(processHandle);
+        return STATUS_NO_MEMORY;
+    }
+
+    // Step 3: Enumerate modules using PhEnumGenericModules (no raw Win32 calls).
+    {
+        MCP_ENUM_MODULE_CONTEXT enumContext;
+        enumContext.Modules = localModules;
+        enumContext.Count = &localModuleCount;
+        enumContext.Capacity = &moduleCapacity;
+
+        status = PhEnumGenericModules(
+            ProcessId,
+            processHandle,
+            0, // Flags: 0 = modules only, no mapped files
+            McpEnumGenericModuleCallback,
+            &enumContext
+            );
+
+        // Update modules pointer in case callback reallocated the buffer.
+        localModules = enumContext.Modules;
+    }
+
+    NtClose(processHandle);
+
+    if (!NT_SUCCESS(status))
+    {
+        ULONG index;
+
+        for (index = 0; index < localModuleCount; index++)
+        {
+            if (localModules[index].FileName)
+                PhDereferenceObject(localModules[index].FileName);
+            if (localModules[index].BaseName)
+                PhDereferenceObject(localModules[index].BaseName);
+        }
+
+        PhFree(localModules);
+        return status;
+    }
+
+    *Modules = localModules;
+    *ModuleCount = localModuleCount;
+    return STATUS_SUCCESS;
+}
+
+static VOID PluginFreeModuleArray(
+    _In_reads_opt_(ModuleCount) PMCP_MODULE_INFO Modules,
+    _In_ ULONG ModuleCount
+    )
+{
+    ULONG index;
+
+    if (!Modules)
+        return;
+
+    for (index = 0; index < ModuleCount; index++)
+    {
+        if (Modules[index].FileName)
+            PhDereferenceObject(Modules[index].FileName);
+        if (Modules[index].BaseName)
+            PhDereferenceObject(Modules[index].BaseName);
+    }
+
+    PhFree(Modules);
+}
+
 typedef struct _MCP_MEMORY_FILTER {
     PULONG ProtectionFlags;
     ULONG ProtectionCount;
@@ -2153,11 +2302,9 @@ PVOID HandleGetProcessModules(
     )
 {
     PVOID resultArray = NULL;
-    HANDLE processHandle = NULL;
     HANDLE targetProcessId = NULL;
     NTSTATUS status;
     ULONG moduleCount = 0;
-    ULONG moduleCapacity = 16;
     PMCP_MODULE_INFO modules = NULL;
     ULONG i;
     CHAR debugMsg[512];
@@ -2189,71 +2336,18 @@ PVOID HandleGetProcessModules(
 
     __try
     {
-        // Step 2: Open process with required access rights
-        status = PhOpenProcess(
-            &processHandle,
-            PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
-            targetProcessId
+        // Step 2: Enumerate modules using System Informer SDK helper.
+        status = PluginListModulesForProcess(
+            targetProcessId,
+            &modules,
+            &moduleCount
             );
-
-        if (!NT_SUCCESS(status))
-        {
-            status = PhOpenProcess(
-                &processHandle,
-                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
-                targetProcessId
-                );
-        }
-
-        if (!NT_SUCCESS(status))
-        {
-            _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE, "[HandleGetProcessModules] failed to open process, status=0x%08X", (ULONG)status);
-            PluginLogWrite(debugMsg);
-            return resultArray; // Return empty array
-        }
-
-        // Step 3: Allocate initial module array
-        modules = PhAllocate(moduleCapacity * sizeof(MCP_MODULE_INFO));
-        if (!modules)
-        {
-            NtClose(processHandle);
-            return resultArray;
-        }
-
-        // Step 4: Enumerate modules using PhEnumGenericModules (exported from plugin SDK)
-        {
-            MCP_ENUM_MODULE_CONTEXT context;
-            context.Modules = modules;
-            context.Count = &moduleCount;
-            context.Capacity = &moduleCapacity;
-
-            status = PhEnumGenericModules(
-                targetProcessId,
-                processHandle,
-                0, // Flags: 0 = modules only, no mapped files
-                McpEnumGenericModuleCallback,
-                &context
-                );
-
-            // Update modules pointer in case callback reallocated the buffer
-            modules = context.Modules;
-        }
-
-        NtClose(processHandle);
 
         if (!NT_SUCCESS(status))
         {
             _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE, "[HandleGetProcessModules] enumeration failed, status=0x%08X", (ULONG)status);
             PluginLogWrite(debugMsg);
-            // Free any modules we allocated
-            for (i = 0; i < moduleCount; i++)
-            {
-                if (modules[i].FileName)
-                    PhDereferenceObject(modules[i].FileName);
-                if (modules[i].BaseName)
-                    PhDereferenceObject(modules[i].BaseName);
-            }
-            PhFree(modules);
+            PluginFreeModuleArray(modules, moduleCount);
             return resultArray;
         }
 
@@ -2336,15 +2430,8 @@ PVOID HandleGetProcessModules(
             }
         }
 
-        // Step 6: Free module strings
-        for (i = 0; i < moduleCount; i++)
-        {
-            if (modules[i].FileName)
-                PhDereferenceObject(modules[i].FileName);
-            if (modules[i].BaseName)
-                PhDereferenceObject(modules[i].BaseName);
-        }
-        PhFree(modules);
+        // Step 6: Free module array
+        PluginFreeModuleArray(modules, moduleCount);
     }
     __except(EXCEPTION_EXECUTE_HANDLER)
     {
@@ -2357,19 +2444,8 @@ PVOID HandleGetProcessModules(
             PhFreeJsonObject(resultArray);
             resultArray = PhCreateJsonArray();
         }
-        if (processHandle)
-            NtClose(processHandle);
         if (modules)
-        {
-            for (i = 0; i < moduleCount; i++)
-            {
-                if (modules[i].FileName)
-                    PhDereferenceObject(modules[i].FileName);
-                if (modules[i].BaseName)
-                    PhDereferenceObject(modules[i].BaseName);
-            }
-            PhFree(modules);
-        }
+            PluginFreeModuleArray(modules, moduleCount);
     }
 
     SIZE_T arrayLength = json_object_array_length(resultArray);
@@ -4012,11 +4088,13 @@ PVOID HandleCaptureMinidump(
     dumpTypeString = PhGetJsonValueAsString(Params, "dumpType");
     if (dumpTypeString)
     {
-        if (PhEqualStringZ(dumpTypeString, L"mini", TRUE))
+        PWSTR dumpTypeBuffer = PhGetString(dumpTypeString);
+
+        if (PhEqualStringZ(dumpTypeBuffer, L"mini", TRUE))
             dumpType = 0;
-        else if (PhEqualStringZ(dumpTypeString, L"normal", TRUE))
+        else if (PhEqualStringZ(dumpTypeBuffer, L"normal", TRUE))
             dumpType = 1;
-        else if (PhEqualStringZ(dumpTypeString, L"full", TRUE))
+        else if (PhEqualStringZ(dumpTypeBuffer, L"full", TRUE))
             dumpType = 2;
         else
         {
@@ -4372,10 +4450,23 @@ PVOID HandleListServicesByProcess(
                                     SIZE_T depLen = wcslen(depPtr);
                                     if (depLen > 0)
                                     {
-                                        PVOID depStringJson = (PVOID)json_object_new_string(PhGetString(PhCreateString(depPtr)));
-                                        if (depStringJson)
+                                        PPH_STRING depString = PhCreateString(depPtr);
+                                        if (depString)
                                         {
-                                            PhAddJsonArrayObject(dependenciesArray, depStringJson);
+                                            PPH_BYTES utf8Bytes = PhConvertUtf16ToUtf8Ex(depString->Buffer, depString->Length);
+                                            if (utf8Bytes)
+                                            {
+                                                PVOID depStringJson = json_object_new_string_len(
+                                                    (PCSTR)utf8Bytes->Buffer,
+                                                    utf8Bytes->Length
+                                                    );
+                                                if (depStringJson)
+                                                {
+                                                    PhAddJsonArrayObject(dependenciesArray, depStringJson);
+                                                }
+                                                PhDereferenceObject(utf8Bytes);
+                                            }
+                                            PhDereferenceObject(depString);
                                         }
                                     }
                                     depPtr += depLen + 1;
@@ -4458,10 +4549,25 @@ PVOID HandleSearchModules(
     }
 
     moduleName = PhGetJsonValueAsString(Params, "moduleName");
-    if (!moduleName)
-        return PluginCreateErrorResult(-32602, "moduleName parameter required");
-
     moduleHash = PhGetJsonValueAsString(Params, "moduleHash");
+
+    if (!moduleName && !moduleHash)
+    {
+        if (moduleName)
+            PhDereferenceObject(moduleName);
+        if (moduleHash)
+            PhDereferenceObject(moduleHash);
+        return PluginCreateErrorResult(-32602, "At least one of moduleName or moduleHash must be provided");
+    }
+
+    // Hash-based searching is not yet implemented (no raw Windows API fallback).
+    if (moduleHash)
+    {
+        if (moduleName)
+            PhDereferenceObject(moduleName);
+        PhDereferenceObject(moduleHash);
+        return PluginCreateErrorResult(-32603, "Module hash search is not implemented");
+    }
 
     _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
         "[HandleSearchModules] moduleName=%ws, processIdFilter=%lu",
@@ -4507,151 +4613,96 @@ PVOID HandleSearchModules(
                 PhDereferenceObject(processItems[i]);
         }
         PhFree(processItems);
-        PhDereferenceObject(moduleName);
-        if (moduleHash)
-            PhDereferenceObject(moduleHash);
+        if (moduleName)
+            PhDereferenceObject(moduleName);
         return PluginCreateErrorResult(-32603, "Out of memory");
     }
 
-    // Step 4: Search each process for matching modules.
+    // Step 4: Search each process for matching modules using System Informer SDK helpers.
     for (i = 0; i < numberOfProcessItems; i++)
     {
         PPH_PROCESS_ITEM processItem = processItems[i];
-        HANDLE processHandle = NULL;
-        PH_MEMORY_ITEM_LIST moduleList;
-        PLIST_ENTRY listEntry;
+        PMCP_MODULE_INFO modules = NULL;
+        ULONG moduleCount = 0;
+        ULONG moduleIndex;
 
         if (!processItem)
             continue;
 
-        // Open process handle for module file name queries.
-        status = PhOpenProcess(
-            &processHandle,
-            PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
-            processItem->ProcessId
-            );
-
-        if (!NT_SUCCESS(status))
-        {
-            status = PhOpenProcess(
-                &processHandle,
-                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
-                processItem->ProcessId
-                );
-        }
-
-        // Get modules for this process using System Informer SDK.
-        memset(&moduleList, 0, sizeof(moduleList));
-        status = PhQueryMemoryItemList(
+        status = PluginListModulesForProcess(
             processItem->ProcessId,
-            PH_QUERY_MEMORY_MODULE_TYPE,
-            &moduleList
+            &modules,
+            &moduleCount
             );
 
-        if (!NT_SUCCESS(status))
-        {
-            if (processHandle)
-                NtClose(processHandle);
+        if (!NT_SUCCESS(status) || !modules)
             continue;
-        }
 
-        // Search modules for matches.
-        listEntry = moduleList.ListHead.Flink;
-        while (listEntry != &moduleList.ListHead)
+        for (moduleIndex = 0; moduleIndex < moduleCount; moduleIndex++)
         {
-            PPH_MEMORY_ITEM memoryItem = CONTAINING_RECORD(listEntry, PH_MEMORY_ITEM, ListEntry);
+            PMCP_MODULE_INFO moduleInfo = &modules[moduleIndex];
             BOOLEAN nameMatches = FALSE;
-            PPH_STRING fileName = NULL;
-            PPH_STRING baseName = NULL;
 
-            // Get module file name.
-            if (memoryItem->Type == MEMORY_ITEM_TYPE_MODULE && processHandle)
+            // Check name match (prefix or substring, case-insensitive) against base and full name.
+            if (moduleInfo->BaseName)
             {
-                status = PhGetProcessMappedFileName(processHandle, memoryItem->BaseAddress, &fileName);
-                if (NT_SUCCESS(status) && fileName)
-                {
-                    baseName = PhGetFileName(fileName);
-                }
-            }
-
-            // Check name match (prefix or exact).
-            if (baseName)
-            {
-                if (PhFindStringInStringRef(&baseName->sr, &moduleName->sr, TRUE) != SIZE_MAX)
+                if (PhFindStringInStringRef(&moduleInfo->BaseName->sr, &moduleName->sr, TRUE) != SIZE_MAX)
                     nameMatches = TRUE;
             }
-            if (!nameMatches && fileName)
+            if (!nameMatches && moduleInfo->FileName)
             {
-                if (PhFindStringInStringRef(&fileName->sr, &moduleName->sr, TRUE) != SIZE_MAX)
+                if (PhFindStringInStringRef(&moduleInfo->FileName->sr, &moduleName->sr, TRUE) != SIZE_MAX)
                     nameMatches = TRUE;
             }
 
-            if (nameMatches)
-            {
-                // Hash matching is not yet implemented - skip if hash is provided
-                if (moduleHash)
-                {
-                    if (fileName)
-                        PhDereferenceObject(fileName);
-                    if (baseName)
-                        PhDereferenceObject(baseName);
-                    listEntry = listEntry->Flink;
-                    continue;
-                }
+            if (!nameMatches)
+                continue;
 
-                // Add match.
+            // Add match.
+            {
+                PVOID matchObject = PhCreateJsonObject();
+                if (matchObject)
                 {
-                    PVOID matchObject = PhCreateJsonObject();
-                    if (matchObject)
+                    PPH_STRING baseAddressString = NULL;
+
+                    PhAddJsonObjectUInt64(matchObject, "processId", HandleToUlong(processItem->ProcessId));
+                    if (processItem->ProcessName)
                     {
-                        PhAddJsonObjectUInt64(matchObject, "processId", HandleToUlong(processItem->ProcessId));
-                        if (processItem->ProcessName)
-                        {
-                            McpAddUtf16JsonField(matchObject, "processName", processItem->ProcessName);
-                        }
-                        else
-                        {
-                            PhAddJsonObject(matchObject, "processName", "");
-                        }
-
-                        if (fileName)
-                        {
-                            McpAddUtf16JsonField(matchObject, "fileName", fileName);
-                        }
-                        else
-                        {
-                            PhAddJsonObject(matchObject, "fileName", "");
-                        }
-
-                        {
-                            PPH_STRING baseAddressString = McpFormatPointer(memoryItem->BaseAddress);
-                            if (baseAddressString)
-                            {
-                                McpAddUtf16JsonField(matchObject, "baseAddress", baseAddressString);
-                                PhDereferenceObject(baseAddressString);
-                            }
-                            else
-                            {
-                                PhAddJsonObject(matchObject, "baseAddress", "");
-                            }
-                        }
-
-                        PhAddJsonObjectUInt64(matchObject, "size", memoryItem->RegionSize);
-
-                        PhAddJsonArrayObject(resultArray, matchObject);
+                        McpAddUtf16JsonField(matchObject, "processName", processItem->ProcessName);
                     }
+                    else
+                    {
+                        PhAddJsonObject(matchObject, "processName", "");
+                    }
+
+                    if (moduleInfo->FileName)
+                    {
+                        McpAddUtf16JsonField(matchObject, "fileName", moduleInfo->FileName);
+                    }
+                    else
+                    {
+                        PhAddJsonObject(matchObject, "fileName", "");
+                    }
+
+                    baseAddressString = McpFormatPointer(moduleInfo->BaseAddress);
+                    if (baseAddressString)
+                    {
+                        McpAddUtf16JsonField(matchObject, "baseAddress", baseAddressString);
+                        PhDereferenceObject(baseAddressString);
+                    }
+                    else
+                    {
+                        PhAddJsonObject(matchObject, "baseAddress", "");
+                    }
+
+                    PhAddJsonObjectUInt64(matchObject, "size", moduleInfo->Size);
+
+                    PhAddJsonArrayObject(resultArray, matchObject);
                 }
             }
-
-            if (fileName)
-                PhDereferenceObject(fileName);
-            if (baseName)
-                PhDereferenceObject(baseName);
-
-            listEntry = listEntry->Flink;
         }
 
-        PhFreeMemoryItemList(&moduleList);
+        PluginFreeModuleArray(modules, moduleCount);
     }
 
     // Cleanup
@@ -4661,9 +4712,8 @@ PVOID HandleSearchModules(
             PhDereferenceObject(processItems[i]);
     }
     PhFree(processItems);
-    PhDereferenceObject(moduleName);
-    if (moduleHash)
-        PhDereferenceObject(moduleHash);
+    if (moduleName)
+        PhDereferenceObject(moduleName);
 
     {
         SIZE_T arrayLength = json_object_array_length(resultArray);
@@ -4723,6 +4773,25 @@ PVOID HandleListProcessModulesBySignature(
         return PluginCreateErrorResult(-32602, "At least one of moduleHash, companyName, or moduleName must be provided");
     }
 
+    // Enforce SDK-only behavior: hash and company-name based matching are not yet implemented.
+    if (moduleHash)
+    {
+        PhDereferenceObject(moduleHash);
+        if (companyName)
+            PhDereferenceObject(companyName);
+        if (moduleName)
+            PhDereferenceObject(moduleName);
+        return PluginCreateErrorResult(-32603, "Module hash search is not implemented");
+    }
+
+    if (companyName)
+    {
+        PhDereferenceObject(companyName);
+        if (moduleName)
+            PhDereferenceObject(moduleName);
+        return PluginCreateErrorResult(-32603, "Company name search is not implemented");
+    }
+
     _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
         "[HandleListProcessModulesBySignature] processIdFilter=%lu",
         HandleToUlong(processIdFilter));
@@ -4734,10 +4803,6 @@ PVOID HandleListProcessModulesBySignature(
         PPH_PROCESS_ITEM processItem = PhReferenceProcessItem(processIdFilter);
         if (!processItem)
         {
-            if (moduleHash)
-                PhDereferenceObject(moduleHash);
-            if (companyName)
-                PhDereferenceObject(companyName);
             if (moduleName)
                 PhDereferenceObject(moduleName);
             return PluginCreateErrorResult(-32603, "Process not found");
@@ -4747,10 +4812,6 @@ PVOID HandleListProcessModulesBySignature(
         if (!processItems)
         {
             PhDereferenceObject(processItem);
-            if (moduleHash)
-                PhDereferenceObject(moduleHash);
-            if (companyName)
-                PhDereferenceObject(companyName);
             if (moduleName)
                 PhDereferenceObject(moduleName);
             return PluginCreateErrorResult(-32603, "Out of memory");
@@ -4773,166 +4834,103 @@ PVOID HandleListProcessModulesBySignature(
                 PhDereferenceObject(processItems[i]);
         }
         PhFree(processItems);
-        if (moduleHash)
-            PhDereferenceObject(moduleHash);
-        if (companyName)
-            PhDereferenceObject(companyName);
         if (moduleName)
             PhDereferenceObject(moduleName);
         return PluginCreateErrorResult(-32603, "Out of memory");
     }
 
-    // Step 4: Search each process for matching modules.
+    // Step 4: Search each process for matching modules using System Informer SDK.
     for (i = 0; i < numberOfProcessItems; i++)
     {
         PPH_PROCESS_ITEM processItem = processItems[i];
-        HANDLE processHandle = NULL;
-        PH_MEMORY_ITEM_LIST moduleList;
-        PLIST_ENTRY listEntry;
+        PMCP_MODULE_INFO modules = NULL;
+        ULONG moduleCount = 0;
+        ULONG moduleIndex;
 
         if (!processItem)
             continue;
 
-        // Open process handle for module file name queries.
-        status = PhOpenProcess(
-            &processHandle,
-            PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
-            processItem->ProcessId
-            );
-
-        if (!NT_SUCCESS(status))
-        {
-            status = PhOpenProcess(
-                &processHandle,
-                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
-                processItem->ProcessId
-                );
-        }
-
-        // Get modules for this process using System Informer SDK.
-        memset(&moduleList, 0, sizeof(moduleList));
-        status = PhQueryMemoryItemList(
+        status = PluginListModulesForProcess(
             processItem->ProcessId,
-            PH_QUERY_MEMORY_MODULE_TYPE,
-            &moduleList
+            &modules,
+            &moduleCount
             );
 
-        if (!NT_SUCCESS(status))
-        {
-            if (processHandle)
-                NtClose(processHandle);
+        if (!NT_SUCCESS(status) || !modules)
             continue;
-        }
 
-        // Search modules for matches.
-        listEntry = moduleList.ListHead.Flink;
-        while (listEntry != &moduleList.ListHead)
+        for (moduleIndex = 0; moduleIndex < moduleCount; moduleIndex++)
         {
-            PPH_MEMORY_ITEM memoryItem = CONTAINING_RECORD(listEntry, PH_MEMORY_ITEM, ListEntry);
+            PMCP_MODULE_INFO moduleInfo = &modules[moduleIndex];
             BOOLEAN matches = TRUE;
-            PPH_STRING fileName = NULL;
-            PPH_STRING baseName = NULL;
 
-            // Get module file name.
-            if (memoryItem->Type == MEMORY_ITEM_TYPE_MODULE && processHandle)
-            {
-                status = PhGetProcessMappedFileName(processHandle, memoryItem->BaseAddress, &fileName);
-                if (NT_SUCCESS(status) && fileName)
-                {
-                    baseName = PhGetFileName(fileName);
-                }
-            }
-
-            // Check module name match.
             if (moduleName && matches)
             {
                 BOOLEAN nameMatches = FALSE;
-                if (baseName)
+
+                if (moduleInfo->BaseName)
                 {
-                    if (PhFindStringInStringRef(&baseName->sr, &moduleName->sr, TRUE) != SIZE_MAX)
+                    if (PhFindStringInStringRef(&moduleInfo->BaseName->sr, &moduleName->sr, TRUE) != SIZE_MAX)
                         nameMatches = TRUE;
                 }
-                if (!nameMatches && fileName)
+                if (!nameMatches && moduleInfo->FileName)
                 {
-                    if (PhFindStringInStringRef(&fileName->sr, &moduleName->sr, TRUE) != SIZE_MAX)
+                    if (PhFindStringInStringRef(&moduleInfo->FileName->sr, &moduleName->sr, TRUE) != SIZE_MAX)
                         nameMatches = TRUE;
                 }
+
                 if (!nameMatches)
                     matches = FALSE;
             }
 
-            // Check company name match (requires reading file version info - simplified for now).
-            // Note: Full company name matching would require PhGetFileVersionInfo which is more complex.
-            if (companyName && matches && fileName)
-            {
-                // For now, skip company name matching as it requires file version info parsing
-                // This can be enhanced later if needed
-                matches = FALSE; // Skip for now
-            }
+            if (!matches)
+                continue;
 
-            // Hash matching is not yet implemented.
-            if (moduleHash && matches)
+            // Add match.
             {
-                matches = FALSE; // Skip if hash is provided
-            }
-
-            if (matches)
-            {
-                // Add match.
+                PVOID matchObject = PhCreateJsonObject();
+                if (matchObject)
                 {
-                    PVOID matchObject = PhCreateJsonObject();
-                    if (matchObject)
+                    PPH_STRING baseAddressString = NULL;
+
+                    PhAddJsonObjectUInt64(matchObject, "processId", HandleToUlong(processItem->ProcessId));
+                    if (processItem->ProcessName)
                     {
-                        PhAddJsonObjectUInt64(matchObject, "processId", HandleToUlong(processItem->ProcessId));
-                        if (processItem->ProcessName)
-                        {
-                            McpAddUtf16JsonField(matchObject, "processName", processItem->ProcessName);
-                        }
-                        else
-                        {
-                            PhAddJsonObject(matchObject, "processName", "");
-                        }
-
-                        if (fileName)
-                        {
-                            McpAddUtf16JsonField(matchObject, "fileName", fileName);
-                        }
-                        else
-                        {
-                            PhAddJsonObject(matchObject, "fileName", "");
-                        }
-
-                        {
-                            PPH_STRING baseAddressString = McpFormatPointer(memoryItem->BaseAddress);
-                            if (baseAddressString)
-                            {
-                                McpAddUtf16JsonField(matchObject, "baseAddress", baseAddressString);
-                                PhDereferenceObject(baseAddressString);
-                            }
-                            else
-                            {
-                                PhAddJsonObject(matchObject, "baseAddress", "");
-                            }
-                        }
-
-                        PhAddJsonObjectUInt64(matchObject, "size", memoryItem->RegionSize);
-
-                        PhAddJsonArrayObject(resultArray, matchObject);
+                        McpAddUtf16JsonField(matchObject, "processName", processItem->ProcessName);
                     }
+                    else
+                    {
+                        PhAddJsonObject(matchObject, "processName", "");
+                    }
+
+                    if (moduleInfo->FileName)
+                    {
+                        McpAddUtf16JsonField(matchObject, "fileName", moduleInfo->FileName);
+                    }
+                    else
+                    {
+                        PhAddJsonObject(matchObject, "fileName", "");
+                    }
+
+                    baseAddressString = McpFormatPointer(moduleInfo->BaseAddress);
+                    if (baseAddressString)
+                    {
+                        McpAddUtf16JsonField(matchObject, "baseAddress", baseAddressString);
+                        PhDereferenceObject(baseAddressString);
+                    }
+                    else
+                    {
+                        PhAddJsonObject(matchObject, "baseAddress", "");
+                    }
+
+                    PhAddJsonObjectUInt64(matchObject, "size", moduleInfo->Size);
+
+                    PhAddJsonArrayObject(resultArray, matchObject);
                 }
             }
-
-            if (fileName)
-                PhDereferenceObject(fileName);
-            if (baseName)
-                PhDereferenceObject(baseName);
-
-            listEntry = listEntry->Flink;
         }
 
-        PhFreeMemoryItemList(&moduleList);
-        if (processHandle)
-            NtClose(processHandle);
+        PluginFreeModuleArray(modules, moduleCount);
     }
 
     // Cleanup
@@ -4942,10 +4940,6 @@ PVOID HandleListProcessModulesBySignature(
             PhDereferenceObject(processItems[i]);
     }
     PhFree(processItems);
-    if (moduleHash)
-        PhDereferenceObject(moduleHash);
-    if (companyName)
-        PhDereferenceObject(companyName);
     if (moduleName)
         PhDereferenceObject(moduleName);
 
@@ -5020,53 +5014,45 @@ PVOID HandleQueryModuleExports(
 
     // Step 3: Find module by name to get baseAddress.
     {
-        PH_MEMORY_ITEM_LIST moduleList;
-        PLIST_ENTRY listEntry;
+        PMCP_MODULE_INFO modules = NULL;
+        ULONG moduleCount = 0;
+        ULONG moduleIndex;
         BOOLEAN found = FALSE;
 
-        memset(&moduleList, 0, sizeof(moduleList));
-        status = PhQueryMemoryItemList(
+        status = PluginListModulesForProcess(
             targetProcessId,
-            PH_QUERY_MEMORY_MODULE_TYPE,
-            &moduleList
+            &modules,
+            &moduleCount
             );
 
-        if (NT_SUCCESS(status))
+        if (!NT_SUCCESS(status) || !modules)
         {
-            listEntry = moduleList.ListHead.Flink;
-            while (listEntry != &moduleList.ListHead)
-            {
-                PPH_MEMORY_ITEM memoryItem = CONTAINING_RECORD(listEntry, PH_MEMORY_ITEM, ListEntry);
-                PPH_STRING fileName = NULL;
-                PPH_STRING baseName = NULL;
+            NtClose(processHandle);
+            PhDereferenceObject(moduleName);
+            return PluginCreateErrorResult(-32603, "Failed to enumerate modules");
+        }
 
-                if (memoryItem->Type == MEMORY_ITEM_TYPE_MODULE)
+        for (moduleIndex = 0; moduleIndex < moduleCount; moduleIndex++)
+        {
+            PMCP_MODULE_INFO moduleInfo = &modules[moduleIndex];
+
+            if (moduleInfo->BaseName &&
+                PhEqualStringRef(&moduleInfo->BaseName->sr, &moduleName->sr, TRUE))
+            {
+                baseAddress = moduleInfo->BaseAddress;
+
+                if (moduleInfo->FileName)
                 {
-                    fileName = PhGetProcessMappedFileName(processHandle, memoryItem->BaseAddress);
-                    if (fileName)
-                    {
-                        baseName = PhGetFileName(fileName);
-                        if (baseName && PhEqualStringRef(&baseName->sr, &moduleName->sr, TRUE))
-                        {
-                            baseAddress = memoryItem->BaseAddress;
-                            PhReferenceObject(fileName);
-                            resolvedModulePath = fileName;
-                            found = TRUE;
-                        }
-                        PhDereferenceObject(baseName);
-                    }
-                    if (fileName && !found)
-                        PhDereferenceObject(fileName);
+                    PhReferenceObject(moduleInfo->FileName);
+                    resolvedModulePath = moduleInfo->FileName;
                 }
 
-                if (found)
-                    break;
-
-                listEntry = listEntry->Flink;
+                found = TRUE;
+                break;
             }
         }
 
-        PhFreeMemoryItemList(&moduleList);
+        PluginFreeModuleArray(modules, moduleCount);
 
         if (!found)
         {
@@ -5298,52 +5284,43 @@ PVOID HandleQueryModuleImports(
 
     // Step 3: Find module by name to get path.
     {
-        PH_MEMORY_ITEM_LIST moduleList;
-        PLIST_ENTRY listEntry;
+        PMCP_MODULE_INFO modules = NULL;
+        ULONG moduleCount = 0;
+        ULONG moduleIndex;
         BOOLEAN found = FALSE;
 
-        memset(&moduleList, 0, sizeof(moduleList));
-        status = PhQueryMemoryItemList(
+        status = PluginListModulesForProcess(
             targetProcessId,
-            PH_QUERY_MEMORY_MODULE_TYPE,
-            &moduleList
+            &modules,
+            &moduleCount
             );
 
-        if (NT_SUCCESS(status))
+        if (!NT_SUCCESS(status) || !modules)
         {
-            listEntry = moduleList.ListHead.Flink;
-            while (listEntry != &moduleList.ListHead)
-            {
-                PPH_MEMORY_ITEM memoryItem = CONTAINING_RECORD(listEntry, PH_MEMORY_ITEM, ListEntry);
-                PPH_STRING fileName = NULL;
-                PPH_STRING baseName = NULL;
+            NtClose(processHandle);
+            PhDereferenceObject(moduleName);
+            return PluginCreateErrorResult(-32603, "Failed to enumerate modules");
+        }
 
-                if (memoryItem->Type == MEMORY_ITEM_TYPE_MODULE)
+        for (moduleIndex = 0; moduleIndex < moduleCount; moduleIndex++)
+        {
+            PMCP_MODULE_INFO moduleInfo = &modules[moduleIndex];
+
+            if (moduleInfo->BaseName &&
+                PhEqualStringRef(&moduleInfo->BaseName->sr, &moduleName->sr, TRUE))
+            {
+                if (moduleInfo->FileName)
                 {
-                    fileName = PhGetProcessMappedFileName(processHandle, memoryItem->BaseAddress);
-                    if (fileName)
-                    {
-                        baseName = PhGetFileName(fileName);
-                        if (baseName && PhEqualStringRef(&baseName->sr, &moduleName->sr, TRUE))
-                        {
-                            PhReferenceObject(fileName);
-                            resolvedModulePath = fileName;
-                            found = TRUE;
-                        }
-                        PhDereferenceObject(baseName);
-                    }
-                    if (fileName && !found)
-                        PhDereferenceObject(fileName);
+                    PhReferenceObject(moduleInfo->FileName);
+                    resolvedModulePath = moduleInfo->FileName;
                 }
 
-                if (found)
-                    break;
-
-                listEntry = listEntry->Flink;
+                found = TRUE;
+                break;
             }
         }
 
-        PhFreeMemoryItemList(&moduleList);
+        PluginFreeModuleArray(modules, moduleCount);
 
         if (!found)
         {
@@ -6223,7 +6200,7 @@ PVOID HandleDumpTokenInfo(
     status = PhGetTokenIntegrityLevelEx(tokenHandle, &integrityLevel, &integrityString);
     if (NT_SUCCESS(status))
     {
-        PhAddJsonObjectUInt64(resultObject, "integrityLevel", integrityLevel);
+        PhAddJsonObjectUInt64(resultObject, "integrityLevel", (ULONGLONG)integrityLevel.Level);
         if (integrityString)
         {
             PPH_STRING integrityStringObj = PhCreateStringEx(integrityString->Buffer, integrityString->Length);
@@ -6749,7 +6726,7 @@ PVOID HandleQueryMemoryUsage(
                 }
             }
 
-            PhFreeMemoryItemList(&memoryItemList);
+            PhDeleteMemoryItemList(&memoryItemList);
         }
 
         if (regionArray)

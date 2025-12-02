@@ -26,5 +26,6 @@ si_add_plugin(McpServerPlugin ${ALL_FILES})
 
 target_link_libraries(McpServerPlugin PRIVATE
     thirdparty
+    user32
     advapi32
 )
