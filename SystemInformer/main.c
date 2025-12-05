@@ -51,9 +51,13 @@ INT WINAPI wWinMain(
     )
 {
     LONG result;
+    BOOLEAN embeddedInstance = FALSE;
 #ifdef DEBUG
     PHP_BASE_THREAD_DBG dbg;
 #endif
+
+    if (Instance != GetModuleHandle(NULL))
+        embeddedInstance = TRUE;
 
     if (!NT_SUCCESS(PhInitializePhLib(L"System Informer")))
         return 1;
@@ -102,6 +106,9 @@ INT WINAPI wWinMain(
     PhInitializeAppSystem();
     PhInitializeCallbacks();
     PhEmInitialization();
+
+    if (embeddedInstance)
+        return 0;
 
     if (PhStartupParameters.ShowOptions)
     {

@@ -18,6 +18,7 @@ set(SOURCES
     "tool_handlers.c"
     "mcp_process_api.c"
     "json_serializer.c"
+    "delayload_helper.c"
 )
 source_group("Source Files" FILES ${SOURCES})
 
@@ -68,6 +69,20 @@ foreach(SCHEMA ${SCHEMAS})
     )
 endforeach()
 
+# Ensure SystemInformer is built before McpServer
+add_dependencies(McpServer SystemInformer)
+
+# Copy SystemInformer.exe to output directory since McpServer links against it
+# SystemInformer is built as an executable with exports enabled, so it needs to be available
+# Note: This must run AFTER SystemInformer is built, so we use POST_BUILD
+add_custom_command(TARGET McpServer POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:SystemInformer>"
+        "$<TARGET_FILE_DIR:McpServer>/SystemInformer.exe"
+    COMMENT "Copying SystemInformer.exe to output directory"
+    DEPENDS SystemInformer
+)
+
 # Override subsystem to CONSOLE (si_add_executable sets it to WINDOWS)
 # Remove the WINDOWS subsystem and add CONSOLE
 get_target_property(current_link_options McpServer LINK_OPTIONS)
@@ -82,12 +97,14 @@ target_include_directories(McpServer PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${SI_ROOT}/SystemInformer/sdk/include"
     "${SI_ROOT}/SystemInformer/include"
+    "${SI_ROOT}/kphlib/include"
 )
 
 target_link_libraries(McpServer PRIVATE
     phnt
     phlib
     SystemInformer
+    delayimp
     ntdll
     winhttp
     user32
@@ -97,5 +114,11 @@ target_link_libraries(McpServer PRIVATE
     oleaut32
     secur32
     comdlg32
+)
+
+# Use delay-loading for SystemInformer.exe to avoid loading it at process startup
+# This prevents STATUS_DLL_NOT_FOUND errors when SystemInformer.exe dependencies aren't available
+target_link_options(McpServer PRIVATE
+    /DELAYLOAD:SystemInformer.exe
 )
 

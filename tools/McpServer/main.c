@@ -14,37 +14,70 @@
 #include <json.h>
 #include <provider.h>
 #include <procprv.h>
+#include <excpt.h>
 
 #include "mcp_server.h"
 #include "tool_handlers.h"
 
 #define MCP_PROVIDER_INTERVAL_MS 1000
 
-static PH_PROVIDER_THREAD McpProviderThread;
-static PH_PROVIDER_REGISTRATION McpProcessProviderRegistration;
-static BOOLEAN McpProviderRegistered = FALSE;
-BOOLEAN McpProviderThreadStarted = FALSE;
+BOOLEAN McpProviderThreadStarted = TRUE;
+
+static LONG McpLogExceptionFilter(
+    _In_opt_ PEXCEPTION_POINTERS ExceptionPointers
+    )
+{
+    if (ExceptionPointers && ExceptionPointers->ExceptionRecord)
+    {
+        PVOID exceptionAddress = ExceptionPointers->ExceptionRecord->ExceptionAddress;
+        MCP_DEBUG_PRINTF(
+            "provider: exception 0x%08X at %p during PhProcessProviderInitialization",
+            ExceptionPointers->ExceptionRecord->ExceptionCode,
+            exceptionAddress
+            );
+
+        PVOID stack[16] = { 0 };
+        USHORT captured = RtlCaptureStackBackTrace(0, ARRAYSIZE(stack), stack, NULL);
+        for (USHORT i = 0; i < captured; i++)
+        {
+            MCP_DEBUG_PRINTF("provider: stack[%hu] = %p", i, stack[i]);
+        }
+
+        if (NtCurrentPeb() && NtCurrentPeb()->Ldr)
+        {
+            PLIST_ENTRY moduleList = &NtCurrentPeb()->Ldr->InMemoryOrderModuleList;
+            for (PLIST_ENTRY entry = moduleList->Flink; entry != moduleList; entry = entry->Flink)
+            {
+                PLDR_DATA_TABLE_ENTRY ldrEntry = CONTAINING_RECORD(entry, LDR_DATA_TABLE_ENTRY, InMemoryOrderLinks);
+                PVOID base = ldrEntry->DllBase;
+                ULONG size = ldrEntry->SizeOfImage;
+                if (exceptionAddress >= base && exceptionAddress < (PBYTE)base + size)
+                {
+                    ULONG_PTR offset = (ULONG_PTR)exceptionAddress - (ULONG_PTR)base;
+                    MCP_DEBUG_PRINTF(
+                        "provider: exception module %wZ base %p offset 0x%Ix",
+                        &ldrEntry->BaseDllName,
+                        base,
+                        offset
+                        );
+                    break;
+                }
+            }
+        }
+    }
+    else
+    {
+        MCP_DEBUG_PRINTF("provider: exception during PhProcessProviderInitialization (no context)");
+    }
+
+    return EXCEPTION_EXECUTE_HANDLER;
+}
 
 static NTSTATUS McpInitializeProcessProvider(
     VOID
     )
 {
-    // Initialize process provider globals.
-    if (!PhProcessProviderInitialization())
-        return STATUS_UNSUCCESSFUL;
-
-    PhInitializeProviderThread(&McpProviderThread, MCP_PROVIDER_INTERVAL_MS);
-
-    PhRegisterProvider(&McpProviderThread, PhProcessProviderUpdate, NULL, &McpProcessProviderRegistration);
-    McpProviderRegistered = TRUE;
-    PhSetEnabledProvider(&McpProcessProviderRegistration, TRUE);
-
-    // Prime process snapshot before serving requests.
-    PhProcessProviderUpdate(NULL);
-
-    PhStartProviderThread(&McpProviderThread);
-    McpProviderThreadStarted = TRUE;
-
+    MCP_DEBUG_PRINTF("provider: initialization handled by embedded System Informer core");
     return STATUS_SUCCESS;
 }
 
@@ -52,19 +85,7 @@ static VOID McpShutdownProcessProvider(
     VOID
     )
 {
-    if (McpProviderThreadStarted)
-    {
-        PhStopProviderThread(&McpProviderThread);
-        McpProviderThreadStarted = FALSE;
-    }
-
-    if (McpProviderRegistered)
-    {
-        PhUnregisterProvider(&McpProcessProviderRegistration);
-        McpProviderRegistered = FALSE;
-    }
-
-    PhDeleteProviderThread(&McpProviderThread);
+    MCP_DEBUG_PRINTF("provider: shutdown skipped (owned by System Informer core)");
 }
 
 INT main(
@@ -73,21 +94,41 @@ INT main(
     )
 {
     NTSTATUS status;
+    PPH_STRING appDir = NULL;
+
+    McpInitializeDebugLogging();
+    MCP_DEBUG_PRINTF("main: start");
+    MCP_DEBUG_PRINTF("main: image base %p", NtCurrentPeb()->ImageBaseAddress);
+
+    // Set DLL directory to application directory so SystemInformer.exe can be found
+    // This is needed for delay-loading SystemInformer.exe
+    appDir = PhGetApplicationDirectory();
+    if (appDir)
+    {
+        SetDllDirectory(PhGetString(appDir));
+        MCP_DEBUG_PRINTF("main: set DLL directory to %wZ", appDir);
+        PhDereferenceObject(appDir);
+    }
 
     // Initialize phlib
     if (!NT_SUCCESS(status = PhInitializePhLib(L"System Informer MCP Server")))
         return 1;
+    MCP_DEBUG_PRINTF("main: phlib initialized");
 
     // Initialize process provider support so SDK wrappers can resolve processes.
     status = McpInitializeProcessProvider();
     if (!NT_SUCCESS(status))
         goto CleanupExit;
+    MCP_DEBUG_PRINTF("main: process provider initialized");
 
     // Run MCP server on stdio
+    MCP_DEBUG_PRINTF("main: entering server loop");
     status = McpServerRun();
+    MCP_DEBUG_PRINTF("main: server loop exited (0x%08X)", (ULONG)status);
 
 CleanupExit:
     McpShutdownProcessProvider();
+    McpShutdownDebugLogging();
     // PhDeletePhLib() doesn't exist - cleanup is automatic
 
     return NT_SUCCESS(status) ? 0 : 1;

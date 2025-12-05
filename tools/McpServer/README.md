@@ -140,6 +140,16 @@ See the [Available Tools](#available-tools) section below for detailed informati
 **Test the Server Manually**:
 You can test the server manually using PowerShell (see the [Testing](#testing) section in `docs/mcp-process.md` for examples).
 
+### Verbose Logging
+
+The server now records structured traces (timestamp, process ID, thread ID, and message) to `mcp_server.log` next to the executable by default. These logs make it easier to diagnose handshake issues (for example, stalled `ListOfferings` requests).
+
+- Set `MCP_SERVER_LOG=0` (or `false`, `off`, `no`) to disable logging entirely.
+- Set `MCP_SERVER_LOG=1` (or `true`, `on`) to explicitly enable logging when the default was overridden elsewhere.
+- Set `MCP_SERVER_LOG_PATH=C:\temp\si-mcp.log` (or any absolute path) to redirect the trace file.
+
+Changes take effect the next time `McpServer.exe` starts. The server also mirrors each entry to the Windows debugger output stream for live monitoring.
+
 ### Alternative: Using Cursor's Settings UI
 
 Some versions of Cursor may have a UI for MCP configuration:
