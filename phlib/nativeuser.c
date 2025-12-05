@@ -110,11 +110,20 @@ NTSTATUS PhConsoleSetForeground(
     consoleInfo.ProcessHandle = ProcessHandle;
     consoleInfo.Foreground = !!Foreground;
 
+#ifdef _MSC_VER
+    typedef NTSTATUS (NTAPI *PCONSOLE_CONTROL)(_In_ ULONG, _Inout_ PVOID, _In_ ULONG);
+    status = ((PCONSOLE_CONTROL)ConsoleControl_Import())(
+        ConsoleSetForeground,
+        &consoleInfo,
+        sizeof(CONSOLESETFOREGROUND)
+        );
+#else
     status = ConsoleControl_Import()(
         ConsoleSetForeground,
         &consoleInfo,
         sizeof(CONSOLESETFOREGROUND)
         );
+#endif
 
     return status;
 }
@@ -132,11 +141,20 @@ NTSTATUS PhConsoleNotifyWindow(
     consoleProcessInfo.Flags = CPI_NEWPROCESSWINDOW;
     consoleProcessInfo.ProcessID = HandleToUlong(ProcessID);
 
+#ifdef _MSC_VER
+    typedef NTSTATUS (NTAPI *PCONSOLE_CONTROL)(_In_ ULONG, _Inout_ PVOID, _In_ ULONG);
+    status = ((PCONSOLE_CONTROL)ConsoleControl_Import())(
+        ConsoleNotifyConsoleApplication,
+        &consoleProcessInfo,
+        sizeof(CONSOLE_PROCESS_INFO)
+        );
+#else
     status = ConsoleControl_Import()(
         ConsoleNotifyConsoleApplication,
         &consoleProcessInfo,
         sizeof(CONSOLE_PROCESS_INFO)
         );
+#endif
 
     return status;
 }
@@ -157,11 +175,20 @@ NTSTATUS PhConsoleSetWindow(
     consoleInfo.ThreadId = HandleToUlong(ThreadId);
     consoleInfo.WindowHandle = WindowHandle;
 
+#ifdef _MSC_VER
+    typedef NTSTATUS (NTAPI *PCONSOLE_CONTROL)(_In_ ULONG, _Inout_ PVOID, _In_ ULONG);
+    status = ((PCONSOLE_CONTROL)ConsoleControl_Import())(
+        ConsoleSetWindowOwner,
+        &consoleInfo,
+        sizeof(CONSOLEWINDOWOWNER)
+        );
+#else
     status = ConsoleControl_Import()(
         ConsoleSetWindowOwner,
         &consoleInfo,
         sizeof(CONSOLEWINDOWOWNER)
         );
+#endif
 
     return status;
 }
@@ -182,11 +209,20 @@ NTSTATUS PhConsoleEndTask(
     consoleInfo.ConsoleEventCode = CTRL_C_EVENT;
     consoleInfo.ConsoleFlags = 0;
 
+#ifdef _MSC_VER
+    typedef NTSTATUS (NTAPI *PCONSOLE_CONTROL)(_In_ ULONG, _Inout_ PVOID, _In_ ULONG);
+    status = ((PCONSOLE_CONTROL)ConsoleControl_Import())(
+        ConsoleEndTask,
+        &consoleInfo,
+        sizeof(CONSOLEENDTASK)
+        );
+#else
     status = ConsoleControl_Import()(
         ConsoleEndTask,
         &consoleInfo,
         sizeof(CONSOLEENDTASK)
         );
+#endif
 
     return status;
 }

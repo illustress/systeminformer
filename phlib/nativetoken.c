@@ -887,11 +887,16 @@ NTSTATUS PhGetTokenNamedObjectPath(
 
     RtlInitEmptyUnicodeString(&objectPath, NULL, 0);
 
+#ifdef _MSC_VER
+    typedef NTSTATUS (NTAPI *PRTL_GET_TOKEN_NAMED_OBJECT_PATH)(_In_ HANDLE, _In_opt_ PSID, _Inout_ PUNICODE_STRING);
+    status = ((PRTL_GET_TOKEN_NAMED_OBJECT_PATH)RtlGetTokenNamedObjectPath_Import())(TokenHandle, Sid, &objectPath);
+#else
     status = RtlGetTokenNamedObjectPath_Import()(
         TokenHandle,
         Sid,
         &objectPath
         );
+#endif
 
     if (NT_SUCCESS(status))
     {
@@ -917,12 +922,17 @@ NTSTATUS PhGetAppContainerNamedObjectPath(
 
     RtlInitEmptyUnicodeString(&objectPath, NULL, 0);
 
+#ifdef _MSC_VER
+    typedef NTSTATUS (NTAPI *PRTL_GET_APP_CONTAINER_NAMED_OBJECT_PATH)(_In_ HANDLE, _In_opt_ PSID, _In_ BOOLEAN, _Inout_ PUNICODE_STRING);
+    status = ((PRTL_GET_APP_CONTAINER_NAMED_OBJECT_PATH)RtlGetAppContainerNamedObjectPath_Import())(TokenHandle, AppContainerSid, RelativePath ? TRUE : FALSE, &objectPath);
+#else
     status = RtlGetAppContainerNamedObjectPath_Import()(
         TokenHandle,
         AppContainerSid,
         RelativePath,
         &objectPath
         );
+#endif
 
     if (NT_SUCCESS(status))
     {

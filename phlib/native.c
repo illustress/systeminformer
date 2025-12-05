@@ -1099,6 +1099,16 @@ NTSTATUS PhpQueryTransactionManagerVariableSize(
 
     while (TRUE)
     {
+#ifdef _MSC_VER
+        typedef NTSTATUS (NTAPI *PNT_QUERY_INFORMATION_TRANSACTION_MANAGER)(_In_ HANDLE, _In_ TRANSACTIONMANAGER_INFORMATION_CLASS, _Out_opt_ PVOID, _In_ ULONG, _Out_opt_ PULONG);
+        status = ((PNT_QUERY_INFORMATION_TRANSACTION_MANAGER)NtQueryInformationTransactionManager_Import())(
+            TransactionManagerHandle,
+            TransactionManagerInformationClass,
+            buffer,
+            bufferSize,
+            NULL
+            );
+#else
         status = NtQueryInformationTransactionManager_Import()(
             TransactionManagerHandle,
             TransactionManagerInformationClass,
@@ -1106,6 +1116,7 @@ NTSTATUS PhpQueryTransactionManagerVariableSize(
             bufferSize,
             NULL
             );
+#endif
 
         if (status == STATUS_BUFFER_OVERFLOW)
         {
@@ -1144,6 +1155,16 @@ NTSTATUS PhGetTransactionManagerBasicInformation(
 
     if (NtQueryInformationTransactionManager_Import())
     {
+#ifdef _MSC_VER
+        typedef NTSTATUS (NTAPI *PNT_QUERY_INFORMATION_TRANSACTION_MANAGER)(_In_ HANDLE, _In_ TRANSACTIONMANAGER_INFORMATION_CLASS, _Out_opt_ PVOID, _In_ ULONG, _Out_opt_ PULONG);
+        return ((PNT_QUERY_INFORMATION_TRANSACTION_MANAGER)NtQueryInformationTransactionManager_Import())(
+            TransactionManagerHandle,
+            TransactionManagerBasicInformation,
+            BasicInformation,
+            sizeof(TRANSACTIONMANAGER_BASIC_INFORMATION),
+            NULL
+            );
+#else
         return NtQueryInformationTransactionManager_Import()(
             TransactionManagerHandle,
             TransactionManagerBasicInformation,
@@ -1151,6 +1172,7 @@ NTSTATUS PhGetTransactionManagerBasicInformation(
             sizeof(TRANSACTIONMANAGER_BASIC_INFORMATION),
             NULL
             );
+#endif
     }
     else
     {
@@ -1209,6 +1231,16 @@ NTSTATUS PhpQueryTransactionVariableSize(
 
     while (TRUE)
     {
+#ifdef _MSC_VER
+        typedef NTSTATUS (NTAPI *PNT_QUERY_INFORMATION_TRANSACTION)(_In_ HANDLE, _In_ TRANSACTION_INFORMATION_CLASS, _Out_opt_ PVOID, _In_ ULONG, _Out_opt_ PULONG);
+        status = ((PNT_QUERY_INFORMATION_TRANSACTION)NtQueryInformationTransaction_Import())(
+            TransactionHandle,
+            TransactionInformationClass,
+            buffer,
+            bufferSize,
+            NULL
+            );
+#else
         status = NtQueryInformationTransaction_Import()(
             TransactionHandle,
             TransactionInformationClass,
@@ -1216,6 +1248,7 @@ NTSTATUS PhpQueryTransactionVariableSize(
             bufferSize,
             NULL
             );
+#endif
 
         if (status == STATUS_BUFFER_OVERFLOW)
         {
@@ -1254,6 +1287,16 @@ NTSTATUS PhGetTransactionBasicInformation(
 
     if (NtQueryInformationTransaction_Import())
     {
+#ifdef _MSC_VER
+        typedef NTSTATUS (NTAPI *PNT_QUERY_INFORMATION_TRANSACTION)(_In_ HANDLE, _In_ TRANSACTION_INFORMATION_CLASS, _Out_opt_ PVOID, _In_ ULONG, _Out_opt_ PULONG);
+        return ((PNT_QUERY_INFORMATION_TRANSACTION)NtQueryInformationTransaction_Import())(
+            TransactionHandle,
+            TransactionBasicInformation,
+            BasicInformation,
+            sizeof(TRANSACTION_BASIC_INFORMATION),
+            NULL
+            );
+#else
         return NtQueryInformationTransaction_Import()(
             TransactionHandle,
             TransactionBasicInformation,
@@ -1261,6 +1304,7 @@ NTSTATUS PhGetTransactionBasicInformation(
             sizeof(TRANSACTION_BASIC_INFORMATION),
             NULL
             );
+#endif
     }
     else
     {
@@ -1327,6 +1371,16 @@ NTSTATUS PhpQueryResourceManagerVariableSize(
 
     while (TRUE)
     {
+#ifdef _MSC_VER
+        typedef NTSTATUS (NTAPI *PNT_QUERY_INFORMATION_RESOURCE_MANAGER)(_In_ HANDLE, _In_ RESOURCEMANAGER_INFORMATION_CLASS, _Out_opt_ PVOID, _In_ ULONG, _Out_opt_ PULONG);
+        status = ((PNT_QUERY_INFORMATION_RESOURCE_MANAGER)NtQueryInformationResourceManager_Import())(
+            ResourceManagerHandle,
+            ResourceManagerInformationClass,
+            buffer,
+            bufferSize,
+            NULL
+            );
+#else
         status = NtQueryInformationResourceManager_Import()(
             ResourceManagerHandle,
             ResourceManagerInformationClass,
@@ -1334,6 +1388,7 @@ NTSTATUS PhpQueryResourceManagerVariableSize(
             bufferSize,
             NULL
             );
+#endif
 
         if (status == STATUS_BUFFER_OVERFLOW)
         {
@@ -1415,6 +1470,16 @@ NTSTATUS PhGetEnlistmentBasicInformation(
 
     if (NtQueryInformationEnlistment_Import())
     {
+#ifdef _MSC_VER
+        typedef NTSTATUS (NTAPI *PNT_QUERY_INFORMATION_ENLISTMENT)(_In_ HANDLE, _In_ ENLISTMENT_INFORMATION_CLASS, _Out_opt_ PVOID, _In_ ULONG, _Out_opt_ PULONG);
+        return ((PNT_QUERY_INFORMATION_ENLISTMENT)NtQueryInformationEnlistment_Import())(
+            EnlistmentHandle,
+            EnlistmentBasicInformation,
+            BasicInformation,
+            sizeof(ENLISTMENT_BASIC_INFORMATION),
+            NULL
+            );
+#else
         return NtQueryInformationEnlistment_Import()(
             EnlistmentHandle,
             EnlistmentBasicInformation,
@@ -1422,6 +1487,7 @@ NTSTATUS PhGetEnlistmentBasicInformation(
             sizeof(ENLISTMENT_BASIC_INFORMATION),
             NULL
             );
+#endif
     }
     else
     {
@@ -4615,12 +4681,22 @@ NTSTATUS PhDosLongPathNameToNtPathNameWithStatus(
         RtlDosLongPathNameToNtPathName_U_WithStatus_Import()
         )
     {
+#ifdef _MSC_VER
+        typedef NTSTATUS (NTAPI *PRTL_DOS_LONG_PATH_NAME_TO_NT_PATH_NAME_U_WITH_STATUS)(_In_ PCWSTR, _Out_ PUNICODE_STRING, _Out_opt_ PWSTR *, _Out_opt_ PRTL_RELATIVE_NAME_U);
+        status = ((PRTL_DOS_LONG_PATH_NAME_TO_NT_PATH_NAME_U_WITH_STATUS)RtlDosLongPathNameToNtPathName_U_WithStatus_Import())(
+            DosFileName,
+            NtFileName,
+            FilePart,
+            RelativeName
+            );
+#else
         status = RtlDosLongPathNameToNtPathName_U_WithStatus_Import()(
             DosFileName,
             NtFileName,
             FilePart,
             RelativeName
             );
+#endif
     }
     else
     {
@@ -6457,6 +6533,21 @@ NTSTATUS PhCopyFileChunkDirectIoWin32(
             blockSize = (ULONG)numberOfBytes;
         blockSize = ALIGN_UP_BY(blockSize, alignSize);
 
+#ifdef _MSC_VER
+        typedef NTSTATUS (NTAPI *PNT_COPY_FILE_CHUNK)(_In_ HANDLE, _In_ HANDLE, _In_opt_ HANDLE, _Out_ PIO_STATUS_BLOCK, _In_ ULONG, _In_ PLARGE_INTEGER, _In_ PLARGE_INTEGER, _In_opt_ PULONG, _In_opt_ PULONG, _In_ ULONG);
+        status = ((PNT_COPY_FILE_CHUNK)NtCopyFileChunk_Import())(
+            sourceHandle,
+            destinationHandle,
+            NULL,
+            &ioStatusBlock,
+            blockSize,
+            &sourceOffset,
+            &destinationOffset,
+            NULL,
+            NULL,
+            0
+            );
+#else
         status = NtCopyFileChunk_Import()(
             sourceHandle,
             destinationHandle,
@@ -6469,6 +6560,7 @@ NTSTATUS PhCopyFileChunkDirectIoWin32(
             NULL,
             0
             );
+#endif
 
         if (!NT_SUCCESS(status))
             break;
@@ -6577,6 +6669,21 @@ NTSTATUS PhCopyFileChunkWin32(
             if (blockSize > numberOfBytes)
                 blockSize = (ULONG)numberOfBytes;
 
+#ifdef _MSC_VER
+            typedef NTSTATUS (NTAPI *PNT_COPY_FILE_CHUNK)(_In_ HANDLE, _In_ HANDLE, _In_opt_ HANDLE, _Out_ PIO_STATUS_BLOCK, _In_ ULONG, _In_ PLARGE_INTEGER, _In_ PLARGE_INTEGER, _In_opt_ PULONG, _In_opt_ PULONG, _In_ ULONG);
+            status = ((PNT_COPY_FILE_CHUNK)NtCopyFileChunk_Import())(
+                sourceHandle,
+                destinationHandle,
+                NULL,
+                &ioStatusBlock,
+                blockSize,
+                &sourceOffset,
+                &destinationOffset,
+                NULL,
+                NULL,
+                0
+                );
+#else
             status = NtCopyFileChunk_Import()(
                 sourceHandle,
                 destinationHandle,
@@ -6589,6 +6696,7 @@ NTSTATUS PhCopyFileChunkWin32(
                 NULL,
                 0
                 );
+#endif
 
             if (!NT_SUCCESS(status))
                 break;
@@ -6600,6 +6708,21 @@ NTSTATUS PhCopyFileChunkWin32(
     }
     else
     {
+#ifdef _MSC_VER
+        typedef NTSTATUS (NTAPI *PNT_COPY_FILE_CHUNK)(_In_ HANDLE, _In_ HANDLE, _In_opt_ HANDLE, _Out_ PIO_STATUS_BLOCK, _In_ ULONG, _In_ PLARGE_INTEGER, _In_ PLARGE_INTEGER, _In_opt_ PULONG, _In_opt_ PULONG, _In_ ULONG);
+        status = ((PNT_COPY_FILE_CHUNK)NtCopyFileChunk_Import())(
+            sourceHandle,
+            destinationHandle,
+            NULL,
+            &ioStatusBlock,
+            (ULONG)fileSize.QuadPart,
+            &sourceOffset,
+            &destinationOffset,
+            NULL,
+            NULL,
+            0
+            );
+#else
         status = NtCopyFileChunk_Import()(
             sourceHandle,
             destinationHandle,
@@ -6612,6 +6735,7 @@ NTSTATUS PhCopyFileChunkWin32(
             NULL,
             0
             );
+#endif
     }
 
     if (NT_SUCCESS(status))
@@ -7526,6 +7650,16 @@ NTSTATUS PhFreezeProcess(
         NULL
         );
 
+#ifdef _MSC_VER
+    typedef NTSTATUS (NTAPI *PNT_CREATE_PROCESS_STATE_CHANGE)(_Out_ PHANDLE, _In_ ULONG, _In_opt_ POBJECT_ATTRIBUTES, _In_opt_ HANDLE, _In_ SIZE_T);
+    status = ((PNT_CREATE_PROCESS_STATE_CHANGE)NtCreateProcessStateChange_Import())(
+        &processStateChangeHandle,
+        STATECHANGE_SET_ATTRIBUTES,
+        &objectAttributes,
+        ProcessHandle,
+        0
+        );
+#else
     status = NtCreateProcessStateChange_Import()(
         &processStateChangeHandle,
         STATECHANGE_SET_ATTRIBUTES,
@@ -7533,10 +7667,21 @@ NTSTATUS PhFreezeProcess(
         ProcessHandle,
         0
         );
+#endif
 
     if (!NT_SUCCESS(status))
         return status;
 
+#ifdef _MSC_VER
+    typedef NTSTATUS (NTAPI *PNT_CHANGE_PROCESS_STATE)(_In_ HANDLE, _In_ HANDLE, _In_ PROCESS_STATE_CHANGE_TYPE, _In_opt_ PVOID, _In_opt_ SIZE_T);
+    status = ((PNT_CHANGE_PROCESS_STATE)NtChangeProcessState_Import())(
+        processStateChangeHandle,
+        ProcessHandle,
+        ProcessStateChangeSuspend,
+        NULL,
+        0
+        );
+#else
     status = NtChangeProcessState_Import()(
         processStateChangeHandle,
         ProcessHandle,
@@ -7545,6 +7690,7 @@ NTSTATUS PhFreezeProcess(
         0,
         0
         );
+#endif
 
     if (NT_SUCCESS(status))
     {
@@ -7599,6 +7745,16 @@ NTSTATUS PhThawProcess(
         return STATUS_PROCEDURE_NOT_FOUND;
     }
 
+#ifdef _MSC_VER
+    typedef NTSTATUS (NTAPI *PNT_CHANGE_PROCESS_STATE)(_In_ HANDLE, _In_ HANDLE, _In_ PROCESS_STATE_CHANGE_TYPE, _In_opt_ PVOID, _In_opt_ SIZE_T);
+    status = ((PNT_CHANGE_PROCESS_STATE)NtChangeProcessState_Import())(
+        ProcessStateChangeHandle,
+        ProcessHandle,
+        ProcessStateChangeResume,
+        NULL,
+        0
+        );
+#else
     status = NtChangeProcessState_Import()(
         ProcessStateChangeHandle,
         ProcessHandle,
@@ -7607,6 +7763,7 @@ NTSTATUS PhThawProcess(
         0,
         0
         );
+#endif
 
     return status;
 }
@@ -7660,6 +7817,16 @@ NTSTATUS PhFreezeThread(
         NULL
         );
 
+#ifdef _MSC_VER
+    typedef NTSTATUS (NTAPI *PNT_CREATE_THREAD_STATE_CHANGE)(_Out_ PHANDLE, _In_ ULONG, _In_opt_ POBJECT_ATTRIBUTES, _In_opt_ HANDLE, _In_ SIZE_T);
+    status = ((PNT_CREATE_THREAD_STATE_CHANGE)NtCreateThreadStateChange_Import())(
+        &threadStateChangeHandle,
+        STATECHANGE_SET_ATTRIBUTES,
+        &objectAttributes,
+        ThreadHandle,
+        0
+        );
+#else
     status = NtCreateThreadStateChange_Import()(
         &threadStateChangeHandle,
         STATECHANGE_SET_ATTRIBUTES,
@@ -7667,10 +7834,21 @@ NTSTATUS PhFreezeThread(
         ThreadHandle,
         0
         );
+#endif
 
     if (!NT_SUCCESS(status))
         return status;
 
+#ifdef _MSC_VER
+    typedef NTSTATUS (NTAPI *PNT_CHANGE_THREAD_STATE)(_In_ HANDLE, _In_ HANDLE, _In_ THREAD_STATE_CHANGE_TYPE, _In_opt_ PVOID, _In_opt_ SIZE_T);
+    status = ((PNT_CHANGE_THREAD_STATE)NtChangeThreadState_Import())(
+        threadStateChangeHandle,
+        ThreadHandle,
+        ThreadStateChangeSuspend,
+        NULL,
+        0
+        );
+#else
     status = NtChangeThreadState_Import()(
         threadStateChangeHandle,
         ThreadHandle,
@@ -7679,6 +7857,7 @@ NTSTATUS PhFreezeThread(
         0,
         0
         );
+#endif
 
     if (NT_SUCCESS(status))
     {
@@ -7733,6 +7912,16 @@ NTSTATUS PhThawThread(
         return STATUS_PROCEDURE_NOT_FOUND;
     }
 
+#ifdef _MSC_VER
+    typedef NTSTATUS (NTAPI *PNT_CHANGE_THREAD_STATE)(_In_ HANDLE, _In_ HANDLE, _In_ THREAD_STATE_CHANGE_TYPE, _In_opt_ PVOID, _In_opt_ SIZE_T);
+    status = ((PNT_CHANGE_THREAD_STATE)NtChangeThreadState_Import())(
+        ThreadStateChangeHandle,
+        ThreadHandle,
+        ThreadStateChangeResume,
+        NULL,
+        0
+        );
+#else
     status = NtChangeThreadState_Import()(
         ThreadStateChangeHandle,
         ThreadHandle,
@@ -7741,6 +7930,7 @@ NTSTATUS PhThawThread(
         0,
         0
         );
+#endif
 
     return status;
 }
@@ -8566,6 +8756,17 @@ NTSTATUS PhpSetInformationVirtualMemory(
     // but that function itself cannot be marked as a valid target until it has
     // been imported. Here we wrap the call in a routine that disables CFG.
     //
+#ifdef _MSC_VER
+    typedef NTSTATUS (NTAPI *PNT_SET_INFORMATION_VIRTUAL_MEMORY)(_In_ HANDLE, _In_ VIRTUAL_MEMORY_INFORMATION_CLASS, _In_ SIZE_T, _In_reads_(SIZE_T) PMEMORY_RANGE_ENTRY, _In_reads_bytes_(SIZE_T) PVOID, _In_ SIZE_T);
+    return ((PNT_SET_INFORMATION_VIRTUAL_MEMORY)NtSetInformationVirtualMemory_Import())(
+        ProcessHandle,
+        VmInformationClass,
+        NumberOfEntries,
+        VirtualAddresses,
+        VmInformation,
+        VmInformationLength
+        );
+#else
     return NtSetInformationVirtualMemory_Import()(
         ProcessHandle,
         VmInformationClass,
@@ -8574,6 +8775,7 @@ NTSTATUS PhpSetInformationVirtualMemory(
         VmInformation,
         VmInformationLength
         );
+#endif
 }
 
 // rev from PrefetchVirtualMemory (dmex)
@@ -9295,6 +9497,16 @@ NTSTATUS PhEnumVirtualMemoryBulk(
 
         // Allocate a large buffer and copy all entries.
 
+#ifdef _MSC_VER
+        typedef NTSTATUS (NTAPI *PNT_PSS_CAPTURE_VA_SPACE_BULK)(_In_ HANDLE, _In_opt_ PVOID, _In_ PNTPSS_MEMORY_BULK_INFORMATION, _In_ SIZE_T, _Out_opt_ PSIZE_T);
+        while ((status = ((PNT_PSS_CAPTURE_VA_SPACE_BULK)NtPssCaptureVaSpaceBulk_Import())(
+            ProcessHandle,
+            BaseAddress,
+            buffer,
+            bufferLength,
+            NULL
+            )) == STATUS_MORE_ENTRIES)
+#else
         while ((status = NtPssCaptureVaSpaceBulk_Import()(
             ProcessHandle,
             BaseAddress,
@@ -9302,6 +9514,7 @@ NTSTATUS PhEnumVirtualMemoryBulk(
             bufferLength,
             NULL
             )) == STATUS_MORE_ENTRIES)
+#endif
         {
             PhFree(buffer);
             bufferLength *= 2;
@@ -9342,6 +9555,16 @@ NTSTATUS PhEnumVirtualMemoryBulk(
         {
             // Get a batch of entries.
 
+#ifdef _MSC_VER
+            typedef NTSTATUS (NTAPI *PNT_PSS_CAPTURE_VA_SPACE_BULK)(_In_ HANDLE, _In_opt_ PVOID, _In_ PNTPSS_MEMORY_BULK_INFORMATION, _In_ SIZE_T, _Out_opt_ PSIZE_T);
+            status = ((PNT_PSS_CAPTURE_VA_SPACE_BULK)NtPssCaptureVaSpaceBulk_Import())(
+                ProcessHandle,
+                buffer->NextValidAddress,
+                buffer,
+                bufferLength,
+                NULL
+                );
+#else
             status = NtPssCaptureVaSpaceBulk_Import()(
                 ProcessHandle,
                 buffer->NextValidAddress,
@@ -9349,6 +9572,7 @@ NTSTATUS PhEnumVirtualMemoryBulk(
                 bufferLength,
                 NULL
                 );
+#endif
 
             if (!NT_SUCCESS(status))
                 break;

@@ -35,6 +35,14 @@
 #if !defined(__STDC_VERSION__) || __STDC_VERSION__ < 202311L
 #define typeof __typeof__
 #endif
+#elif defined(_MSC_VER) && !defined(__cplusplus)
+// MSVC C mode: typeof is not supported
+// Use PVOID and cast at assignment/call sites (requires code changes)
+// For now, define as PVOID - callers will need to cast appropriately
+#define typeof(x) PVOID
+#define PH_CLANG_DIAGNOSTIC_PUSH()
+#define PH_CLANG_DIAGNOSTIC_IGNORED(x)
+#define PH_CLANG_DIAGNOSTIC_POP()
 #else
 #define PH_CLANG_DIAGNOSTIC_PUSH()
 #define PH_CLANG_DIAGNOSTIC_IGNORED(x)

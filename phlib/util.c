@@ -553,7 +553,12 @@ BOOLEAN PhSystemTimeToTzSpecificLocalTime(
 
     if (SystemTimeToTzSpecificLocalTimeEx_I)
     {
+#ifdef _MSC_VER
+        typedef BOOL (WINAPI *PSYSTEM_TIME_TO_TZ_SPECIFIC_LOCAL_TIME_EX)(_In_opt_ const TIME_ZONE_INFORMATION*, _In_ const SYSTEMTIME*, _Out_ SYSTEMTIME*);
+        return !!((PSYSTEM_TIME_TO_TZ_SPECIFIC_LOCAL_TIME_EX)SystemTimeToTzSpecificLocalTimeEx_I)(NULL, UniversalTime, LocalTime);
+#else
         return !!SystemTimeToTzSpecificLocalTimeEx_I(NULL, UniversalTime, LocalTime);
+#endif
     }
 
     return !!SystemTimeToTzSpecificLocalTime(NULL, UniversalTime, LocalTime);
@@ -2414,11 +2419,20 @@ NTSTATUS PhFormatGuidToBuffer(
 
     RtlInitEmptyUnicodeString(&unicodeString, Buffer, BufferLength);
 
+#ifdef _MSC_VER
+    typedef NTSTATUS (NTAPI *PRTL_STRING_FROM_GUID_EX)(_In_ const GUID*, _Inout_ PUNICODE_STRING, _In_ BOOLEAN);
+    status = ((PRTL_STRING_FROM_GUID_EX)RtlStringFromGUIDEx_I)(
+        Guid,
+        &unicodeString,
+        FALSE
+        );
+#else
     status = RtlStringFromGUIDEx_I(
         Guid,
         &unicodeString,
         FALSE
         );
+#endif
 
     if (NT_SUCCESS(status))
     {
@@ -5519,6 +5533,16 @@ NTSTATUS PhGetSecurityDescriptorAsString(
     if (!ConvertSecurityDescriptorToStringSecurityDescriptorW_Import())
         return STATUS_PROCEDURE_NOT_FOUND;
 
+#ifdef _MSC_VER
+    typedef BOOL (WINAPI *PCONVERT_SECURITY_DESCRIPTOR_TO_STRING)(_In_ PSECURITY_DESCRIPTOR, _In_ DWORD, _In_ SECURITY_INFORMATION, _Outptr_ LPWSTR*, _Inout_opt_ PULONG);
+    if (((PCONVERT_SECURITY_DESCRIPTOR_TO_STRING)ConvertSecurityDescriptorToStringSecurityDescriptorW_Import())(
+        SecurityDescriptor,
+        SDDL_REVISION,
+        SecurityInformation,
+        &stringSecurityDescriptor,
+        &stringSecurityDescriptorLength
+        ))
+#else
     if (ConvertSecurityDescriptorToStringSecurityDescriptorW_Import()(
         SecurityDescriptor,
         SDDL_REVISION,
@@ -5526,6 +5550,7 @@ NTSTATUS PhGetSecurityDescriptorAsString(
         &stringSecurityDescriptor,
         &stringSecurityDescriptorLength
         ))
+#endif
     {
         if (stringSecurityDescriptorLength & 1) // validate the string length
         {
@@ -5555,12 +5580,22 @@ PSECURITY_DESCRIPTOR PhGetSecurityDescriptorFromString(
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW_Import())
         return NULL;
 
+#ifdef _MSC_VER
+    typedef BOOL (WINAPI *PCONVERT_STRING_TO_SECURITY_DESCRIPTOR)(_In_ LPCWSTR, _In_ DWORD, _Outptr_ PSECURITY_DESCRIPTOR*, _Out_opt_ PULONG);
+    if (((PCONVERT_STRING_TO_SECURITY_DESCRIPTOR)ConvertStringSecurityDescriptorToSecurityDescriptorW_Import())(
+        SecurityDescriptorString,
+        SDDL_REVISION,
+        &securityDescriptorBuffer,
+        &securityDescriptorLength
+        ) &&
+#else
     if (ConvertStringSecurityDescriptorToSecurityDescriptorW_Import()(
         SecurityDescriptorString,
         SDDL_REVISION,
         &securityDescriptorBuffer,
         &securityDescriptorLength
         ) &&
+#endif
         securityDescriptorBuffer &&
         securityDescriptorLength
         )
@@ -5644,7 +5679,12 @@ BOOLEAN PhShellExecuteWin32(
     if (!ShellExecuteExW_I)
         return FALSE;
 
+#ifdef _MSC_VER
+    typedef BOOL (WINAPI *PSHELL_EXECUTE_EXW)(_Inout_ LPSHELLEXECUTEINFOW);
+    return !!((PSHELL_EXECUTE_EXW)ShellExecuteExW_I)(ExecInfo);
+#else
     return !!ShellExecuteExW_I(ExecInfo);
+#endif
 }
 
 /**
@@ -5784,11 +5824,21 @@ VOID PhShellExploreFile(
     {
         LPITEMIDLIST item;
 
+#ifdef _MSC_VER
+        typedef HRESULT (WINAPI *PSH_PARSE_DISPLAY_NAME)(_In_ PCWSTR, _In_opt_ IBindCtx*, _Out_ LPITEMIDLIST*, _Reserved_ ULONG, _Out_opt_ ULONG*);
+        typedef HRESULT (WINAPI *PSH_OPEN_FOLDER_AND_SELECT_ITEMS)(_In_ PCIDLIST_ABSOLUTE, _In_ UINT, _In_reads_opt_(UINT) PCUITEMID_CHILD_ARRAY, _In_ DWORD);
+        if (SUCCEEDED(((PSH_PARSE_DISPLAY_NAME)SHParseDisplayName_I)(FileName, NULL, &item, 0, NULL)))
+        {
+            ((PSH_OPEN_FOLDER_AND_SELECT_ITEMS)SHOpenFolderAndSelectItems_I)(item, 0, NULL, 0);
+            CoTaskMemFree(item);
+        }
+#else
         if (SUCCEEDED(SHParseDisplayName_I(FileName, NULL, &item, 0, NULL)))
         {
             SHOpenFolderAndSelectItems_I(item, 0, NULL, 0);
             CoTaskMemFree(item);
         }
+#endif
         else
         {
             PhShowError2(WindowHandle, L"The location could not be found.", L"%s", FileName);
@@ -5862,7 +5912,12 @@ BOOLEAN PhShellNotifyIcon(
     if (!Shell_NotifyIconW_I)
         return FALSE;
 
+#ifdef _MSC_VER
+    typedef BOOL (WINAPI *PSHELL_NOTIFY_ICONW)(_In_ DWORD, _Inout_ PNOTIFYICONDATAW);
+    return !!((PSHELL_NOTIFY_ICONW)Shell_NotifyIconW_I)(Message, NotifyIconData);
+#else
     return !!Shell_NotifyIconW_I(Message, NotifyIconData);
+#endif
 }
 
 HRESULT PhShellGetKnownFolderPath(
@@ -5890,7 +5945,12 @@ HRESULT PhShellGetKnownFolderPath(
     if (!SHGetKnownFolderPath_I)
         return E_FAIL;
 
+#ifdef _MSC_VER
+    typedef HRESULT (WINAPI *PSH_GET_KNOWN_FOLDER_PATH)(_In_ REFKNOWNFOLDERID, _In_ DWORD, _In_opt_ HANDLE, _Outptr_ PWSTR*);
+    return ((PSH_GET_KNOWN_FOLDER_PATH)SHGetKnownFolderPath_I)(rfid, Flags, TokenHandle, FolderPath);
+#else
     return SHGetKnownFolderPath_I(rfid, Flags, TokenHandle, FolderPath);
+#endif
 }
 
 HRESULT PhShellGetKnownFolderItem(
@@ -5919,7 +5979,12 @@ HRESULT PhShellGetKnownFolderItem(
     if (!SHGetKnownFolderItem_I)
         return E_FAIL;
 
+#ifdef _MSC_VER
+    typedef HRESULT (WINAPI *PSH_GET_KNOWN_FOLDER_ITEM)(_In_ REFKNOWNFOLDERID, _In_ DWORD, _In_opt_ HANDLE, _In_ REFIID, _Outptr_ PVOID*);
+    return ((PSH_GET_KNOWN_FOLDER_ITEM)SHGetKnownFolderItem_I)(rfid, Flags, TokenHandle, riid, ppv);
+#else
     return SHGetKnownFolderItem_I(rfid, Flags, TokenHandle, riid, ppv);
+#endif
 }
 
 /**
@@ -6692,11 +6757,21 @@ VOID PhSetFileDialogFileName(
 
             pathName = PhCreateString2(&pathNamePart);
 
+#ifdef _MSC_VER
+            typedef HRESULT (WINAPI *PSH_PARSE_DISPLAY_NAME)(_In_ PCWSTR, _In_opt_ IBindCtx*, _Out_ LPITEMIDLIST*, _Reserved_ ULONG, _Out_opt_ ULONG*);
+            typedef HRESULT (WINAPI *PSH_CREATE_ITEM_FROM_ID_LIST)(_In_ PCIDLIST_ABSOLUTE, _In_ REFIID, _Outptr_ PVOID*);
+            if (SUCCEEDED(((PSH_PARSE_DISPLAY_NAME)SHParseDisplayName_I)(pathName->Buffer, NULL, &item, 0, NULL)))
+            {
+                ((PSH_CREATE_ITEM_FROM_ID_LIST)SHCreateItemFromIDList_I)(item, &IID_IShellItem, &shellItem);
+                CoTaskMemFree(item);
+            }
+#else
             if (SUCCEEDED(SHParseDisplayName_I(pathName->Buffer, NULL, &item, 0, NULL)))
             {
                 SHCreateItemFromIDList_I(item, &IID_IShellItem, &shellItem);
                 CoTaskMemFree(item);
             }
+#endif
 
             PhDereferenceObject(pathName);
         }
@@ -7680,7 +7755,12 @@ PWSTR* PhCommandLineToArgv(
     if (!CommandLineToArgvW_I)
         return NULL;
 
+#ifdef _MSC_VER
+    typedef LPWSTR* (WINAPI *PCOMMAND_LINE_TO_ARGVW)(_In_ LPCWSTR, _Out_opt_ PINT);
+    return ((PCOMMAND_LINE_TO_ARGVW)CommandLineToArgvW_I)(CommandLine, NumberOfArguments);
+#else
     return CommandLineToArgvW_I(CommandLine, NumberOfArguments);
+#endif
 }
 
 PPH_LIST PhCommandLineToList(
@@ -8771,7 +8851,12 @@ NTSTATUS PhDelayExecutionEx(
 {
     if (WindowsVersion >= WINDOWS_11 && RtlDelayExecution_Import())
     {
+#ifdef _MSC_VER
+        typedef NTSTATUS (NTAPI *PRTL_DELAY_EXECUTION)(_In_ BOOLEAN, _In_opt_ PLARGE_INTEGER);
+        return ((PRTL_DELAY_EXECUTION)RtlDelayExecution_Import())(Alertable, DelayInterval);
+#else
         return RtlDelayExecution_Import()(Alertable, DelayInterval);
+#endif
     }
 
     return NtDelayExecution(Alertable, DelayInterval);
@@ -9418,6 +9503,19 @@ NTSTATUS PhCreateProcessSnapshot(
     if (!PssNtCaptureSnapshot_Import())
         return STATUS_PROCEDURE_NOT_FOUND;
 
+#ifdef _MSC_VER
+    typedef NTSTATUS (NTAPI *PPSS_NT_CAPTURE_SNAPSHOT)(_Out_ PHANDLE, _In_ HANDLE, _In_ PSSNT_CAPTURE_FLAGS, _In_opt_ ULONG);
+    status = ((PPSS_NT_CAPTURE_SNAPSHOT)PssNtCaptureSnapshot_Import())(
+        &snapshotHandle,
+        ProcessHandle,
+        PSS_CAPTURE_VA_CLONE | PSS_CAPTURE_HANDLES | PSS_CAPTURE_HANDLE_NAME_INFORMATION |
+        PSS_CAPTURE_HANDLE_BASIC_INFORMATION | PSS_CAPTURE_HANDLE_TYPE_SPECIFIC_INFORMATION |
+        PSS_CAPTURE_HANDLE_TRACE | PSS_CAPTURE_THREADS | PSS_CAPTURE_THREAD_CONTEXT |
+        PSS_CAPTURE_THREAD_CONTEXT_EXTENDED | PSS_CAPTURE_VA_SPACE | PSS_CAPTURE_VA_SPACE_SECTION_INFORMATION |
+        PSS_CREATE_BREAKAWAY | PSS_CREATE_BREAKAWAY_OPTIONAL | PSS_CREATE_USE_VM_ALLOCATIONS,
+        CONTEXT_ALL // WOW64_CONTEXT_ALL?
+        );
+#else
     status = PssNtCaptureSnapshot_Import()(
         &snapshotHandle,
         ProcessHandle,
@@ -9428,6 +9526,7 @@ NTSTATUS PhCreateProcessSnapshot(
         PSS_CREATE_BREAKAWAY | PSS_CREATE_BREAKAWAY_OPTIONAL | PSS_CREATE_USE_VM_ALLOCATIONS,
         CONTEXT_ALL // WOW64_CONTEXT_ALL?
         );
+#endif
 
     if (NT_SUCCESS(status))
     {
@@ -9447,12 +9546,22 @@ VOID PhFreeProcessSnapshot(
         PSS_VA_CLONE_INFORMATION processInfo = { 0 };
         PSS_HANDLE_TRACE_INFORMATION handleInfo = { 0 };
 
+#ifdef _MSC_VER
+        typedef NTSTATUS (NTAPI *PPSS_NT_QUERY_SNAPSHOT)(_In_ HANDLE, _In_ PSSNT_QUERY_INFORMATION_CLASS, _Out_writes_bytes_(ULONG) PVOID, _In_ ULONG);
+        if (NT_SUCCESS(((PPSS_NT_QUERY_SNAPSHOT)PssNtQuerySnapshot_Import())(
+            SnapshotHandle,
+            PSSNT_QUERY_VA_CLONE_INFORMATION,
+            &processInfo,
+            sizeof(PSS_VA_CLONE_INFORMATION)
+            )))
+#else
         if (NT_SUCCESS(PssNtQuerySnapshot_Import()(
             SnapshotHandle,
             PSSNT_QUERY_VA_CLONE_INFORMATION,
             &processInfo,
             sizeof(PSS_VA_CLONE_INFORMATION)
             )))
+#endif
         {
             if (processInfo.VaCloneHandle)
             {
@@ -9460,12 +9569,21 @@ VOID PhFreeProcessSnapshot(
             }
         }
 
+#ifdef _MSC_VER
+        if (NT_SUCCESS(((PPSS_NT_QUERY_SNAPSHOT)PssNtQuerySnapshot_Import())(
+            SnapshotHandle,
+            PSSNT_QUERY_HANDLE_TRACE_INFORMATION,
+            &handleInfo,
+            sizeof(PSS_HANDLE_TRACE_INFORMATION)
+            )))
+#else
         if (NT_SUCCESS(PssNtQuerySnapshot_Import()(
             SnapshotHandle,
             PSSNT_QUERY_HANDLE_TRACE_INFORMATION,
             &handleInfo,
             sizeof(PSS_HANDLE_TRACE_INFORMATION)
             )))
+#endif
         {
             if (handleInfo.SectionHandle)
             {
@@ -9474,6 +9592,19 @@ VOID PhFreeProcessSnapshot(
         }
     }
 
+#ifdef _MSC_VER
+    typedef NTSTATUS (NTAPI *PPSS_NT_FREE_REMOTE_SNAPSHOT)(_In_ HANDLE, _In_ HANDLE);
+    typedef NTSTATUS (NTAPI *PPSS_NT_FREE_SNAPSHOT)(_In_ HANDLE);
+    if (PssNtFreeRemoteSnapshot_Import())
+    {
+        ((PPSS_NT_FREE_REMOTE_SNAPSHOT)PssNtFreeRemoteSnapshot_Import())(ProcessHandle, SnapshotHandle);
+    }
+
+    if (PssNtFreeSnapshot_Import())
+    {
+        ((PPSS_NT_FREE_SNAPSHOT)PssNtFreeSnapshot_Import())(SnapshotHandle);
+    }
+#else
     if (PssNtFreeRemoteSnapshot_Import())
     {
         PssNtFreeRemoteSnapshot_Import()(ProcessHandle, SnapshotHandle);
@@ -9483,6 +9614,7 @@ VOID PhFreeProcessSnapshot(
     {
         PssNtFreeSnapshot_Import()(SnapshotHandle);
     }
+#endif
 }
 
 NTSTATUS PhCreateProcessRedirection(
@@ -9788,6 +9920,19 @@ HRESULT PhDevGetObjects(
     if (!DevGetObjects_Import())
         return E_FAIL;
 
+#ifdef _MSC_VER
+    typedef HRESULT (WINAPI *PDEV_GET_OBJECTS)(_In_ DEV_OBJECT_TYPE, _In_ DEV_QUERY_FLAGS, _In_ ULONG, _In_reads_opt_(ULONG) const DEVPROPCOMPKEY*, _In_ ULONG, _In_reads_opt_(ULONG) const DEVPROP_FILTER_EXPRESSION*, _Out_ PULONG, _Outptr_result_buffer_maybenull_(*) const DEV_OBJECT**);
+    status = ((PDEV_GET_OBJECTS)DevGetObjects_Import())(
+        ObjectType,
+        QueryFlags,
+        RequestedPropertiesCount,
+        RequestedProperties,
+        FilterExpressionCount,
+        FilterExpressions,
+        ObjectCount,
+        Objects
+        );
+#else
     status = DevGetObjects_Import()(
         ObjectType,
         QueryFlags,
@@ -9798,6 +9943,7 @@ HRESULT PhDevGetObjects(
         ObjectCount,
         Objects
         );
+#endif
 
     if (SUCCEEDED(status))
     {
@@ -9815,10 +9961,18 @@ VOID PhDevFreeObjects(
     _In_reads_(ObjectCount) const DEV_OBJECT* Objects
     )
 {
+#ifdef _MSC_VER
+    typedef VOID (WINAPI *PDEV_FREE_OBJECTS)(_In_ ULONG, _In_reads_(ULONG) const DEV_OBJECT*);
+    if (DevFreeObjects_Import())
+    {
+        ((PDEV_FREE_OBJECTS)DevFreeObjects_Import())(ObjectCount, Objects);
+    }
+#else
     if (DevFreeObjects_Import())
     {
         DevFreeObjects_Import()(ObjectCount, Objects);
     }
+#endif
 }
 
 HRESULT PhDevGetObjectProperties(
@@ -9834,6 +9988,18 @@ HRESULT PhDevGetObjectProperties(
     if (!DevGetObjectProperties_Import())
         return E_FAIL;
 
+#ifdef _MSC_VER
+    typedef HRESULT (WINAPI *PDEV_GET_OBJECT_PROPERTIES)(_In_ DEV_OBJECT_TYPE, _In_ PCWSTR, _In_ DEV_QUERY_FLAGS, _In_ ULONG, _In_reads_(ULONG) const DEVPROPCOMPKEY*, _Out_ PULONG, _Outptr_result_buffer_(*) const DEVPROPERTY**);
+    return ((PDEV_GET_OBJECT_PROPERTIES)DevGetObjectProperties_Import())(
+        ObjectType,
+        ObjectId,
+        QueryFlags,
+        RequestedPropertiesCount,
+        RequestedProperties,
+        PropertiesCount,
+        Properties
+        );
+#else
     return DevGetObjectProperties_Import()(
         ObjectType,
         ObjectId,
@@ -9843,6 +10009,7 @@ HRESULT PhDevGetObjectProperties(
         PropertiesCount,
         Properties
         );
+#endif
 }
 
 VOID PhDevFreeObjectProperties(
@@ -9850,10 +10017,18 @@ VOID PhDevFreeObjectProperties(
     _In_reads_(PropertiesCount) const DEVPROPERTY* Properties
     )
 {
+#ifdef _MSC_VER
+    typedef VOID (WINAPI *PDEV_FREE_OBJECT_PROPERTIES)(_In_ ULONG, _In_reads_(ULONG) const DEVPROPERTY*);
+    if (DevFreeObjectProperties_Import())
+    {
+        ((PDEV_FREE_OBJECT_PROPERTIES)DevFreeObjectProperties_Import())(PropertiesCount, Properties);
+    }
+#else
     if (DevFreeObjectProperties_Import())
     {
         DevFreeObjectProperties_Import()(PropertiesCount, Properties);
     }
+#endif
 }
 
 HRESULT PhDevCreateObjectQuery(
@@ -9871,6 +10046,20 @@ HRESULT PhDevCreateObjectQuery(
     if (!DevCreateObjectQuery_Import())
         return E_FAIL;
 
+#ifdef _MSC_VER
+    typedef HRESULT (WINAPI *PDEV_CREATE_OBJECT_QUERY)(_In_ DEV_OBJECT_TYPE, _In_ DEV_QUERY_FLAGS, _In_ ULONG, _In_reads_opt_(ULONG) const DEVPROPCOMPKEY*, _In_ ULONG, _In_reads_opt_(ULONG) const DEVPROP_FILTER_EXPRESSION*, _In_ PDEV_QUERY_RESULT_CALLBACK, _In_opt_ PVOID, _Out_ PHDEVQUERY);
+    return ((PDEV_CREATE_OBJECT_QUERY)DevCreateObjectQuery_Import())(
+        ObjectType,
+        QueryFlags,
+        RequestedPropertiesCount,
+        RequestedProperties,
+        FilterExpressionCount,
+        Filter,
+        Callback,
+        Context,
+        DevQuery
+        );
+#else
     return DevCreateObjectQuery_Import()(
         ObjectType,
         QueryFlags,
@@ -9882,16 +10071,25 @@ HRESULT PhDevCreateObjectQuery(
         Context,
         DevQuery
         );
+#endif
 }
 
 VOID PhDevCloseObjectQuery(
     _In_ HDEVQUERY QueryHandle
     )
 {
+#ifdef _MSC_VER
+    typedef VOID (WINAPI *PDEV_CLOSE_OBJECT_QUERY)(_In_ HDEVQUERY);
+    if (DevCloseObjectQuery_Import())
+    {
+        ((PDEV_CLOSE_OBJECT_QUERY)DevCloseObjectQuery_Import())(QueryHandle);
+    }
+#else
     if (DevCloseObjectQuery_Import())
     {
         DevCloseObjectQuery_Import()(QueryHandle);
     }
+#endif
 }
 
 HRESULT PhTaskbarListCreate(
@@ -9998,7 +10196,12 @@ BOOLEAN PhIsDirectXRunningFullScreen(
     if (!D3DKMTCheckExclusiveOwnership_I)
         return FALSE;
 
+#ifdef _MSC_VER
+    typedef BOOLEAN (WINAPI *PD3DKMT_CHECK_EXCLUSIVE_OWNERSHIP)(VOID);
+    return ((PD3DKMT_CHECK_EXCLUSIVE_OWNERSHIP)D3DKMTCheckExclusiveOwnership_I)();
+#else
     return D3DKMTCheckExclusiveOwnership_I();
+#endif
 }
 
 NTSTATUS PhRestoreFromDirectXRunningFullScreen(
@@ -10023,7 +10226,12 @@ NTSTATUS PhRestoreFromDirectXRunningFullScreen(
     if (!D3DKMTReleaseProcessVidPnSourceOwners_I)
         return STATUS_PROCEDURE_NOT_FOUND;
 
+#ifdef _MSC_VER
+    typedef NTSTATUS (WINAPI *PD3DKMT_RELEASE_PROCESS_VIDPN_SOURCE_OWNERS)(_In_ HANDLE);
+    return ((PD3DKMT_RELEASE_PROCESS_VIDPN_SOURCE_OWNERS)D3DKMTReleaseProcessVidPnSourceOwners_I)(ProcessHandle);
+#else
     return D3DKMTReleaseProcessVidPnSourceOwners_I(ProcessHandle);
+#endif
 }
 
 NTSTATUS PhQueryDirectXExclusiveOwnership(
@@ -10048,5 +10256,10 @@ NTSTATUS PhQueryDirectXExclusiveOwnership(
     if (!D3DKMTQueryVidPnExclusiveOwnership_I)
         return FALSE;
 
+#ifdef _MSC_VER
+    typedef NTSTATUS (WINAPI *PD3DKMT_QUERY_VIDPN_EXCLUSIVE_OWNERSHIP)(_Inout_ PD3DKMT_QUERYVIDPNEXCLUSIVEOWNERSHIP);
+    return ((PD3DKMT_QUERY_VIDPN_EXCLUSIVE_OWNERSHIP)D3DKMTQueryVidPnExclusiveOwnership_I)(QueryExclusiveOwnership);
+#else
     return D3DKMTQueryVidPnExclusiveOwnership_I(QueryExclusiveOwnership);
+#endif
 }

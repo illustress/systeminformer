@@ -467,10 +467,18 @@ NTSTATUS PhCompareObjects(
 
     if (NtCompareObjects_Import())
     {
+#ifdef _MSC_VER
+        typedef NTSTATUS (NTAPI *PNT_COMPARE_OBJECTS)(_In_ HANDLE, _In_ HANDLE);
+        status = ((PNT_COMPARE_OBJECTS)NtCompareObjects_Import())(
+            FirstObjectHandle,
+            SecondObjectHandle
+            );
+#else
         status = NtCompareObjects_Import()(
             FirstObjectHandle,
             SecondObjectHandle
             );
+#endif
     }
     else
     {

@@ -1,0 +1,82 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "title": "Process Information",
+  "description": "Information about a Windows process",
+  "properties": {
+    "processId": {
+      "type": "integer",
+      "description": "Process ID (PID)"
+    },
+    "parentProcessId": {
+      "type": "integer",
+      "description": "Parent process ID"
+    },
+    "processName": {
+      "type": "string",
+      "description": "Process name"
+    },
+    "fileName": {
+      "type": "string",
+      "description": "Full path to executable file"
+    },
+    "commandLine": {
+      "type": "string",
+      "description": "Command line arguments"
+    },
+    "sessionId": {
+      "type": "integer",
+      "description": "Session ID"
+    },
+    "createTime": {
+      "type": "string",
+      "description": "Process creation time (ISO 8601 format)"
+    },
+    "userName": {
+      "type": "string",
+      "description": "User name running the process"
+    },
+    "isElevated": {
+      "type": "integer",
+      "description": "Whether process is elevated (1) or not (0)"
+    },
+    "isDotNet": {
+      "type": "integer",
+      "description": "Whether process is .NET (1) or not (0)"
+    },
+    "isWow64": {
+      "type": "integer",
+      "description": "Whether process is WOW64 (1) or not (0)"
+    },
+    "isProtected": {
+      "type": "integer",
+      "description": "Whether process is protected (1) or not (0)"
+    },
+    "priorityClass": {
+      "type": "integer",
+      "description": "Process priority class"
+    },
+    "cpuUsage": {
+      "type": "number",
+      "description": "CPU usage percentage"
+    },
+    "workingSetSize": {
+      "type": "integer",
+      "description": "Working set size in bytes"
+    },
+    "privateBytes": {
+      "type": "integer",
+      "description": "Private bytes in bytes"
+    },
+    "numberOfThreads": {
+      "type": "integer",
+      "description": "Number of threads"
+    },
+    "numberOfHandles": {
+      "type": "integer",
+      "description": "Number of handles"
+    }
+  },
+  "required": ["processId", "processName"]
+}
+

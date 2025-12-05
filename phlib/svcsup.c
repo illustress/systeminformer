@@ -1056,7 +1056,12 @@ PPH_STRING PhGetServiceNameFromTag(
     nameFromTag.InParams.ProcessId = HandleToUlong(ProcessId);
     nameFromTag.InParams.ServiceTag = PtrToUlong(ServiceTag);
 
+#ifdef _MSC_VER
+    typedef ULONG (NTAPI *PQUERY_TAG_INFORMATION)(_In_opt_ PCWSTR, _In_ TAG_INFO_LEVEL, _Inout_ PVOID);
+    ((PQUERY_TAG_INFORMATION)QueryTagInformation_I)(NULL, eTagInfoLevelNameFromTag, &nameFromTag);
+#else
     QueryTagInformation_I(NULL, eTagInfoLevelNameFromTag, &nameFromTag);
+#endif
 
     if (nameFromTag.OutParams.Name)
     {
@@ -1094,7 +1099,12 @@ PPH_STRING PhGetServiceNameForModuleReference(
     moduleNameRef.InParams.ProcessId = HandleToUlong(ProcessId);
     moduleNameRef.InParams.ModuleName = ModuleName;
 
+#ifdef _MSC_VER
+    typedef ULONG (NTAPI *PQUERY_TAG_INFORMATION)(_In_opt_ PCWSTR, _In_ TAG_INFO_LEVEL, _Inout_ PVOID);
+    ((PQUERY_TAG_INFORMATION)QueryTagInformation_I)(NULL, eTagInfoLevelNamesReferencingModule, &moduleNameRef);
+#else
     QueryTagInformation_I(NULL, eTagInfoLevelNamesReferencingModule, &moduleNameRef);
+#endif
 
     if (moduleNameRef.OutParams.Names)
     {

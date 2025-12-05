@@ -260,10 +260,18 @@ NTSTATUS PhpGetPowerPolicySecurityDescriptor(
         return STATUS_PROCEDURE_NOT_FOUND;
 
     // We can use GUIDs for schemes, policies or other values but we only query the default scheme. (dmex)
+#ifdef _MSC_VER
+    typedef DWORD (WINAPI *PPOWER_GET_ACTIVE_SCHEME)(_In_opt_ HKEY, _Outptr_ GUID*);
+    status = ((PPOWER_GET_ACTIVE_SCHEME)PowerGetActiveScheme_I)(
+        NULL,
+        &policyGuid
+        );
+#else
     status = PowerGetActiveScheme_I(
         NULL,
         &policyGuid
         );
+#endif
 
     if (status != ERROR_SUCCESS)
         return PhDosErrorToNtStatus(status);
@@ -318,10 +326,18 @@ NTSTATUS PhpSetPowerPolicySecurityDescriptor(
     if (!(PowerGetActiveScheme_I && PowerWriteSecurityDescriptor_I))
         return STATUS_PROCEDURE_NOT_FOUND;
 
+#ifdef _MSC_VER
+    typedef DWORD (WINAPI *PPOWER_GET_ACTIVE_SCHEME)(_In_opt_ HKEY, _Outptr_ GUID*);
+    status = ((PPOWER_GET_ACTIVE_SCHEME)PowerGetActiveScheme_I)(
+        NULL,
+        &policyGuid
+        );
+#else
     status = PowerGetActiveScheme_I(
         NULL,
         &policyGuid
         );
+#endif
 
     if (status != ERROR_SUCCESS)
         return PhDosErrorToNtStatus(status);
@@ -369,6 +385,19 @@ NTSTATUS PhpGetRemoteDesktopSecurityDescriptor(
     // Todo: Add support for SI_RESET using the default security descriptor:
     // HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Terminal Server\DefaultSecurity
 
+#ifdef _MSC_VER
+    typedef BOOL (WINAPI *PWTS_GET_LISTENER_SECURITY)(_In_ HANDLE, _In_opt_ PCWSTR, _In_ ULONG, _In_ PCWSTR, _In_ SECURITY_INFORMATION, _Out_ PSECURITY_DESCRIPTOR, _In_ ULONG, _Out_ PULONG);
+    status = ((PWTS_GET_LISTENER_SECURITY)WTSGetListenerSecurity_I)(
+        WTS_CURRENT_SERVER_HANDLE,
+        NULL,
+        0,
+        L"Rdp-Tcp", // or "Console"
+        DACL_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION,
+        securityDescriptor,
+        0,
+        &securityDescriptorLength
+        );
+#else
     status = WTSGetListenerSecurity_I(
         WTS_CURRENT_SERVER_HANDLE,
         NULL,
@@ -379,12 +408,26 @@ NTSTATUS PhpGetRemoteDesktopSecurityDescriptor(
         0,
         &securityDescriptorLength
         );
+#endif
 
     if (!(!status && securityDescriptorLength))
         return STATUS_INVALID_SECURITY_DESCR;
 
     securityDescriptor = PhAllocateZero(securityDescriptorLength);
 
+#ifdef _MSC_VER
+    typedef BOOL (WINAPI *PWTS_GET_LISTENER_SECURITY)(_In_ HANDLE, _In_opt_ PCWSTR, _In_ ULONG, _In_ PCWSTR, _In_ SECURITY_INFORMATION, _Out_ PSECURITY_DESCRIPTOR, _In_ ULONG, _Out_ PULONG);
+    status = ((PWTS_GET_LISTENER_SECURITY)WTSGetListenerSecurity_I)(
+        WTS_CURRENT_SERVER_HANDLE,
+        NULL,
+        0,
+        L"Rdp-Tcp", // or "Console"
+        DACL_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION,
+        securityDescriptor,
+        securityDescriptorLength,
+        &securityDescriptorLength
+        );
+#else
     status = WTSGetListenerSecurity_I(
         WTS_CURRENT_SERVER_HANDLE,
         NULL,
@@ -395,6 +438,7 @@ NTSTATUS PhpGetRemoteDesktopSecurityDescriptor(
         securityDescriptorLength,
         &securityDescriptorLength
         );
+#endif
 
     if (status)
     {
@@ -425,6 +469,17 @@ NTSTATUS PhpSetRemoteDesktopSecurityDescriptor(
     if (!WTSSetListenerSecurity_I)
         return STATUS_PROCEDURE_NOT_FOUND;
 
+#ifdef _MSC_VER
+    typedef BOOL (WINAPI *PWTS_SET_LISTENER_SECURITY)(_In_ HANDLE, _In_opt_ PCWSTR, _In_ ULONG, _In_ PCWSTR, _In_ SECURITY_INFORMATION, _In_ PSECURITY_DESCRIPTOR);
+    if (((PWTS_SET_LISTENER_SECURITY)WTSSetListenerSecurity_I)(
+        WTS_CURRENT_SERVER_HANDLE,
+        NULL,
+        0,
+        L"RDP-Tcp",
+        DACL_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION,
+        SecurityDescriptor
+        ))
+#else
     if (WTSSetListenerSecurity_I(
         WTS_CURRENT_SERVER_HANDLE,
         NULL,
@@ -433,6 +488,7 @@ NTSTATUS PhpSetRemoteDesktopSecurityDescriptor(
         DACL_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION,
         SecurityDescriptor
         ))
+#endif
     {
         return STATUS_SUCCESS;
     }

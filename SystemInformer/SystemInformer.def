@@ -1001,6 +1001,8 @@ EXPORTS
     PhDeleteProviderThread
     PhGetEnabledProvider
     PhInitializeProviderThread
+    PhProcessProviderInitialization
+    PhProcessProviderUpdate
     PhRegisterProvider
     PhSetEnabledProvider
     PhSetIntervalProviderThread

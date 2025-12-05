@@ -10,13 +10,34 @@
  */
 
 #include <phbase.h>
-#include <charconv>
 
+#if defined(_MSC_VER) && _MSC_VER >= 1914
+#if __has_include(<charconv>)
+#include <charconv>
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+#include <system_error>
+#define PH_HAS_CHARCONV 1
+#else
+#define PH_HAS_CHARCONV 0
+#endif
+#else
+#define PH_HAS_CHARCONV 0
+#endif
+#elif __has_include(<charconv>)
+#include <charconv>
+#include <system_error>
+#define PH_HAS_CHARCONV 1
+#else
+#define PH_HAS_CHARCONV 0
+#endif
+
+#if PH_HAS_CHARCONV
 using namespace std;
 
 extern NTSTATUS PhErrcToNtStatus(
     _In_ std::errc ec
     );
+#endif
 
 NTSTATUS PhFormatSingleToUtf8(
     _In_ FLOAT Value,
@@ -27,20 +48,21 @@ NTSTATUS PhFormatSingleToUtf8(
     _Out_opt_ PSIZE_T ReturnLength
     )
 {
+#if PH_HAS_CHARCONV
 #if defined(PH_TOCHARS_BUFFER)
-    chars_format format = chars_format::fixed;
-    to_chars_result result;
+    std::chars_format format = std::chars_format::fixed;
+    std::to_chars_result result;
     SIZE_T returnLength;
     CHAR buffer[_CVTBUFSIZE + 1];
 
     if (Type & FormatStandardForm)
-        format = chars_format::general;
+        format = std::chars_format::general;
     else if (Type & FormatHexadecimalForm)
-        format = chars_format::hex;
+        format = std::chars_format::hex;
 
-    result = to_chars(
+    result = std::to_chars(
         buffer,
-        end(buffer),
+        std::end(buffer),
         Value,
         format,
         Precision
@@ -63,19 +85,19 @@ NTSTATUS PhFormatSingleToUtf8(
         *ReturnLength = returnLength;
 
     return STATUS_SUCCESS;
-#else
-    chars_format format;
-    to_chars_result result;
+#else // !PH_TOCHARS_BUFFER
+    std::chars_format format;
+    std::to_chars_result result;
     SIZE_T returnLength;
 
     if (FlagOn(Type, FormatStandardForm))
-        format = chars_format::general;
+        format = std::chars_format::general;
     else if (FlagOn(Type, FormatHexadecimalForm))
-        format = chars_format::hex;
+        format = std::chars_format::hex;
     else
-        format = chars_format::fixed;
+        format = std::chars_format::fixed;
 
-    result = to_chars(
+    result = std::to_chars(
         Buffer,
         Buffer + BufferLength - sizeof(ANSI_NULL), // Reserve space for null terminator
         Value,
@@ -96,7 +118,11 @@ NTSTATUS PhFormatSingleToUtf8(
     Buffer[returnLength] = ANSI_NULL;
 
     return STATUS_SUCCESS;
-#endif
+#endif // PH_TOCHARS_BUFFER
+#else // !PH_HAS_CHARCONV
+    // Fallback when charconv is not available
+    return STATUS_NOT_SUPPORTED;
+#endif // PH_HAS_CHARCONV
 }
 
 NTSTATUS PhFormatDoubleToUtf8(
@@ -108,20 +134,21 @@ NTSTATUS PhFormatDoubleToUtf8(
     _Out_opt_ PSIZE_T ReturnLength
     )
 {
+#if PH_HAS_CHARCONV
 #if defined(PH_TOCHARS_BUFFER)
-    chars_format format = chars_format::fixed;
-    to_chars_result result;
+    std::chars_format format = std::chars_format::fixed;
+    std::to_chars_result result;
     SIZE_T returnLength;
     CHAR buffer[_CVTBUFSIZE + 1];
 
     if (Type & FormatStandardForm)
-        format = chars_format::general;
+        format = std::chars_format::general;
     else if (Type & FormatHexadecimalForm)
-        format = chars_format::hex;
+        format = std::chars_format::hex;
 
-    result = to_chars(
+    result = std::to_chars(
         buffer,
-        end(buffer),
+        std::end(buffer),
         Value,
         format,
         Precision
@@ -145,18 +172,18 @@ NTSTATUS PhFormatDoubleToUtf8(
 
     return STATUS_SUCCESS;
 #else
-    chars_format format;
-    to_chars_result result;
+    std::chars_format format;
+    std::to_chars_result result;
     SIZE_T returnLength;
 
     if (FlagOn(Type, FormatStandardForm))
-        format = chars_format::general;
+        format = std::chars_format::general;
     else if (FlagOn(Type, FormatHexadecimalForm))
-        format = chars_format::hex;
+        format = std::chars_format::hex;
     else
-        format = chars_format::fixed;
+        format = std::chars_format::fixed;
 
-    result = to_chars(
+    result = std::to_chars(
         Buffer,
         Buffer + BufferLength - sizeof(ANSI_NULL), // Reserve space for null terminator
         Value,
@@ -177,9 +204,14 @@ NTSTATUS PhFormatDoubleToUtf8(
     Buffer[returnLength] = ANSI_NULL;
 
     return STATUS_SUCCESS;
-#endif
+#endif // PH_TOCHARS_BUFFER
+#else
+    // Fallback when charconv is not available
+    return STATUS_NOT_SUPPORTED;
+#endif // PH_HAS_CHARCONV
 }
 
+#if PH_HAS_CHARCONV
 NTSTATUS PhErrcToNtStatus(
     _In_ std::errc ec
     )
@@ -335,3 +367,4 @@ NTSTATUS PhErrcToNtStatus(
         return STATUS_UNSUCCESSFUL;
     }
 }
+#endif // PH_HAS_CHARCONV

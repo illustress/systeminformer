@@ -1436,6 +1436,17 @@ HRESULT PhLoadSettingsXmlRead(
     PCWSTR nodeName;
     PCWSTR attrName;
 
+#ifdef _MSC_VER
+    typedef HRESULT (WINAPI *PSH_CREATE_STREAM_ON_FILE_EX)(_In_ PCWSTR, _In_ DWORD, _In_ DWORD, _In_ BOOL, _In_opt_ IStream*, _Outptr_ IStream**);
+    status = ((PSH_CREATE_STREAM_ON_FILE_EX)SHCreateStreamOnFileEx_Import())(
+        FileName,
+        STGM_READ | STGM_SIMPLE,
+        FILE_ATTRIBUTE_NORMAL,
+        FALSE,
+        NULL,
+        &fileStream
+        );
+#else
     status = SHCreateStreamOnFileEx_Import()(
         FileName,
         STGM_READ | STGM_SIMPLE,
@@ -1444,11 +1455,17 @@ HRESULT PhLoadSettingsXmlRead(
         NULL,
         &fileStream
         );
+#endif
 
     if (HR_FAILED(status))
         goto CleanupExit;
 
+#ifdef _MSC_VER
+    typedef HRESULT (WINAPI *PCREATE_XML_READER)(_In_ REFIID, _Outptr_ PVOID*, _In_opt_ IMalloc*);
+    status = ((PCREATE_XML_READER)CreateXmlReader_Import())(&IID_IXmlReader, &xmlReader, NULL);
+#else
     status = CreateXmlReader_Import()(&IID_IXmlReader, &xmlReader, NULL);
+#endif
 
     if (HR_FAILED(status))
         goto CleanupExit;
@@ -1596,6 +1613,17 @@ HRESULT PhSaveSettingsXmlWrite(
     PH_HASHTABLE_ENUM_CONTEXT enumContext;
     PPH_SETTING setting;
 
+#ifdef _MSC_VER
+    typedef HRESULT (WINAPI *PSH_CREATE_STREAM_ON_FILE_EX)(_In_ PCWSTR, _In_ DWORD, _In_ DWORD, _In_ BOOL, _In_opt_ IStream*, _Outptr_ IStream**);
+    status = ((PSH_CREATE_STREAM_ON_FILE_EX)SHCreateStreamOnFileEx_Import())(
+        FileName,
+        STGM_WRITE | STGM_CREATE,
+        FILE_ATTRIBUTE_NORMAL,
+        TRUE,
+        NULL,
+        &fileStream
+        );
+#else
     status = SHCreateStreamOnFileEx_Import()(
         FileName,
         STGM_WRITE | STGM_CREATE,
@@ -1604,6 +1632,7 @@ HRESULT PhSaveSettingsXmlWrite(
         NULL,
         &fileStream
         );
+#endif
 
     if (HR_FAILED(status))
         return status;
@@ -1613,7 +1642,12 @@ HRESULT PhSaveSettingsXmlWrite(
     {
         IXmlWriter* xmlWriter = NULL;
 
+#ifdef _MSC_VER
+        typedef HRESULT (WINAPI *PCREATE_XML_WRITER)(_In_ REFIID, _Outptr_ PVOID*, _In_opt_ IMalloc*);
+        status = ((PCREATE_XML_WRITER)CreateXmlWriter_Import())(&IID_IXmlWriter, &xmlWriter, NULL);
+#else
         status = CreateXmlWriter_Import()(&IID_IXmlWriter, &xmlWriter, NULL);
+#endif
 
         if (HR_FAILED(status))
             goto CleanupExit;

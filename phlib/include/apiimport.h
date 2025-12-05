@@ -13,6 +13,8 @@
 #ifndef _PH_APIIMPORT_H
 #define _PH_APIIMPORT_H
 
+#include <phbase.h>
+
 #include <sddl.h>
 #include <shlwapi.h>
 #include <userenv.h>
@@ -21,7 +23,12 @@
 
 EXTERN_C_START
 
+#ifdef _MSC_VER
+// MSVC doesn't support typeof in C mode - use PVOID and cast at call sites
+#define PH_DECLARE_IMPORT(Name) PVOID Name##_Import(VOID)
+#else
 #define PH_DECLARE_IMPORT(Name) typeof(&(Name)) Name##_Import(VOID)
+#endif
 
 // Ntdll
 

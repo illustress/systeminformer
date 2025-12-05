@@ -1286,15 +1286,39 @@ VOID PhRegisterHeaderSuperClass(
 
 // Detours export procedure hooks
 
+#ifdef _MSC_VER
+typedef HRESULT (WINAPI *PDRAW_THEME_BACKGROUND)(_In_ HTHEME, _In_ HDC, _In_ int, _In_ int, _In_ LPCRECT, _In_opt_ LPCRECT);
+typedef HRESULT (WINAPI *PDRAW_THEME_BACKGROUND_EX)(_In_ HTHEME, _In_ HDC, _In_ int, _In_ int, _In_ LPCRECT, _In_ const DTBGOPTS*);
+typedef HRESULT (WINAPI *PDRAW_THEME_TEXT)(_In_ HTHEME, _In_ HDC, _In_ int, _In_ int, _In_ LPCWSTR, _In_ int, _In_ DWORD, _In_ DWORD, _In_ LPCRECT);
+typedef HRESULT (WINAPI *PDRAW_THEME_TEXT_EX)(_In_ HTHEME, _In_ HDC, _In_ int, _In_ int, _In_ LPCWSTR, _In_ int, _In_ DWORD, _Inout_ LPRECT, _In_opt_ const DTTOPTS*);
+typedef int (WINAPI *PDRAW_TEXT_W)(_In_ HDC, _In_reads_(cchText) LPCWSTR, _In_ int, _Inout_ LPRECT, _In_ UINT);
+static PDRAW_THEME_BACKGROUND DefaultDrawThemeBackground = NULL;
+static PDRAW_THEME_BACKGROUND_EX DefaultDrawThemeBackgroundEx = NULL;
+static PDRAW_THEME_TEXT DefaultDrawThemeText = NULL;
+static PDRAW_THEME_TEXT_EX DefaultDrawThemeTextEx = NULL;
+static PDRAW_TEXT_W DefaultComCtl32DrawTextW = NULL;
+#else
 static typeof(&DrawThemeBackground) DefaultDrawThemeBackground = NULL;
 static typeof(&DrawThemeBackgroundEx) DefaultDrawThemeBackgroundEx = NULL;
 static typeof(&DrawThemeText) DefaultDrawThemeText = NULL;
 static typeof(&DrawThemeTextEx) DefaultDrawThemeTextEx = NULL;
-static typeof(&DrawTextW) DefaultComCtl32DrawTextW = NULL;
+static PDRAW_TEXT_W DefaultComCtl32DrawTextW = NULL;
+#endif
+#ifdef _MSC_VER
+typedef HRESULT (WINAPI *PTASK_DIALOG_INDIRECT)(_In_ const TASKDIALOGCONFIG*, _Out_opt_ int*, _Out_opt_ int*, _Out_opt_ BOOL*);
+typedef HRESULT (WINAPI *PGET_THEME_COLOR)(_In_ HTHEME, _In_ int, _In_ int, _In_ int, _Out_ COLORREF *);
+typedef BOOL (WINAPI *PSYSTEM_PARAMETERS_INFO_W)(_In_ UINT, _In_ UINT, _Inout_opt_ PVOID, _In_ UINT);
+typedef HWND (WINAPI *PCREATE_WINDOW_EX_W)(_In_ DWORD, _In_opt_ LPCWSTR, _In_opt_ LPCWSTR, _In_ DWORD, _In_ int, _In_ int, _In_ int, _In_ int, _In_opt_ HWND, _In_opt_ HMENU, _In_opt_ HINSTANCE, _In_opt_ LPVOID);
+static PTASK_DIALOG_INDIRECT DefaultTaskDialogIndirect = NULL;
+static PGET_THEME_COLOR DefaultGetThemeColor = NULL;
+static PSYSTEM_PARAMETERS_INFO_W DefaultSystemParametersInfo = NULL;
+static PCREATE_WINDOW_EX_W DefaultCreateWindowEx = NULL;
+#else
 static typeof(&TaskDialogIndirect) DefaultTaskDialogIndirect = NULL;
 static typeof(&GetThemeColor) DefaultGetThemeColor = NULL;
 static typeof(&SystemParametersInfoW) DefaultSystemParametersInfo = NULL;
 static typeof(&CreateWindowExW) DefaultCreateWindowEx = NULL;
+#endif
 
 // uxtheme.dll ordinal 49
 static HTHEME(WINAPI* DefaultOpenNcThemeData)(

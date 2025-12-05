@@ -130,6 +130,18 @@ PVOID PhpImportProcedureNative(
  * \param Module The name of the module.
  * \param Name The name of the procedure.
  */
+#ifdef _MSC_VER
+// MSVC doesn't support typeof in C mode - use PVOID
+#define PH_DEFINE_IMPORT(Module, Name) \
+PVOID Name##_Import(VOID) \
+{ \
+    static PH_INITONCE initOnce = PH_INITONCE_INIT; \
+    static PVOID cache = NULL; \
+    static ULONG_PTR cookie = 0; \
+\
+    return PhpImportProcedure(&initOnce, &cache, &cookie, (Module), (#Name)); \
+}
+#else
 #define PH_DEFINE_IMPORT(Module, Name) \
 typeof(&(Name)) Name##_Import(VOID) \
 { \
@@ -139,6 +151,7 @@ typeof(&(Name)) Name##_Import(VOID) \
 \
     return (typeof(&(Name)))PhpImportProcedure(&initOnce, &cache, &cookie, (Module), (#Name)); \
 }
+#endif
 
 /**
  * Defines an import function for a specified module and procedure for native loading.
@@ -146,6 +159,18 @@ typeof(&(Name)) Name##_Import(VOID) \
  * \param Module The name of the module.
  * \param Name The name of the procedure.
  */
+#ifdef _MSC_VER
+// MSVC doesn't support typeof in C mode - use PVOID
+#define PH_DEFINE_IMPORT_NATIVE(Module, Name) \
+PVOID Name##_Import(VOID) \
+{ \
+    static PH_INITONCE initOnce = PH_INITONCE_INIT; \
+    static PVOID cache = NULL; \
+    static ULONG_PTR cookie = 0; \
+\
+    return PhpImportProcedureNative(&initOnce, &cache, &cookie, (Module), (#Name)); \
+}
+#else
 #define PH_DEFINE_IMPORT_NATIVE(Module, Name) \
 typeof(&(Name)) Name##_Import(VOID) \
 { \
@@ -155,6 +180,7 @@ typeof(&(Name)) Name##_Import(VOID) \
 \
     return (typeof(&(Name)))PhpImportProcedureNative(&initOnce, &cache, &cookie, (Module), (#Name)); \
 }
+#endif
 
 PH_DEFINE_IMPORT(L"ntdll.dll", NtQueryInformationEnlistment);
 PH_DEFINE_IMPORT(L"ntdll.dll", NtQueryInformationResourceManager);
