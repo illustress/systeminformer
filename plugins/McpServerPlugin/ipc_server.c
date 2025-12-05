@@ -10,6 +10,13 @@
 #include "mcpserverplugin.h"
 #include "plugin_handlers.h"
 
+#define MCP_PLUGIN_ERROR_KEY "__plugin_error"
+
+static BOOLEAN PluginAddResultOrError(
+    _In_ PVOID ResponseObject,
+    _In_opt_ PVOID ResultObject
+    );
+
 #define PIPE_NAME L"\\\\.\\pipe\\SystemInformerMcpServer"
 #define PIPE_BUFFER_SIZE (64 * 1024)
 
@@ -330,6 +337,26 @@ NTSTATUS WriteToPipe(
     return STATUS_SUCCESS;
 }
 
+static VOID PluginSetErrorResponse(
+    _Inout_opt_ PVOID ResponseObject,
+    _In_ LONG Code,
+    _In_ PCSTR Message
+    )
+{
+    PVOID error;
+
+    if (!ResponseObject)
+        return;
+
+    error = PhCreateJsonObject();
+    if (!error)
+        return;
+
+    PhAddJsonObjectInt64(error, "code", Code);
+    PhAddJsonObject(error, "message", Message);
+    PhAddJsonObjectValue(ResponseObject, "error", error);
+}
+
 // Process a JSON-RPC request and build response
 VOID ProcessPluginRequest(
     _In_ PVOID RequestObject,
@@ -341,7 +368,6 @@ VOID ProcessPluginRequest(
     PCSTR method = NULL;
     PVOID params = NULL;
     PVOID result = NULL;
-    PVOID error = NULL;
     PVOID id = NULL;
 
     *ResponseObject = NULL;
@@ -352,10 +378,9 @@ VOID ProcessPluginRequest(
     {
         // Invalid request - create error response
         *ResponseObject = PhCreateJsonObject();
-        error = PhCreateJsonObject();
-        PhAddJsonObject(error, "code", "-32600");
-        PhAddJsonObject(error, "message", "Invalid Request");
-        PhAddJsonObjectValue(*ResponseObject, "error", error);
+        if (!*ResponseObject)
+            return;
+        PluginSetErrorResponse(*ResponseObject, -32600, "Invalid Request");
         PhAddJsonObject(*ResponseObject, "jsonrpc", "2.0");
         return;
     }
@@ -365,10 +390,9 @@ VOID ProcessPluginRequest(
     if (!methodUtf8)
     {
         *ResponseObject = PhCreateJsonObject();
-        error = PhCreateJsonObject();
-        PhAddJsonObject(error, "code", "-32603");
-        PhAddJsonObject(error, "message", "Internal error");
-        PhAddJsonObjectValue(*ResponseObject, "error", error);
+        if (!*ResponseObject)
+            return;
+        PluginSetErrorResponse(*ResponseObject, -32603, "Internal error");
         PhAddJsonObject(*ResponseObject, "jsonrpc", "2.0");
         return;
     }
@@ -414,90 +438,251 @@ VOID ProcessPluginRequest(
                 OutputDebugStringA("[McpServerPlugin] IPC: WARNING - result array is EMPTY!\n");
             }
             
-            PhAddJsonObjectValue(*ResponseObject, "result", result);
+            PluginAddResultOrError(*ResponseObject, result);
         }
         else
         {
             OutputDebugStringA("[McpServerPlugin] IPC: HandleGetProcessList returned NULL\n");
-            error = PhCreateJsonObject();
-            PhAddJsonObject(error, "code", "-32603");
-            PhAddJsonObject(error, "message", "Internal error");
-            PhAddJsonObjectValue(*ResponseObject, "error", error);
+            PluginSetErrorResponse(*ResponseObject, -32603, "Internal error");
         }
     }
     else if (_stricmp(method, "get_process_details") == 0)
     {
         result = HandleGetProcessDetails(params);
-        if (result)
-            PhAddJsonObjectValue(*ResponseObject, "result", result);
-        else
+        if (!PluginAddResultOrError(*ResponseObject, result))
         {
-            error = PhCreateJsonObject();
-            PhAddJsonObject(error, "code", "-32603");
-            PhAddJsonObject(error, "message", "Internal error");
-            PhAddJsonObjectValue(*ResponseObject, "error", error);
+            PluginSetErrorResponse(*ResponseObject, -32603, "Internal error");
         }
     }
     else if (_stricmp(method, "get_process_handles") == 0)
     {
         result = HandleGetProcessHandles(params);
-        if (result)
-            PhAddJsonObjectValue(*ResponseObject, "result", result);
-        else
+        if (!PluginAddResultOrError(*ResponseObject, result))
         {
-            error = PhCreateJsonObject();
-            PhAddJsonObject(error, "code", "-32603");
-            PhAddJsonObject(error, "message", "Internal error");
-            PhAddJsonObjectValue(*ResponseObject, "error", error);
+            PluginSetErrorResponse(*ResponseObject, -32603, "Internal error");
         }
     }
     else if (_stricmp(method, "get_process_threads") == 0)
     {
         result = HandleGetProcessThreads(params);
-        if (result)
-            PhAddJsonObjectValue(*ResponseObject, "result", result);
-        else
+        if (!PluginAddResultOrError(*ResponseObject, result))
         {
-            error = PhCreateJsonObject();
-            PhAddJsonObject(error, "code", "-32603");
-            PhAddJsonObject(error, "message", "Internal error");
-            PhAddJsonObjectValue(*ResponseObject, "error", error);
+            PluginSetErrorResponse(*ResponseObject, -32603, "Internal error");
         }
     }
     else if (_stricmp(method, "get_process_modules") == 0)
     {
         result = HandleGetProcessModules(params);
-        if (result)
-            PhAddJsonObjectValue(*ResponseObject, "result", result);
-        else
+        if (!PluginAddResultOrError(*ResponseObject, result))
         {
-            error = PhCreateJsonObject();
-            PhAddJsonObject(error, "code", "-32603");
-            PhAddJsonObject(error, "message", "Internal error");
-            PhAddJsonObjectValue(*ResponseObject, "error", error);
+            PluginSetErrorResponse(*ResponseObject, -32603, "Internal error");
         }
     }
     else if (_stricmp(method, "get_process_memory_regions") == 0)
     {
         result = HandleGetProcessMemoryRegions(params);
-        if (result)
-            PhAddJsonObjectValue(*ResponseObject, "result", result);
-        else
+        if (!PluginAddResultOrError(*ResponseObject, result))
         {
-            error = PhCreateJsonObject();
-            PhAddJsonObject(error, "code", "-32603");
-            PhAddJsonObject(error, "message", "Internal error");
-            PhAddJsonObjectValue(*ResponseObject, "error", error);
+            PluginSetErrorResponse(*ResponseObject, -32603, "Internal error");
+        }
+    }
+    else if (_stricmp(method, "list_open_files") == 0)
+    {
+        result = HandleListOpenFiles(params);
+        if (!PluginAddResultOrError(*ResponseObject, result))
+        {
+            PluginSetErrorResponse(*ResponseObject, -32603, "Internal error");
+        }
+    }
+    else if (_stricmp(method, "get_window_tree") == 0)
+    {
+        result = HandleGetWindowTree(params);
+        if (!PluginAddResultOrError(*ResponseObject, result))
+        {
+            PluginSetErrorResponse(*ResponseObject, -32603, "Internal error");
+        }
+    }
+    else if (_stricmp(method, "list_network_connections") == 0)
+    {
+        result = HandleListNetworkConnections(params);
+        if (!PluginAddResultOrError(*ResponseObject, result))
+        {
+            PluginSetErrorResponse(*ResponseObject, -32603, "Internal error");
+        }
+    }
+    else if (_stricmp(method, "query_process_memory") == 0)
+    {
+        result = HandleQueryProcessMemory(params);
+        if (!PluginAddResultOrError(*ResponseObject, result))
+        {
+            PluginSetErrorResponse(*ResponseObject, -32603, "Internal error");
+        }
+    }
+    else if (_stricmp(method, "get_job_details") == 0)
+    {
+        result = HandleGetJobDetails(params);
+        if (!PluginAddResultOrError(*ResponseObject, result))
+        {
+            PluginSetErrorResponse(*ResponseObject, -32603, "Internal error");
+        }
+    }
+    else if (_stricmp(method, "list_job_members") == 0)
+    {
+        result = HandleListJobMembers(params);
+        if (!PluginAddResultOrError(*ResponseObject, result))
+        {
+            PluginSetErrorResponse(*ResponseObject, -32603, "Internal error");
+        }
+    }
+    else if (_stricmp(method, "suspend_process") == 0)
+    {
+        result = HandleSuspendProcess(params);
+        if (!PluginAddResultOrError(*ResponseObject, result))
+        {
+            PluginSetErrorResponse(*ResponseObject, -32603, "Internal error");
+        }
+    }
+    else if (_stricmp(method, "resume_process") == 0)
+    {
+        result = HandleResumeProcess(params);
+        if (!PluginAddResultOrError(*ResponseObject, result))
+        {
+            PluginSetErrorResponse(*ResponseObject, -32603, "Internal error");
+        }
+    }
+    else if (_stricmp(method, "capture_minidump") == 0)
+    {
+        result = HandleCaptureMinidump(params);
+        if (!PluginAddResultOrError(*ResponseObject, result))
+        {
+            PluginSetErrorResponse(*ResponseObject, -32603, "Internal error");
+        }
+    }
+    else if (_stricmp(method, "list_services_by_process") == 0)
+    {
+        result = HandleListServicesByProcess(params);
+        if (!PluginAddResultOrError(*ResponseObject, result))
+        {
+            PluginSetErrorResponse(*ResponseObject, -32603, "Internal error");
+        }
+    }
+    else if (_stricmp(method, "search_modules") == 0)
+    {
+        result = HandleSearchModules(params);
+        if (!PluginAddResultOrError(*ResponseObject, result))
+        {
+            PluginSetErrorResponse(*ResponseObject, -32603, "Internal error");
+        }
+    }
+    else if (_stricmp(method, "list_process_modules_by_signature") == 0)
+    {
+        result = HandleListProcessModulesBySignature(params);
+        if (!PluginAddResultOrError(*ResponseObject, result))
+        {
+            PluginSetErrorResponse(*ResponseObject, -32603, "Internal error");
+        }
+    }
+    else if (_stricmp(method, "query_module_exports") == 0)
+    {
+        result = HandleQueryModuleExports(params);
+        if (!PluginAddResultOrError(*ResponseObject, result))
+        {
+            PluginSetErrorResponse(*ResponseObject, -32603, "Internal error");
+        }
+    }
+    else if (_stricmp(method, "query_module_imports") == 0)
+    {
+        result = HandleQueryModuleImports(params);
+        if (!PluginAddResultOrError(*ResponseObject, result))
+        {
+            PluginSetErrorResponse(*ResponseObject, -32603, "Internal error");
+        }
+    }
+    else if (_stricmp(method, "capture_thread_stack") == 0)
+    {
+        result = HandleCaptureThreadStack(params);
+        if (!PluginAddResultOrError(*ResponseObject, result))
+        {
+            PluginSetErrorResponse(*ResponseObject, -32603, "Internal error");
+        }
+    }
+    else if (_stricmp(method, "query_thread_waits") == 0)
+    {
+        result = HandleQueryThreadWaits(params);
+        if (!PluginAddResultOrError(*ResponseObject, result))
+        {
+            PluginSetErrorResponse(*ResponseObject, -32603, "Internal error");
+        }
+    }
+    else if (_stricmp(method, "dump_token_info") == 0)
+    {
+        result = HandleDumpTokenInfo(params);
+        if (!PluginAddResultOrError(*ResponseObject, result))
+        {
+            PluginSetErrorResponse(*ResponseObject, -32603, "Internal error");
+        }
+    }
+    else if (_stricmp(method, "list_performance_counters") == 0)
+    {
+        result = HandleListPerformanceCounters(params);
+        if (!PluginAddResultOrError(*ResponseObject, result))
+        {
+            PluginSetErrorResponse(*ResponseObject, -32603, "Internal error");
+        }
+    }
+    else if (_stricmp(method, "query_memory_usage") == 0)
+    {
+        result = HandleQueryMemoryUsage(params);
+        if (!PluginAddResultOrError(*ResponseObject, result))
+        {
+            PluginSetErrorResponse(*ResponseObject, -32603, "Internal error");
+        }
+    }
+    else if (_stricmp(method, "enumerate_apc_queue") == 0)
+    {
+        result = HandleEnumerateApcQueue(params);
+        if (!PluginAddResultOrError(*ResponseObject, result))
+        {
+            PluginSetErrorResponse(*ResponseObject, -32603, "Internal error");
+        }
+    }
+    else if (_stricmp(method, "monitor_process_events") == 0)
+    {
+        result = HandleMonitorProcessEvents(params);
+        if (!PluginAddResultOrError(*ResponseObject, result))
+        {
+            PluginSetErrorResponse(*ResponseObject, -32603, "Internal error");
         }
     }
     else
     {
         // Method not found
-        error = PhCreateJsonObject();
-        PhAddJsonObject(error, "code", "-32601");
-        PhAddJsonObject(error, "message", "Method not found");
-        PhAddJsonObjectValue(*ResponseObject, "error", error);
+        PluginSetErrorResponse(*ResponseObject, -32601, "Method not found");
     }
 
     PhDereferenceObject(methodUtf8);
+}
+static BOOLEAN PluginAddResultOrError(
+    _In_ PVOID ResponseObject,
+    _In_opt_ PVOID ResultObject
+    )
+{
+    PVOID pluginError;
+
+    if (!ResultObject)
+        return FALSE;
+
+    pluginError = PhGetJsonObject(ResultObject, MCP_PLUGIN_ERROR_KEY);
+    if (pluginError)
+    {
+        json_object_get(pluginError);
+        PhFreeJsonObject(ResultObject);
+        PhAddJsonObjectValue(ResponseObject, "error", pluginError);
+    }
+    else
+    {
+        PhAddJsonObjectValue(ResponseObject, "result", ResultObject);
+    }
+
+    return TRUE;
 }

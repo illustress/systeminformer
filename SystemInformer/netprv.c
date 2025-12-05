@@ -24,19 +24,6 @@
 
 #include <trace.h>
 
-typedef struct _PH_NETWORK_CONNECTION
-{
-    ULONG ProtocolType;
-    PH_IP_ENDPOINT LocalEndpoint;
-    PH_IP_ENDPOINT RemoteEndpoint;
-    MIB_TCP_STATE State;
-    HANDLE ProcessId;
-    LARGE_INTEGER CreateTime;
-    ULONGLONG OwnerInfo[PH_NETWORK_OWNER_INFO_SIZE];
-    ULONG LocalScopeId; // Ipv6
-    ULONG RemoteScopeId; // Ipv6
-} PH_NETWORK_CONNECTION, *PPH_NETWORK_CONNECTION;
-
 typedef struct _PH_NETWORK_ITEM_QUERY_DATA
 {
     SLIST_ENTRY ListEntry;
@@ -1531,6 +1518,7 @@ BOOLEAN PhGetNetworkConnections(
     _Out_ PULONG NumberOfConnections
     )
 {
+    PVOID iphlpapi;
     PVOID table;
     ULONG tableSize;
     PMIB_TCPTABLE_OWNER_MODULE tcp4Table;
@@ -1547,6 +1535,22 @@ BOOLEAN PhGetNetworkConnections(
     ULONG count = 0;
     ULONG index = 0;
     PPH_NETWORK_CONNECTION connections;
+
+    if (!NetworkImportDone)
+    {
+        if (iphlpapi = PhLoadLibrary(L"iphlpapi.dll"))
+        {
+            GetExtendedTcpTable_I = PhGetDllBaseProcedureAddress(iphlpapi, "GetExtendedTcpTable", 0);
+            GetExtendedUdpTable_I = PhGetDllBaseProcedureAddress(iphlpapi, "GetExtendedUdpTable", 0);
+            GetBoundTcpEndpointTable_I = PhGetDllBaseProcedureAddress(iphlpapi, "InternalGetBoundTcpEndpointTable", 0);
+            GetBoundTcp6EndpointTable_I = PhGetDllBaseProcedureAddress(iphlpapi, "InternalGetBoundTcp6EndpointTable", 0);
+        }
+
+        NetworkImportDone = TRUE;
+    }
+
+    if (!GetExtendedTcpTable_I || !GetExtendedUdpTable_I)
+        return FALSE;
 
     // TCP IPv4
 

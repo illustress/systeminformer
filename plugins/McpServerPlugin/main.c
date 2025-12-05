@@ -90,6 +90,10 @@ VOID NTAPI LoadCallback(
         McpServerIsRunning = FALSE;
         McpServerThreadHandle = NULL;
     }
+
+    // Step 3: Note: Network provider enabling removed - we use PhGetNetworkConnections
+    // directly in plugin_handlers.c which doesn't require the provider to be running.
+    // This allows network connection enumeration to work even when the network monitor isn't active.
 }
 
 _Function_class_(PH_CALLBACK_FUNCTION)

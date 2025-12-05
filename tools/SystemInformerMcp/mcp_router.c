@@ -58,12 +58,24 @@ static VOID HandleToolsList(
     PVOID toolObject = NULL;
     PVOID inputSchema = NULL;
     PVOID properties = NULL;
+    PVOID requiredArray = NULL;
     PVOID id = NULL;
+    PVOID processIdProperty = NULL;
+    PVOID processIdPropertyOptional = NULL;
+    PVOID moduleNameProperty = NULL;
+    PVOID moduleNamePropertyRequired = NULL;
+    PVOID moduleHashProperty = NULL;
+    PVOID dumpTypeProperty = NULL;
+    PVOID addressProperty = NULL;
+    PVOID sizeProperty = NULL;
+    PVOID threadIdProperty = NULL;
+    PVOID filtersProperty = NULL;
+    PVOID durationProperty = NULL;
+    PVOID companyNameProperty = NULL;
 
     *ResponseObject = PhCreateJsonObject();
     PhAddJsonObject(*ResponseObject, "jsonrpc", "2.0");
 
-    // Extract id from request
     id = PhGetJsonObject(RequestObject, "id");
     if (id)
     {
@@ -71,13 +83,14 @@ static VOID HandleToolsList(
         PhAddJsonObjectValue(*ResponseObject, "id", id);
     }
 
-    // Build tools array
     toolsArray = PhCreateJsonArray();
 
-    // Tool 1: listProcesses
+    // Helper lambdas would be nice, but we inline to keep dependencies simple.
+
+    // listProcesses
     toolObject = PhCreateJsonObject();
     PhAddJsonObject(toolObject, "name", "listProcesses");
-    PhAddJsonObject(toolObject, "description", "List all running processes");
+    PhAddJsonObject(toolObject, "description", "List all running processes.");
     inputSchema = PhCreateJsonObject();
     PhAddJsonObject(inputSchema, "type", "object");
     properties = PhCreateJsonObject();
@@ -85,25 +98,28 @@ static VOID HandleToolsList(
     PhAddJsonObjectValue(toolObject, "inputSchema", inputSchema);
     PhAddJsonArrayObject(toolsArray, toolObject);
 
-    // Tool 2: getProcessDetails
+    // getProcessDetails
     toolObject = PhCreateJsonObject();
     PhAddJsonObject(toolObject, "name", "getProcessDetails");
-    PhAddJsonObject(toolObject, "description", "Get detailed information about a specific process");
+    PhAddJsonObject(toolObject, "description", "Get detailed information about a specific process.");
     inputSchema = PhCreateJsonObject();
     PhAddJsonObject(inputSchema, "type", "object");
     properties = PhCreateJsonObject();
-    PVOID processIdProperty = PhCreateJsonObject();
+    processIdProperty = PhCreateJsonObject();
     PhAddJsonObject(processIdProperty, "type", "number");
     PhAddJsonObject(processIdProperty, "description", "Process ID");
     PhAddJsonObjectValue(properties, "processId", processIdProperty);
     PhAddJsonObjectValue(inputSchema, "properties", properties);
+    requiredArray = PhCreateJsonArray();
+    PhAddJsonArrayObject(requiredArray, json_object_new_string("processId"));
+    PhAddJsonObjectValue(inputSchema, "required", requiredArray);
     PhAddJsonObjectValue(toolObject, "inputSchema", inputSchema);
     PhAddJsonArrayObject(toolsArray, toolObject);
 
-    // Tool 3: getProcessHandles
+    // getProcessHandles
     toolObject = PhCreateJsonObject();
     PhAddJsonObject(toolObject, "name", "getProcessHandles");
-    PhAddJsonObject(toolObject, "description", "Get a list of handles for a specific process");
+    PhAddJsonObject(toolObject, "description", "Enumerate handles opened by a process.");
     inputSchema = PhCreateJsonObject();
     PhAddJsonObject(inputSchema, "type", "object");
     properties = PhCreateJsonObject();
@@ -112,13 +128,16 @@ static VOID HandleToolsList(
     PhAddJsonObject(processIdProperty, "description", "Process ID");
     PhAddJsonObjectValue(properties, "processId", processIdProperty);
     PhAddJsonObjectValue(inputSchema, "properties", properties);
+    requiredArray = PhCreateJsonArray();
+    PhAddJsonArrayObject(requiredArray, json_object_new_string("processId"));
+    PhAddJsonObjectValue(inputSchema, "required", requiredArray);
     PhAddJsonObjectValue(toolObject, "inputSchema", inputSchema);
     PhAddJsonArrayObject(toolsArray, toolObject);
 
-    // Tool 4: listThreads
+    // listThreads
     toolObject = PhCreateJsonObject();
     PhAddJsonObject(toolObject, "name", "listThreads");
-    PhAddJsonObject(toolObject, "description", "List all threads for a specific process");
+    PhAddJsonObject(toolObject, "description", "List threads for a specific process.");
     inputSchema = PhCreateJsonObject();
     PhAddJsonObject(inputSchema, "type", "object");
     properties = PhCreateJsonObject();
@@ -127,13 +146,16 @@ static VOID HandleToolsList(
     PhAddJsonObject(processIdProperty, "description", "Process ID");
     PhAddJsonObjectValue(properties, "processId", processIdProperty);
     PhAddJsonObjectValue(inputSchema, "properties", properties);
+    requiredArray = PhCreateJsonArray();
+    PhAddJsonArrayObject(requiredArray, json_object_new_string("processId"));
+    PhAddJsonObjectValue(inputSchema, "required", requiredArray);
     PhAddJsonObjectValue(toolObject, "inputSchema", inputSchema);
     PhAddJsonArrayObject(toolsArray, toolObject);
 
-    // Tool 5: listModules
+    // listModules
     toolObject = PhCreateJsonObject();
     PhAddJsonObject(toolObject, "name", "listModules");
-    PhAddJsonObject(toolObject, "description", "List all loaded modules/DLLs for a specific process");
+    PhAddJsonObject(toolObject, "description", "List modules/DLLs loaded in a process.");
     inputSchema = PhCreateJsonObject();
     PhAddJsonObject(inputSchema, "type", "object");
     properties = PhCreateJsonObject();
@@ -142,13 +164,16 @@ static VOID HandleToolsList(
     PhAddJsonObject(processIdProperty, "description", "Process ID");
     PhAddJsonObjectValue(properties, "processId", processIdProperty);
     PhAddJsonObjectValue(inputSchema, "properties", properties);
+    requiredArray = PhCreateJsonArray();
+    PhAddJsonArrayObject(requiredArray, json_object_new_string("processId"));
+    PhAddJsonObjectValue(inputSchema, "required", requiredArray);
     PhAddJsonObjectValue(toolObject, "inputSchema", inputSchema);
     PhAddJsonArrayObject(toolsArray, toolObject);
 
-    // Tool 6: listMemoryRegions
+    // listMemoryRegions
     toolObject = PhCreateJsonObject();
     PhAddJsonObject(toolObject, "name", "listMemoryRegions");
-    PhAddJsonObject(toolObject, "description", "List all memory regions for a specific process");
+    PhAddJsonObject(toolObject, "description", "List memory regions for a process.");
     inputSchema = PhCreateJsonObject();
     PhAddJsonObject(inputSchema, "type", "object");
     properties = PhCreateJsonObject();
@@ -157,15 +182,427 @@ static VOID HandleToolsList(
     PhAddJsonObject(processIdProperty, "description", "Process ID");
     PhAddJsonObjectValue(properties, "processId", processIdProperty);
     PhAddJsonObjectValue(inputSchema, "properties", properties);
+    requiredArray = PhCreateJsonArray();
+    PhAddJsonArrayObject(requiredArray, json_object_new_string("processId"));
+    PhAddJsonObjectValue(inputSchema, "required", requiredArray);
     PhAddJsonObjectValue(toolObject, "inputSchema", inputSchema);
     PhAddJsonArrayObject(toolsArray, toolObject);
 
-    // Add tools array to result
+    // listNetworkConnections
+    toolObject = PhCreateJsonObject();
+    PhAddJsonObject(toolObject, "name", "listNetworkConnections");
+    PhAddJsonObject(toolObject, "description", "Surface TCP/UDP endpoints (optionally filtered by process).");
+    inputSchema = PhCreateJsonObject();
+    PhAddJsonObject(inputSchema, "type", "object");
+    properties = PhCreateJsonObject();
+    processIdPropertyOptional = PhCreateJsonObject();
+    PhAddJsonObject(processIdPropertyOptional, "type", "number");
+    PhAddJsonObject(processIdPropertyOptional, "description", "Process ID (optional)");
+    PhAddJsonObjectValue(properties, "processId", processIdPropertyOptional);
+    PhAddJsonObjectValue(inputSchema, "properties", properties);
+    PhAddJsonObjectValue(toolObject, "inputSchema", inputSchema);
+    PhAddJsonArrayObject(toolsArray, toolObject);
+
+    // listOpenFiles
+    toolObject = PhCreateJsonObject();
+    PhAddJsonObject(toolObject, "name", "listOpenFiles");
+    PhAddJsonObject(toolObject, "description", "Enumerate file handles for a process or system-wide.");
+    inputSchema = PhCreateJsonObject();
+    PhAddJsonObject(inputSchema, "type", "object");
+    properties = PhCreateJsonObject();
+    processIdPropertyOptional = PhCreateJsonObject();
+    PhAddJsonObject(processIdPropertyOptional, "type", "number");
+    PhAddJsonObject(processIdPropertyOptional, "description", "Process ID (optional)");
+    PhAddJsonObjectValue(properties, "processId", processIdPropertyOptional);
+    PhAddJsonObjectValue(inputSchema, "properties", properties);
+    PhAddJsonObjectValue(toolObject, "inputSchema", inputSchema);
+    PhAddJsonArrayObject(toolsArray, toolObject);
+
+    // getJobDetails
+    toolObject = PhCreateJsonObject();
+    PhAddJsonObject(toolObject, "name", "getJobDetails");
+    PhAddJsonObject(toolObject, "description", "Report the job object attached to a process.");
+    inputSchema = PhCreateJsonObject();
+    PhAddJsonObject(inputSchema, "type", "object");
+    properties = PhCreateJsonObject();
+    processIdProperty = PhCreateJsonObject();
+    PhAddJsonObject(processIdProperty, "type", "number");
+    PhAddJsonObject(processIdProperty, "description", "Process ID");
+    PhAddJsonObjectValue(properties, "processId", processIdProperty);
+    PhAddJsonObjectValue(inputSchema, "properties", properties);
+    requiredArray = PhCreateJsonArray();
+    PhAddJsonArrayObject(requiredArray, json_object_new_string("processId"));
+    PhAddJsonObjectValue(inputSchema, "required", requiredArray);
+    PhAddJsonObjectValue(toolObject, "inputSchema", inputSchema);
+    PhAddJsonArrayObject(toolsArray, toolObject);
+
+    // listJobMembers
+    toolObject = PhCreateJsonObject();
+    PhAddJsonObject(toolObject, "name", "listJobMembers");
+    PhAddJsonObject(toolObject, "description", "List all processes within the same job object.");
+    inputSchema = PhCreateJsonObject();
+    PhAddJsonObject(inputSchema, "type", "object");
+    properties = PhCreateJsonObject();
+    processIdProperty = PhCreateJsonObject();
+    PhAddJsonObject(processIdProperty, "type", "number");
+    PhAddJsonObject(processIdProperty, "description", "Process ID");
+    PhAddJsonObjectValue(properties, "processId", processIdProperty);
+    PhAddJsonObjectValue(inputSchema, "properties", properties);
+    requiredArray = PhCreateJsonArray();
+    PhAddJsonArrayObject(requiredArray, json_object_new_string("processId"));
+    PhAddJsonObjectValue(inputSchema, "required", requiredArray);
+    PhAddJsonObjectValue(toolObject, "inputSchema", inputSchema);
+    PhAddJsonArrayObject(toolsArray, toolObject);
+
+    // captureMinidump
+    toolObject = PhCreateJsonObject();
+    PhAddJsonObject(toolObject, "name", "captureMinidump");
+    PhAddJsonObject(toolObject, "description", "Capture a diagnostic dump for a process.");
+    inputSchema = PhCreateJsonObject();
+    PhAddJsonObject(inputSchema, "type", "object");
+    properties = PhCreateJsonObject();
+    processIdProperty = PhCreateJsonObject();
+    PhAddJsonObject(processIdProperty, "type", "number");
+    PhAddJsonObject(processIdProperty, "description", "Process ID");
+    PhAddJsonObjectValue(properties, "processId", processIdProperty);
+    dumpTypeProperty = PhCreateJsonObject();
+    PhAddJsonObject(dumpTypeProperty, "type", "string");
+    PhAddJsonObject(dumpTypeProperty, "description", "Dump type: mini, normal, or full (default mini)");
+    PhAddJsonObjectValue(properties, "dumpType", dumpTypeProperty);
+    PhAddJsonObjectValue(inputSchema, "properties", properties);
+    requiredArray = PhCreateJsonArray();
+    PhAddJsonArrayObject(requiredArray, json_object_new_string("processId"));
+    PhAddJsonObjectValue(inputSchema, "required", requiredArray);
+    PhAddJsonObjectValue(toolObject, "inputSchema", inputSchema);
+    PhAddJsonArrayObject(toolsArray, toolObject);
+
+    // queryProcessMemory
+    toolObject = PhCreateJsonObject();
+    PhAddJsonObject(toolObject, "name", "queryProcessMemory");
+    PhAddJsonObject(toolObject, "description", "Read a region of a process's virtual address space.");
+    inputSchema = PhCreateJsonObject();
+    PhAddJsonObject(inputSchema, "type", "object");
+    properties = PhCreateJsonObject();
+    processIdProperty = PhCreateJsonObject();
+    PhAddJsonObject(processIdProperty, "type", "number");
+    PhAddJsonObject(processIdProperty, "description", "Process ID");
+    PhAddJsonObjectValue(properties, "processId", processIdProperty);
+    addressProperty = PhCreateJsonObject();
+    PhAddJsonObject(addressProperty, "type", "string");
+    PhAddJsonObject(addressProperty, "description", "Base address (hex string)");
+    PhAddJsonObjectValue(properties, "address", addressProperty);
+    sizeProperty = PhCreateJsonObject();
+    PhAddJsonObject(sizeProperty, "type", "number");
+    PhAddJsonObject(sizeProperty, "description", "Size in bytes (max 65536)");
+    PhAddJsonObjectValue(properties, "size", sizeProperty);
+    PhAddJsonObjectValue(inputSchema, "properties", properties);
+    requiredArray = PhCreateJsonArray();
+    PhAddJsonArrayObject(requiredArray, json_object_new_string("processId"));
+    PhAddJsonArrayObject(requiredArray, json_object_new_string("address"));
+    PhAddJsonArrayObject(requiredArray, json_object_new_string("size"));
+    PhAddJsonObjectValue(inputSchema, "required", requiredArray);
+    PhAddJsonObjectValue(toolObject, "inputSchema", inputSchema);
+    PhAddJsonArrayObject(toolsArray, toolObject);
+
+    // suspendProcess
+    toolObject = PhCreateJsonObject();
+    PhAddJsonObject(toolObject, "name", "suspendProcess");
+    PhAddJsonObject(toolObject, "description", "Suspend all threads in a process.");
+    inputSchema = PhCreateJsonObject();
+    PhAddJsonObject(inputSchema, "type", "object");
+    properties = PhCreateJsonObject();
+    processIdProperty = PhCreateJsonObject();
+    PhAddJsonObject(processIdProperty, "type", "number");
+    PhAddJsonObject(processIdProperty, "description", "Process ID");
+    PhAddJsonObjectValue(properties, "processId", processIdProperty);
+    PhAddJsonObjectValue(inputSchema, "properties", properties);
+    requiredArray = PhCreateJsonArray();
+    PhAddJsonArrayObject(requiredArray, json_object_new_string("processId"));
+    PhAddJsonObjectValue(inputSchema, "required", requiredArray);
+    PhAddJsonObjectValue(toolObject, "inputSchema", inputSchema);
+    PhAddJsonArrayObject(toolsArray, toolObject);
+
+    // resumeProcess
+    toolObject = PhCreateJsonObject();
+    PhAddJsonObject(toolObject, "name", "resumeProcess");
+    PhAddJsonObject(toolObject, "description", "Resume suspended threads in a process.");
+    inputSchema = PhCreateJsonObject();
+    PhAddJsonObject(inputSchema, "type", "object");
+    properties = PhCreateJsonObject();
+    processIdProperty = PhCreateJsonObject();
+    PhAddJsonObject(processIdProperty, "type", "number");
+    PhAddJsonObject(processIdProperty, "description", "Process ID");
+    PhAddJsonObjectValue(properties, "processId", processIdProperty);
+    PhAddJsonObjectValue(inputSchema, "properties", properties);
+    requiredArray = PhCreateJsonArray();
+    PhAddJsonArrayObject(requiredArray, json_object_new_string("processId"));
+    PhAddJsonObjectValue(inputSchema, "required", requiredArray);
+    PhAddJsonObjectValue(toolObject, "inputSchema", inputSchema);
+    PhAddJsonArrayObject(toolsArray, toolObject);
+
+    // listServicesByProcess
+    toolObject = PhCreateJsonObject();
+    PhAddJsonObject(toolObject, "name", "listServicesByProcess");
+    PhAddJsonObject(toolObject, "description", "List services hosted by the specified process.");
+    inputSchema = PhCreateJsonObject();
+    PhAddJsonObject(inputSchema, "type", "object");
+    properties = PhCreateJsonObject();
+    processIdProperty = PhCreateJsonObject();
+    PhAddJsonObject(processIdProperty, "type", "number");
+    PhAddJsonObject(processIdProperty, "description", "Process ID");
+    PhAddJsonObjectValue(properties, "processId", processIdProperty);
+    PhAddJsonObjectValue(inputSchema, "properties", properties);
+    requiredArray = PhCreateJsonArray();
+    PhAddJsonArrayObject(requiredArray, json_object_new_string("processId"));
+    PhAddJsonObjectValue(inputSchema, "required", requiredArray);
+    PhAddJsonObjectValue(toolObject, "inputSchema", inputSchema);
+    PhAddJsonArrayObject(toolsArray, toolObject);
+
+    // searchModules
+    toolObject = PhCreateJsonObject();
+    PhAddJsonObject(toolObject, "name", "searchModules");
+    PhAddJsonObject(toolObject, "description", "Search loaded modules by name or hash.");
+    inputSchema = PhCreateJsonObject();
+    PhAddJsonObject(inputSchema, "type", "object");
+    properties = PhCreateJsonObject();
+    processIdPropertyOptional = PhCreateJsonObject();
+    PhAddJsonObject(processIdPropertyOptional, "type", "number");
+    PhAddJsonObject(processIdPropertyOptional, "description", "Process ID (optional)");
+    PhAddJsonObjectValue(properties, "processId", processIdPropertyOptional);
+    moduleNameProperty = PhCreateJsonObject();
+    PhAddJsonObject(moduleNameProperty, "type", "string");
+    PhAddJsonObject(moduleNameProperty, "description", "Module name/prefix");
+    PhAddJsonObjectValue(properties, "moduleName", moduleNameProperty);
+    moduleHashProperty = PhCreateJsonObject();
+    PhAddJsonObject(moduleHashProperty, "type", "string");
+    PhAddJsonObject(moduleHashProperty, "description", "Module hash");
+    PhAddJsonObjectValue(properties, "moduleHash", moduleHashProperty);
+    PhAddJsonObjectValue(inputSchema, "properties", properties);
+    PhAddJsonObjectValue(toolObject, "inputSchema", inputSchema);
+    PhAddJsonArrayObject(toolsArray, toolObject);
+
+    // getWindowTree
+    toolObject = PhCreateJsonObject();
+    PhAddJsonObject(toolObject, "name", "getWindowTree");
+    PhAddJsonObject(toolObject, "description", "List top-level windows for a GUI process.");
+    inputSchema = PhCreateJsonObject();
+    PhAddJsonObject(inputSchema, "type", "object");
+    properties = PhCreateJsonObject();
+    processIdProperty = PhCreateJsonObject();
+    PhAddJsonObject(processIdProperty, "type", "number");
+    PhAddJsonObject(processIdProperty, "description", "Process ID");
+    PhAddJsonObjectValue(properties, "processId", processIdProperty);
+    PhAddJsonObjectValue(inputSchema, "properties", properties);
+    requiredArray = PhCreateJsonArray();
+    PhAddJsonArrayObject(requiredArray, json_object_new_string("processId"));
+    PhAddJsonObjectValue(inputSchema, "required", requiredArray);
+    PhAddJsonObjectValue(toolObject, "inputSchema", inputSchema);
+    PhAddJsonArrayObject(toolsArray, toolObject);
+
+    // queryModuleExports
+    toolObject = PhCreateJsonObject();
+    PhAddJsonObject(toolObject, "name", "queryModuleExports");
+    PhAddJsonObject(toolObject, "description", "Dump a module's export table.");
+    inputSchema = PhCreateJsonObject();
+    PhAddJsonObject(inputSchema, "type", "object");
+    properties = PhCreateJsonObject();
+    processIdProperty = PhCreateJsonObject();
+    PhAddJsonObject(processIdProperty, "type", "number");
+    PhAddJsonObject(processIdProperty, "description", "Process ID");
+    PhAddJsonObjectValue(properties, "processId", processIdProperty);
+    moduleNamePropertyRequired = PhCreateJsonObject();
+    PhAddJsonObject(moduleNamePropertyRequired, "type", "string");
+    PhAddJsonObject(moduleNamePropertyRequired, "description", "Module name");
+    PhAddJsonObjectValue(properties, "moduleName", moduleNamePropertyRequired);
+    PhAddJsonObjectValue(inputSchema, "properties", properties);
+    requiredArray = PhCreateJsonArray();
+    PhAddJsonArrayObject(requiredArray, json_object_new_string("processId"));
+    PhAddJsonArrayObject(requiredArray, json_object_new_string("moduleName"));
+    PhAddJsonObjectValue(inputSchema, "required", requiredArray);
+    PhAddJsonObjectValue(toolObject, "inputSchema", inputSchema);
+    PhAddJsonArrayObject(toolsArray, toolObject);
+
+    // queryModuleImports
+    toolObject = PhCreateJsonObject();
+    PhAddJsonObject(toolObject, "name", "queryModuleImports");
+    PhAddJsonObject(toolObject, "description", "List imported DLLs/functions from a module.");
+    inputSchema = PhCreateJsonObject();
+    PhAddJsonObject(inputSchema, "type", "object");
+    properties = PhCreateJsonObject();
+    processIdProperty = PhCreateJsonObject();
+    PhAddJsonObject(processIdProperty, "type", "number");
+    PhAddJsonObject(processIdProperty, "description", "Process ID");
+    PhAddJsonObjectValue(properties, "processId", processIdProperty);
+    moduleNamePropertyRequired = PhCreateJsonObject();
+    PhAddJsonObject(moduleNamePropertyRequired, "type", "string");
+    PhAddJsonObject(moduleNamePropertyRequired, "description", "Module name");
+    PhAddJsonObjectValue(properties, "moduleName", moduleNamePropertyRequired);
+    PhAddJsonObjectValue(inputSchema, "properties", properties);
+    requiredArray = PhCreateJsonArray();
+    PhAddJsonArrayObject(requiredArray, json_object_new_string("processId"));
+    PhAddJsonArrayObject(requiredArray, json_object_new_string("moduleName"));
+    PhAddJsonObjectValue(inputSchema, "required", requiredArray);
+    PhAddJsonObjectValue(toolObject, "inputSchema", inputSchema);
+    PhAddJsonArrayObject(toolsArray, toolObject);
+
+    // captureThreadStack
+    toolObject = PhCreateJsonObject();
+    PhAddJsonObject(toolObject, "name", "captureThreadStack");
+    PhAddJsonObject(toolObject, "description", "Capture stack traces for one or all threads in a process.");
+    inputSchema = PhCreateJsonObject();
+    PhAddJsonObject(inputSchema, "type", "object");
+    properties = PhCreateJsonObject();
+    processIdProperty = PhCreateJsonObject();
+    PhAddJsonObject(processIdProperty, "type", "number");
+    PhAddJsonObject(processIdProperty, "description", "Process ID");
+    PhAddJsonObjectValue(properties, "processId", processIdProperty);
+    threadIdProperty = PhCreateJsonObject();
+    PhAddJsonObject(threadIdProperty, "type", "number");
+    PhAddJsonObject(threadIdProperty, "description", "Thread ID (optional)");
+    PhAddJsonObjectValue(properties, "threadId", threadIdProperty);
+    PhAddJsonObjectValue(inputSchema, "properties", properties);
+    requiredArray = PhCreateJsonArray();
+    PhAddJsonArrayObject(requiredArray, json_object_new_string("processId"));
+    PhAddJsonObjectValue(inputSchema, "required", requiredArray);
+    PhAddJsonObjectValue(toolObject, "inputSchema", inputSchema);
+    PhAddJsonArrayObject(toolsArray, toolObject);
+
+    // monitorProcessEvents
+    toolObject = PhCreateJsonObject();
+    PhAddJsonObject(toolObject, "name", "monitorProcessEvents");
+    PhAddJsonObject(toolObject, "description", "Monitor process start/exit events with optional filters.");
+    inputSchema = PhCreateJsonObject();
+    PhAddJsonObject(inputSchema, "type", "object");
+    properties = PhCreateJsonObject();
+    filtersProperty = PhCreateJsonObject();
+    PhAddJsonObject(filtersProperty, "type", "object");
+    PhAddJsonObject(filtersProperty, "description", "Optional filters (name, session, eventTypes)");
+    PhAddJsonObjectValue(properties, "filters", filtersProperty);
+    durationProperty = PhCreateJsonObject();
+    PhAddJsonObject(durationProperty, "type", "number");
+    PhAddJsonObject(durationProperty, "description", "Duration in seconds (0 for snapshot, default 60)");
+    PhAddJsonObjectValue(properties, "duration", durationProperty);
+    PhAddJsonObjectValue(inputSchema, "properties", properties);
+    PhAddJsonObjectValue(toolObject, "inputSchema", inputSchema);
+    PhAddJsonArrayObject(toolsArray, toolObject);
+
+    // dumpTokenInfo
+    toolObject = PhCreateJsonObject();
+    PhAddJsonObject(toolObject, "name", "dumpTokenInfo");
+    PhAddJsonObject(toolObject, "description", "Return security token details for a process.");
+    inputSchema = PhCreateJsonObject();
+    PhAddJsonObject(inputSchema, "type", "object");
+    properties = PhCreateJsonObject();
+    processIdProperty = PhCreateJsonObject();
+    PhAddJsonObject(processIdProperty, "type", "number");
+    PhAddJsonObject(processIdProperty, "description", "Process ID");
+    PhAddJsonObjectValue(properties, "processId", processIdProperty);
+    PhAddJsonObjectValue(inputSchema, "properties", properties);
+    requiredArray = PhCreateJsonArray();
+    PhAddJsonArrayObject(requiredArray, json_object_new_string("processId"));
+    PhAddJsonObjectValue(inputSchema, "required", requiredArray);
+    PhAddJsonObjectValue(toolObject, "inputSchema", inputSchema);
+    PhAddJsonArrayObject(toolsArray, toolObject);
+
+    // listPerformanceCounters
+    toolObject = PhCreateJsonObject();
+    PhAddJsonObject(toolObject, "name", "listPerformanceCounters");
+    PhAddJsonObject(toolObject, "description", "Return per-process performance counters (IO, faults, CPU).");
+    inputSchema = PhCreateJsonObject();
+    PhAddJsonObject(inputSchema, "type", "object");
+    properties = PhCreateJsonObject();
+    processIdProperty = PhCreateJsonObject();
+    PhAddJsonObject(processIdProperty, "type", "number");
+    PhAddJsonObject(processIdProperty, "description", "Process ID");
+    PhAddJsonObjectValue(properties, "processId", processIdProperty);
+    PhAddJsonObjectValue(inputSchema, "properties", properties);
+    requiredArray = PhCreateJsonArray();
+    PhAddJsonArrayObject(requiredArray, json_object_new_string("processId"));
+    PhAddJsonObjectValue(inputSchema, "required", requiredArray);
+    PhAddJsonObjectValue(toolObject, "inputSchema", inputSchema);
+    PhAddJsonArrayObject(toolsArray, toolObject);
+
+    // queryThreadWaits
+    toolObject = PhCreateJsonObject();
+    PhAddJsonObject(toolObject, "name", "queryThreadWaits");
+    PhAddJsonObject(toolObject, "description", "Return wait reason/channel for threads in a process.");
+    inputSchema = PhCreateJsonObject();
+    PhAddJsonObject(inputSchema, "type", "object");
+    properties = PhCreateJsonObject();
+    processIdProperty = PhCreateJsonObject();
+    PhAddJsonObject(processIdProperty, "type", "number");
+    PhAddJsonObject(processIdProperty, "description", "Process ID");
+    PhAddJsonObjectValue(properties, "processId", processIdProperty);
+    PhAddJsonObjectValue(inputSchema, "properties", properties);
+    requiredArray = PhCreateJsonArray();
+    PhAddJsonArrayObject(requiredArray, json_object_new_string("processId"));
+    PhAddJsonObjectValue(inputSchema, "required", requiredArray);
+    PhAddJsonObjectValue(toolObject, "inputSchema", inputSchema);
+    PhAddJsonArrayObject(toolsArray, toolObject);
+
+    // listProcessModulesBySignature
+    toolObject = PhCreateJsonObject();
+    PhAddJsonObject(toolObject, "name", "listProcessModulesBySignature");
+    PhAddJsonObject(toolObject, "description", "Search for modules by company name or hash across processes.");
+    inputSchema = PhCreateJsonObject();
+    PhAddJsonObject(inputSchema, "type", "object");
+    properties = PhCreateJsonObject();
+    processIdPropertyOptional = PhCreateJsonObject();
+    PhAddJsonObject(processIdPropertyOptional, "type", "number");
+    PhAddJsonObject(processIdPropertyOptional, "description", "Process ID (optional)");
+    PhAddJsonObjectValue(properties, "processId", processIdPropertyOptional);
+    companyNameProperty = PhCreateJsonObject();
+    PhAddJsonObject(companyNameProperty, "type", "string");
+    PhAddJsonObject(companyNameProperty, "description", "Company name to match");
+    PhAddJsonObjectValue(properties, "companyName", companyNameProperty);
+    moduleNameProperty = PhCreateJsonObject();
+    PhAddJsonObject(moduleNameProperty, "type", "string");
+    PhAddJsonObject(moduleNameProperty, "description", "Module name to match");
+    PhAddJsonObjectValue(properties, "moduleName", moduleNameProperty);
+    PhAddJsonObjectValue(inputSchema, "properties", properties);
+    PhAddJsonObjectValue(toolObject, "inputSchema", inputSchema);
+    PhAddJsonArrayObject(toolsArray, toolObject);
+
+    // queryMemoryUsage
+    toolObject = PhCreateJsonObject();
+    PhAddJsonObject(toolObject, "name", "queryMemoryUsage");
+    PhAddJsonObject(toolObject, "description", "Provide working set breakdown for a process.");
+    inputSchema = PhCreateJsonObject();
+    PhAddJsonObject(inputSchema, "type", "object");
+    properties = PhCreateJsonObject();
+    processIdProperty = PhCreateJsonObject();
+    PhAddJsonObject(processIdProperty, "type", "number");
+    PhAddJsonObject(processIdProperty, "description", "Process ID");
+    PhAddJsonObjectValue(properties, "processId", processIdProperty);
+    PhAddJsonObjectValue(inputSchema, "properties", properties);
+    requiredArray = PhCreateJsonArray();
+    PhAddJsonArrayObject(requiredArray, json_object_new_string("processId"));
+    PhAddJsonObjectValue(inputSchema, "required", requiredArray);
+    PhAddJsonObjectValue(toolObject, "inputSchema", inputSchema);
+    PhAddJsonArrayObject(toolsArray, toolObject);
+
+    // enumerateApcQueue
+    toolObject = PhCreateJsonObject();
+    PhAddJsonObject(toolObject, "name", "enumerateApcQueue");
+    PhAddJsonObject(toolObject, "description", "Inspect pending APCs for threads (requires KPH extensions).");
+    inputSchema = PhCreateJsonObject();
+    PhAddJsonObject(inputSchema, "type", "object");
+    properties = PhCreateJsonObject();
+    processIdProperty = PhCreateJsonObject();
+    PhAddJsonObject(processIdProperty, "type", "number");
+    PhAddJsonObject(processIdProperty, "description", "Process ID");
+    PhAddJsonObjectValue(properties, "processId", processIdProperty);
+    PhAddJsonObjectValue(inputSchema, "properties", properties);
+    requiredArray = PhCreateJsonArray();
+    PhAddJsonArrayObject(requiredArray, json_object_new_string("processId"));
+    PhAddJsonObjectValue(inputSchema, "required", requiredArray);
+    PhAddJsonObjectValue(toolObject, "inputSchema", inputSchema);
+    PhAddJsonArrayObject(toolsArray, toolObject);
+
     PVOID result = PhCreateJsonObject();
     PhAddJsonObjectValue(result, "tools", toolsArray);
     PhAddJsonObjectValue(*ResponseObject, "result", result);
 }
-
 // Handle MCP resources/list method
 static VOID HandleResourcesList(
     _In_ PVOID RequestObject,
@@ -229,7 +666,7 @@ static VOID HandleToolsCall(
     if (!paramsObject)
     {
         PVOID error = PhCreateJsonObject();
-        PhAddJsonObject(error, "code", "-32602");
+        PhAddJsonObjectInt64(error, "code", -32602);
         PhAddJsonObject(error, "message", "Invalid params: params object required");
         PhAddJsonObjectValue(*ResponseObject, "error", error);
         return;
@@ -240,7 +677,7 @@ static VOID HandleToolsCall(
     if (!toolNameString)
     {
         PVOID error = PhCreateJsonObject();
-        PhAddJsonObject(error, "code", "-32602");
+        PhAddJsonObjectInt64(error, "code", -32602);
         PhAddJsonObject(error, "message", "Invalid params: tool name required");
         PhAddJsonObjectValue(*ResponseObject, "error", error);
         return;
@@ -252,7 +689,7 @@ static VOID HandleToolsCall(
     if (!toolNameUtf8)
     {
         PVOID error = PhCreateJsonObject();
-        PhAddJsonObject(error, "code", "-32603");
+        PhAddJsonObjectInt64(error, "code", -32603);
         PhAddJsonObject(error, "message", "Internal error");
         PhAddJsonObjectValue(*ResponseObject, "error", error);
         return;
@@ -289,10 +726,94 @@ static VOID HandleToolsCall(
     {
         pluginMethod = "get_process_memory_regions";
     }
+    else if (strcmp(toolName, "listNetworkConnections") == 0)
+    {
+        pluginMethod = "list_network_connections";
+    }
+    else if (strcmp(toolName, "listOpenFiles") == 0)
+    {
+        pluginMethod = "list_open_files";
+    }
+    else if (strcmp(toolName, "getJobDetails") == 0)
+    {
+        pluginMethod = "get_job_details";
+    }
+    else if (strcmp(toolName, "listJobMembers") == 0)
+    {
+        pluginMethod = "list_job_members";
+    }
+    else if (strcmp(toolName, "captureMinidump") == 0)
+    {
+        pluginMethod = "capture_minidump";
+    }
+    else if (strcmp(toolName, "queryProcessMemory") == 0)
+    {
+        pluginMethod = "query_process_memory";
+    }
+    else if (strcmp(toolName, "suspendProcess") == 0)
+    {
+        pluginMethod = "suspend_process";
+    }
+    else if (strcmp(toolName, "resumeProcess") == 0)
+    {
+        pluginMethod = "resume_process";
+    }
+    else if (strcmp(toolName, "listServicesByProcess") == 0)
+    {
+        pluginMethod = "list_services_by_process";
+    }
+    else if (strcmp(toolName, "searchModules") == 0)
+    {
+        pluginMethod = "search_modules";
+    }
+    else if (strcmp(toolName, "getWindowTree") == 0)
+    {
+        pluginMethod = "get_window_tree";
+    }
+    else if (strcmp(toolName, "queryModuleExports") == 0)
+    {
+        pluginMethod = "query_module_exports";
+    }
+    else if (strcmp(toolName, "queryModuleImports") == 0)
+    {
+        pluginMethod = "query_module_imports";
+    }
+    else if (strcmp(toolName, "captureThreadStack") == 0)
+    {
+        pluginMethod = "capture_thread_stack";
+    }
+    else if (strcmp(toolName, "monitorProcessEvents") == 0)
+    {
+        pluginMethod = "monitor_process_events";
+    }
+    else if (strcmp(toolName, "dumpTokenInfo") == 0)
+    {
+        pluginMethod = "dump_token_info";
+    }
+    else if (strcmp(toolName, "listPerformanceCounters") == 0)
+    {
+        pluginMethod = "list_performance_counters";
+    }
+    else if (strcmp(toolName, "queryThreadWaits") == 0)
+    {
+        pluginMethod = "query_thread_waits";
+    }
+    else if (strcmp(toolName, "listProcessModulesBySignature") == 0)
+    {
+        pluginMethod = "list_process_modules_by_signature";
+    }
+    else if (strcmp(toolName, "queryMemoryUsage") == 0)
+    {
+        pluginMethod = "query_memory_usage";
+    }
+    else if (strcmp(toolName, "enumerateApcQueue") == 0)
+    {
+        pluginMethod = "enumerate_apc_queue";
+    }
     else
     {
         PVOID error = PhCreateJsonObject();
-        PhAddJsonObject(error, "code", "-32601");
+        PhAddJsonObjectInt64(error, "code", -32601);
         PhAddJsonObject(error, "message", "Method not found");
         PhAddJsonObjectValue(*ResponseObject, "error", error);
         PhDereferenceObject(toolNameUtf8);
@@ -327,7 +848,7 @@ static VOID HandleToolsCall(
     if (!NT_SUCCESS(status) || !pluginResponse)
     {
         PVOID error = PhCreateJsonObject();
-        PhAddJsonObject(error, "code", "-32603");
+        PhAddJsonObjectInt64(error, "code", -32603);
         PhAddJsonObject(error, "message", "Internal error: failed to communicate with plugin");
         PhAddJsonObjectValue(*ResponseObject, "error", error);
         PhDereferenceObject(toolNameUtf8);
@@ -351,10 +872,9 @@ static VOID HandleToolsCall(
     
     if (!pluginResult)
     {
-        // No error and no result - this shouldn't happen but handle gracefully
         PhFreeJsonObject(pluginResponse);
         PVOID error = PhCreateJsonObject();
-        PhAddJsonObject(error, "code", "-32603");
+        PhAddJsonObjectInt64(error, "code", -32603);
         PhAddJsonObject(error, "message", "Internal error: plugin returned no result");
         PhAddJsonObjectValue(*ResponseObject, "error", error);
         PhDereferenceObject(toolNameUtf8);
@@ -384,10 +904,10 @@ static VOID HandleToolsCall(
     if (!jsonString)
     {
         PVOID error = PhCreateJsonObject();
-        PhAddJsonObject(error, "code", "-32603");
+        PhAddJsonObjectInt64(error, "code", -32603);
         PhAddJsonObject(error, "message", "Internal error: failed to serialize result");
         PhAddJsonObjectValue(*ResponseObject, "error", error);
-        PhFreeJsonObject(pluginResult); // Free pluginResult on error path
+        PhFreeJsonObject(pluginResult);
         PhDereferenceObject(toolNameUtf8);
         return;
     }
@@ -436,7 +956,7 @@ VOID McpBridgeProcessRequest(
             PhAddJsonObjectValue(*ResponseObject, "id", id);
         }
         PVOID error = PhCreateJsonObject();
-        PhAddJsonObject(error, "code", "-32600");
+        PhAddJsonObjectInt64(error, "code", -32600);
         PhAddJsonObject(error, "message", "Invalid Request");
         PhAddJsonObjectValue(*ResponseObject, "error", error);
         return;
@@ -455,7 +975,7 @@ VOID McpBridgeProcessRequest(
             PhAddJsonObjectValue(*ResponseObject, "id", id);
         }
         PVOID error = PhCreateJsonObject();
-        PhAddJsonObject(error, "code", "-32603");
+        PhAddJsonObjectInt64(error, "code", -32603);
         PhAddJsonObject(error, "message", "Internal error");
         PhAddJsonObjectValue(*ResponseObject, "error", error);
         return;
@@ -504,7 +1024,7 @@ VOID McpBridgeProcessRequest(
             PhAddJsonObjectValue(*ResponseObject, "id", id);
         }
         PVOID error = PhCreateJsonObject();
-        PhAddJsonObject(error, "code", "-32601");
+        PhAddJsonObjectInt64(error, "code", -32601);
         PhAddJsonObject(error, "message", "Method not found");
         PhAddJsonObjectValue(*ResponseObject, "error", error);
     }
