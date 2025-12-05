@@ -1,0 +1,9 @@
+[2025-11-25 12:01:04.175] [main] ENTER: main
+[2025-11-25 12:01:04.184] [main] Setting DLL directory
+[2025-11-25 12:01:04.185] [main] DLL directory set to: D:\Projects\systeminformer\bin-cmake\Release64
+[2025-11-25 12:01:04.186] [main] Calling PhInitializePhLib
+[2025-11-25 12:01:04.187] [main] PhInitializePhLib returned: 0x00000000
+[2025-11-25 12:01:04.188] [main] Skipping PhProcessProviderInitialization (internal function)
+[2025-11-25 12:01:04.189] [main] Will attempt PhEnumProcessItems - may fail if provider not initialized
+[2025-11-25 12:01:04.190] [main] Calling McpServerRun
+[2025-11-25 12:01:10.099] [main] McpServerRun returned: 0x00000000

@@ -12,6 +12,8 @@
 #include <thirdparty.h>
 #include <phnative.h>
 #include <lsasup.h>
+#include <memprv.h>
+#include <hndlinfo.h>
 #include "mcp_server.h"
 #include "tool_handlers.h"
 
@@ -131,6 +133,16 @@ static VOID McpAddUtf16JsonField(
     }
 
     PhFree(utf8Buffer);
+}
+
+// Helper: Format pointer as hex string
+static PPH_STRING McpFormatPointer(
+    _In_ PVOID Pointer
+    )
+{
+    WCHAR buffer[PH_PTR_STR_LEN_1];
+    PhPrintPointer(buffer, Pointer);
+    return PhCreateString(buffer);
 }
 
 // Tool handler: list_processes
@@ -949,6 +961,1298 @@ static PPH_STRING McpToolGetProcessDetails(
     return result ? result : PhReferenceEmptyString();
 }
 
+// Context structures for enumeration callbacks
+typedef struct _MCP_THREAD_INFO {
+    HANDLE ThreadId;
+    HANDLE ProcessId;
+    LONG BasePriority;
+    LONG Priority;
+    LARGE_INTEGER KernelTime;
+    LARGE_INTEGER UserTime;
+} MCP_THREAD_INFO, *PMCP_THREAD_INFO;
+
+typedef struct _MCP_ENUM_THREAD_CONTEXT {
+    PMCP_THREAD_INFO Threads;
+    ULONG* Count;
+    ULONG* Capacity;
+} MCP_ENUM_THREAD_CONTEXT, *PMCP_ENUM_THREAD_CONTEXT;
+
+typedef struct _MCP_MODULE_INFO {
+    PVOID BaseAddress;
+    ULONGLONG Size;
+    PPH_STRING FileName;
+    PPH_STRING BaseName;
+    ULONG LoadCount;
+    PVOID EntryPoint;
+} MCP_MODULE_INFO, *PMCP_MODULE_INFO;
+
+typedef struct _MCP_ENUM_MODULE_CONTEXT {
+    PMCP_MODULE_INFO Modules;
+    ULONG* Count;
+    ULONG* Capacity;
+} MCP_ENUM_MODULE_CONTEXT, *PMCP_ENUM_MODULE_CONTEXT;
+
+// Thread enumeration callback (file scope for MSVC compatibility)
+_Function_class_(PH_ENUM_NEXT_THREAD)
+static NTSTATUS NTAPI McpEnumThreadCallback(
+    _In_ HANDLE ThreadHandle,
+    _In_opt_ PVOID Context
+    )
+{
+    NTSTATUS status;
+    PMCP_ENUM_THREAD_CONTEXT enumContext = Context;
+    PMCP_THREAD_INFO threadInfo;
+    THREAD_BASIC_INFORMATION basicInfo;
+    KERNEL_USER_TIMES timesInfo;
+
+    // Resize array if needed
+    if (*enumContext->Count >= *enumContext->Capacity)
+    {
+        ULONG newCapacity = *enumContext->Capacity * 2;
+        PMCP_THREAD_INFO newThreads = PhReAllocate(enumContext->Threads, newCapacity * sizeof(MCP_THREAD_INFO));
+        if (!newThreads)
+            return STATUS_NO_MEMORY;
+        enumContext->Threads = newThreads;
+        *enumContext->Capacity = newCapacity;
+    }
+
+    threadInfo = &enumContext->Threads[*enumContext->Count];
+    memset(threadInfo, 0, sizeof(MCP_THREAD_INFO));
+
+    // Get thread basic information
+    status = PhGetThreadBasicInformation(ThreadHandle, &basicInfo);
+    if (NT_SUCCESS(status))
+    {
+        threadInfo->ThreadId = basicInfo.ClientId.UniqueThread;
+        threadInfo->ProcessId = basicInfo.ClientId.UniqueProcess;
+        threadInfo->BasePriority = basicInfo.BasePriority;
+        threadInfo->Priority = basicInfo.Priority;
+    }
+
+    // Get thread times
+    if (NT_SUCCESS(NtQueryInformationThread(
+        ThreadHandle,
+        ThreadTimes,
+        &timesInfo,
+        sizeof(timesInfo),
+        NULL
+        )))
+    {
+        threadInfo->KernelTime = timesInfo.KernelTime;
+        threadInfo->UserTime = timesInfo.UserTime;
+    }
+
+    (*enumContext->Count)++;
+    return STATUS_SUCCESS;
+}
+
+// Module enumeration callback (file scope for MSVC compatibility)
+_Function_class_(PH_ENUM_PROCESS_MODULES_CALLBACK)
+static BOOLEAN NTAPI McpEnumModuleCallback(
+    _In_ PLDR_DATA_TABLE_ENTRY Module,
+    _In_opt_ PVOID Context
+    )
+{
+    PMCP_ENUM_MODULE_CONTEXT enumContext = Context;
+    PMCP_MODULE_INFO moduleInfo;
+    PPH_STRING fileName = NULL;
+    PPH_STRING baseName = NULL;
+
+    // Resize array if needed
+    if (*enumContext->Count >= *enumContext->Capacity)
+    {
+        ULONG newCapacity = *enumContext->Capacity * 2;
+        PMCP_MODULE_INFO newModules = PhReAllocate(enumContext->Modules, newCapacity * sizeof(MCP_MODULE_INFO));
+        if (!newModules)
+            return FALSE;
+        enumContext->Modules = newModules;
+        *enumContext->Capacity = newCapacity;
+    }
+
+    moduleInfo = &enumContext->Modules[*enumContext->Count];
+    memset(moduleInfo, 0, sizeof(MCP_MODULE_INFO));
+
+    // Copy module information
+    moduleInfo->BaseAddress = Module->DllBase;
+    moduleInfo->Size = Module->SizeOfImage;
+    moduleInfo->LoadCount = Module->ObsoleteLoadCount;
+    moduleInfo->EntryPoint = Module->EntryPoint;
+
+    // Convert UNICODE_STRING to PPH_STRING for full DLL name
+    if (Module->FullDllName.Buffer && Module->FullDllName.Length > 0)
+    {
+        fileName = PhCreateStringEx(Module->FullDllName.Buffer, Module->FullDllName.Length);
+        moduleInfo->FileName = fileName;
+    }
+
+    // Convert UNICODE_STRING to PPH_STRING for base DLL name
+    if (Module->BaseDllName.Buffer && Module->BaseDllName.Length > 0)
+    {
+        baseName = PhCreateStringEx(Module->BaseDllName.Buffer, Module->BaseDllName.Length);
+        moduleInfo->BaseName = baseName;
+    }
+
+    (*enumContext->Count)++;
+    return TRUE;
+}
+
+// Tool handler: list_threads
+// Returns JSON array of thread information for a specific process
+static PPH_STRING McpToolListThreads(
+    _In_opt_ PVOID Arguments
+    )
+{
+    HANDLE processHandle = NULL;
+    HANDLE targetProcessId = NULL;
+    PVOID jsonArray = NULL;
+    PVOID jsonObject = NULL;
+    PPH_STRING result = NULL;
+    NTSTATUS status;
+    ULONG threadCount = 0;
+    ULONG threadCapacity = 16;
+    PMCP_THREAD_INFO threads = NULL;
+
+    MCP_DEBUG_PRINTF("McpToolListThreads: ENTER");
+
+    // Step 1: Parse required processId parameter
+    if (!Arguments)
+    {
+        MCP_DEBUG_PRINTF("McpToolListThreads: missing arguments");
+        return PhReferenceEmptyString();
+    }
+
+    PVOID processIdObj = NULL;
+    enum json_type argsType = json_object_get_type(Arguments);
+
+    if (argsType == json_type_object)
+    {
+        processIdObj = PhGetJsonObject(Arguments, "processId");
+    }
+    else if (argsType == json_type_array)
+    {
+        size_t paramCount = json_object_array_length(Arguments);
+        if (paramCount >= 1)
+            processIdObj = json_object_array_get_idx(Arguments, 0);
+    }
+
+    if (!processIdObj)
+    {
+        MCP_DEBUG_PRINTF("McpToolListThreads: missing processId parameter");
+        return PhReferenceEmptyString();
+    }
+
+    targetProcessId = UlongToHandle((ULONG)json_object_get_int64(processIdObj));
+    if (!targetProcessId)
+    {
+        MCP_DEBUG_PRINTF("McpToolListThreads: invalid processId");
+        return PhReferenceEmptyString();
+    }
+
+    // Step 2: Open process (with exception handling)
+    __try
+    {
+        status = PhOpenProcess(&processHandle, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, targetProcessId);
+        if (!NT_SUCCESS(status))
+        {
+            status = PhOpenProcess(&processHandle, PROCESS_QUERY_LIMITED_INFORMATION, targetProcessId);
+        }
+    }
+    __except(EXCEPTION_EXECUTE_HANDLER)
+    {
+        ULONG exceptionCode = GetExceptionCode();
+        MCP_DEBUG_PRINTF("McpToolListThreads: EXCEPTION 0x%08X in PhOpenProcess()", exceptionCode);
+        // Return valid empty JSON array on exception
+        jsonArray = PhCreateJsonArray();
+        if (jsonArray)
+        {
+            SIZE_T jsonLength;
+            PCSTR jsonString = json_object_to_json_string_length(jsonArray, JSON_C_TO_STRING_PLAIN, &jsonLength);
+            if (jsonString && jsonLength > 0)
+            {
+                result = PhConvertUtf8ToUtf16Ex(jsonString, jsonLength);
+            }
+            PhFreeJsonObject(jsonArray);
+        }
+        return result ? result : PhReferenceEmptyString();
+    }
+
+    if (!NT_SUCCESS(status))
+    {
+        MCP_DEBUG_PRINTF("McpToolListThreads: failed to open process, status=0x%08X", (ULONG)status);
+        // Return valid empty JSON array on error
+        jsonArray = PhCreateJsonArray();
+        if (jsonArray)
+        {
+            SIZE_T jsonLength;
+            PCSTR jsonString = json_object_to_json_string_length(jsonArray, JSON_C_TO_STRING_PLAIN, &jsonLength);
+            if (jsonString && jsonLength > 0)
+            {
+                result = PhConvertUtf8ToUtf16Ex(jsonString, jsonLength);
+            }
+            PhFreeJsonObject(jsonArray);
+        }
+        return result ? result : PhReferenceEmptyString();
+    }
+
+    // Step 3: Allocate initial thread array
+    threads = PhAllocate(threadCapacity * sizeof(MCP_THREAD_INFO));
+    if (!threads)
+    {
+        NtClose(processHandle);
+        return PhReferenceEmptyString();
+    }
+
+    // Step 4: Enumerate threads using callback pattern (with exception handling)
+    __try
+    {
+        MCP_ENUM_THREAD_CONTEXT context;
+        context.Threads = threads;
+        context.Count = &threadCount;
+        context.Capacity = &threadCapacity;
+
+        status = PhEnumNextThread(
+            processHandle,
+            NULL,
+            THREAD_QUERY_INFORMATION,
+            McpEnumThreadCallback,
+            &context
+            );
+
+        threads = context.Threads;
+        threadCount = *context.Count;
+    }
+    __except(EXCEPTION_EXECUTE_HANDLER)
+    {
+        ULONG exceptionCode = GetExceptionCode();
+        MCP_DEBUG_PRINTF("McpToolListThreads: EXCEPTION 0x%08X in PhEnumNextThread()", exceptionCode);
+        if (threads)
+            PhFree(threads);
+        NtClose(processHandle);
+        // Return valid empty JSON array on exception
+        jsonArray = PhCreateJsonArray();
+        if (jsonArray)
+        {
+            SIZE_T jsonLength;
+            PCSTR jsonString = json_object_to_json_string_length(jsonArray, JSON_C_TO_STRING_PLAIN, &jsonLength);
+            if (jsonString && jsonLength > 0)
+            {
+                result = PhConvertUtf8ToUtf16Ex(jsonString, jsonLength);
+            }
+            PhFreeJsonObject(jsonArray);
+        }
+        return result ? result : PhReferenceEmptyString();
+    }
+
+    NtClose(processHandle);
+
+    if (!NT_SUCCESS(status) && status != STATUS_NO_MORE_ENTRIES)
+    {
+        if (threads)
+            PhFree(threads);
+        MCP_DEBUG_PRINTF("McpToolListThreads: enumeration failed, status=0x%08X", (ULONG)status);
+        return PhReferenceEmptyString();
+    }
+
+    // Step 5: Create JSON array
+    jsonArray = PhCreateJsonArray();
+    if (!jsonArray)
+    {
+        if (threads)
+            PhFree(threads);
+        return PhReferenceEmptyString();
+    }
+
+    // Step 6: Serialize threads to JSON
+    for (ULONG i = 0; i < threadCount; i++)
+    {
+        jsonObject = PhCreateJsonObject();
+        if (!jsonObject)
+            break;
+
+        PhAddJsonObjectUInt64(jsonObject, "threadId", HandleToUlong(threads[i].ThreadId));
+        PhAddJsonObjectUInt64(jsonObject, "processId", HandleToUlong(threads[i].ProcessId));
+        PhAddJsonObjectInt64(jsonObject, "basePriority", threads[i].BasePriority);
+        PhAddJsonObjectInt64(jsonObject, "priority", threads[i].Priority);
+        PhAddJsonObjectInt64(jsonObject, "kernelTime", threads[i].KernelTime.QuadPart);
+        PhAddJsonObjectInt64(jsonObject, "userTime", threads[i].UserTime.QuadPart);
+
+        PhAddJsonArrayObject(jsonArray, jsonObject);
+    }
+
+    if (threads)
+        PhFree(threads);
+
+    // Step 7: Serialize JSON array to string
+    SIZE_T jsonLength;
+    PCSTR jsonString = json_object_to_json_string_length(jsonArray, JSON_C_TO_STRING_PLAIN, &jsonLength);
+    if (jsonString && jsonLength > 0)
+    {
+        result = PhConvertUtf8ToUtf16Ex(jsonString, jsonLength);
+    }
+
+    if (jsonArray)
+        PhFreeJsonObject(jsonArray);
+
+    MCP_DEBUG_PRINTF("McpToolListThreads: EXIT");
+    return result ? result : PhReferenceEmptyString();
+}
+
+// Tool handler: list_modules
+// Returns JSON array of loaded modules/DLLs for a specific process
+static PPH_STRING McpToolListModules(
+    _In_opt_ PVOID Arguments
+    )
+{
+    HANDLE processHandle = NULL;
+    HANDLE targetProcessId = NULL;
+    PVOID jsonArray = NULL;
+    PVOID jsonObject = NULL;
+    PPH_STRING result = NULL;
+    PPH_STRING baseAddressString = NULL;
+    PPH_STRING entryPointString = NULL;
+    NTSTATUS status;
+    ULONG moduleCount = 0;
+    ULONG moduleCapacity = 16;
+    PMCP_MODULE_INFO modules = NULL;
+
+    MCP_DEBUG_PRINTF("McpToolListModules: ENTER");
+
+    // Step 1: Parse required processId parameter
+    if (!Arguments)
+    {
+        MCP_DEBUG_PRINTF("McpToolListModules: missing arguments");
+        return PhReferenceEmptyString();
+    }
+
+    PVOID processIdObj = NULL;
+    enum json_type argsType = json_object_get_type(Arguments);
+
+    if (argsType == json_type_object)
+    {
+        processIdObj = PhGetJsonObject(Arguments, "processId");
+    }
+    else if (argsType == json_type_array)
+    {
+        size_t paramCount = json_object_array_length(Arguments);
+        if (paramCount >= 1)
+            processIdObj = json_object_array_get_idx(Arguments, 0);
+    }
+
+    if (!processIdObj)
+    {
+        MCP_DEBUG_PRINTF("McpToolListModules: missing processId parameter");
+        return PhReferenceEmptyString();
+    }
+
+    targetProcessId = UlongToHandle((ULONG)json_object_get_int64(processIdObj));
+    if (!targetProcessId)
+    {
+        MCP_DEBUG_PRINTF("McpToolListModules: invalid processId");
+        return PhReferenceEmptyString();
+    }
+
+    // Step 2: Open process (with exception handling)
+    __try
+    {
+        status = PhOpenProcess(&processHandle, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, targetProcessId);
+        if (!NT_SUCCESS(status))
+        {
+            status = PhOpenProcess(&processHandle, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, targetProcessId);
+        }
+    }
+    __except(EXCEPTION_EXECUTE_HANDLER)
+    {
+        ULONG exceptionCode = GetExceptionCode();
+        MCP_DEBUG_PRINTF("McpToolListModules: EXCEPTION 0x%08X in PhOpenProcess()", exceptionCode);
+        // Return valid empty JSON array on exception
+        jsonArray = PhCreateJsonArray();
+        if (jsonArray)
+        {
+            SIZE_T jsonLength;
+            PCSTR jsonString = json_object_to_json_string_length(jsonArray, JSON_C_TO_STRING_PLAIN, &jsonLength);
+            if (jsonString && jsonLength > 0)
+            {
+                result = PhConvertUtf8ToUtf16Ex(jsonString, jsonLength);
+            }
+            PhFreeJsonObject(jsonArray);
+        }
+        return result ? result : PhReferenceEmptyString();
+    }
+
+    if (!NT_SUCCESS(status))
+    {
+        MCP_DEBUG_PRINTF("McpToolListModules: failed to open process, status=0x%08X", (ULONG)status);
+        // Return valid empty JSON array on error
+        jsonArray = PhCreateJsonArray();
+        if (jsonArray)
+        {
+            SIZE_T jsonLength;
+            PCSTR jsonString = json_object_to_json_string_length(jsonArray, JSON_C_TO_STRING_PLAIN, &jsonLength);
+            if (jsonString && jsonLength > 0)
+            {
+                result = PhConvertUtf8ToUtf16Ex(jsonString, jsonLength);
+            }
+            PhFreeJsonObject(jsonArray);
+        }
+        return result ? result : PhReferenceEmptyString();
+    }
+
+    // Step 3: Allocate initial module array
+    modules = PhAllocate(moduleCapacity * sizeof(MCP_MODULE_INFO));
+    if (!modules)
+    {
+        NtClose(processHandle);
+        return PhReferenceEmptyString();
+    }
+
+    // Step 4: Enumerate modules using callback pattern (with exception handling)
+    __try
+    {
+        MCP_ENUM_MODULE_CONTEXT context;
+        context.Modules = modules;
+        context.Count = &moduleCount;
+        context.Capacity = &moduleCapacity;
+
+        PH_ENUM_PROCESS_MODULES_PARAMETERS parameters;
+        parameters.Callback = McpEnumModuleCallback;
+        parameters.Context = &context;
+        parameters.Flags = PH_ENUM_PROCESS_MODULES_TRY_MAPPED_FILE_NAME;
+
+        status = PhEnumProcessModulesEx(processHandle, &parameters);
+
+        // Update modules pointer in case callback reallocated the buffer
+        modules = context.Modules;
+    }
+    __except(EXCEPTION_EXECUTE_HANDLER)
+    {
+        ULONG exceptionCode = GetExceptionCode();
+        MCP_DEBUG_PRINTF("McpToolListModules: EXCEPTION 0x%08X in PhEnumProcessModulesEx()", exceptionCode);
+        // Free any modules we allocated
+        for (ULONG i = 0; i < moduleCount; i++)
+        {
+            if (modules[i].FileName)
+                PhDereferenceObject(modules[i].FileName);
+            if (modules[i].BaseName)
+                PhDereferenceObject(modules[i].BaseName);
+        }
+        PhFree(modules);
+        NtClose(processHandle);
+        // Return valid empty JSON array on exception
+        jsonArray = PhCreateJsonArray();
+        if (jsonArray)
+        {
+            SIZE_T jsonLength;
+            PCSTR jsonString = json_object_to_json_string_length(jsonArray, JSON_C_TO_STRING_PLAIN, &jsonLength);
+            if (jsonString && jsonLength > 0)
+            {
+                result = PhConvertUtf8ToUtf16Ex(jsonString, jsonLength);
+            }
+            PhFreeJsonObject(jsonArray);
+        }
+        return result ? result : PhReferenceEmptyString();
+    }
+
+    NtClose(processHandle);
+
+    if (!NT_SUCCESS(status))
+    {
+        // Free any modules we allocated
+        for (ULONG i = 0; i < moduleCount; i++)
+        {
+            if (modules[i].FileName)
+                PhDereferenceObject(modules[i].FileName);
+            if (modules[i].BaseName)
+                PhDereferenceObject(modules[i].BaseName);
+        }
+        PhFree(modules);
+        MCP_DEBUG_PRINTF("McpToolListModules: enumeration failed, status=0x%08X", (ULONG)status);
+        return PhReferenceEmptyString();
+    }
+
+    // Step 5: Create JSON array
+    jsonArray = PhCreateJsonArray();
+    if (!jsonArray)
+    {
+        for (ULONG i = 0; i < moduleCount; i++)
+        {
+            if (modules[i].FileName)
+                PhDereferenceObject(modules[i].FileName);
+            if (modules[i].BaseName)
+                PhDereferenceObject(modules[i].BaseName);
+        }
+        PhFree(modules);
+        return PhReferenceEmptyString();
+    }
+
+    // Step 6: Serialize modules to JSON
+    for (ULONG i = 0; i < moduleCount; i++)
+    {
+        jsonObject = PhCreateJsonObject();
+        if (!jsonObject)
+            break;
+
+        // Format base address as hex string
+        if (modules[i].BaseAddress)
+        {
+            baseAddressString = McpFormatPointer(modules[i].BaseAddress);
+            if (baseAddressString)
+            {
+                McpAddUtf16JsonField(jsonObject, "baseAddress", baseAddressString);
+                PhDereferenceObject(baseAddressString);
+            }
+            else
+            {
+                PhAddJsonObject(jsonObject, "baseAddress", "");
+            }
+        }
+        else
+        {
+            PhAddJsonObject(jsonObject, "baseAddress", "");
+        }
+
+        PhAddJsonObjectUInt64(jsonObject, "size", modules[i].Size);
+        McpAddUtf16JsonField(jsonObject, "fileName", modules[i].FileName);
+        McpAddUtf16JsonField(jsonObject, "baseName", modules[i].BaseName);
+        PhAddJsonObjectUInt64(jsonObject, "loadCount", modules[i].LoadCount);
+
+        // Format entry point as hex string
+        if (modules[i].EntryPoint)
+        {
+            entryPointString = McpFormatPointer(modules[i].EntryPoint);
+            if (entryPointString)
+            {
+                McpAddUtf16JsonField(jsonObject, "entryPoint", entryPointString);
+                PhDereferenceObject(entryPointString);
+            }
+            else
+            {
+                PhAddJsonObject(jsonObject, "entryPoint", "");
+            }
+        }
+        else
+        {
+            PhAddJsonObject(jsonObject, "entryPoint", "");
+        }
+
+        PhAddJsonArrayObject(jsonArray, jsonObject);
+    }
+
+    // Free module strings
+    for (ULONG i = 0; i < moduleCount; i++)
+    {
+        if (modules[i].FileName)
+            PhDereferenceObject(modules[i].FileName);
+        if (modules[i].BaseName)
+            PhDereferenceObject(modules[i].BaseName);
+    }
+    PhFree(modules);
+
+    // Step 7: Serialize JSON array to string
+    SIZE_T jsonLength;
+    PCSTR jsonString = json_object_to_json_string_length(jsonArray, JSON_C_TO_STRING_PLAIN, &jsonLength);
+    if (jsonString && jsonLength > 0)
+    {
+        result = PhConvertUtf8ToUtf16Ex(jsonString, jsonLength);
+    }
+
+    if (jsonArray)
+        PhFreeJsonObject(jsonArray);
+
+    MCP_DEBUG_PRINTF("McpToolListModules: EXIT");
+    return result ? result : PhReferenceEmptyString();
+}
+
+// Tool handler: list_memory_regions
+// Returns JSON array of memory regions for a specific process
+static PPH_STRING McpToolListMemoryRegions(
+    _In_opt_ PVOID Arguments
+    )
+{
+    HANDLE targetProcessId = NULL;
+    PVOID jsonArray = NULL;
+    PVOID jsonObject = NULL;
+    PPH_STRING result = NULL;
+    PPH_STRING baseAddressString = NULL;
+    NTSTATUS status;
+    PH_MEMORY_ITEM_LIST memoryItemList;
+    PLIST_ENTRY listEntry;
+    ULONG regionCount = 0;
+
+    MCP_DEBUG_PRINTF("McpToolListMemoryRegions: ENTER");
+
+    memset(&memoryItemList, 0, sizeof(memoryItemList));
+
+    // Step 1: Parse required processId parameter
+    if (!Arguments)
+    {
+        MCP_DEBUG_PRINTF("McpToolListMemoryRegions: missing arguments");
+        return PhReferenceEmptyString();
+    }
+
+    PVOID processIdObj = NULL;
+    enum json_type argsType = json_object_get_type(Arguments);
+
+    if (argsType == json_type_object)
+    {
+        processIdObj = PhGetJsonObject(Arguments, "processId");
+    }
+    else if (argsType == json_type_array)
+    {
+        size_t paramCount = json_object_array_length(Arguments);
+        if (paramCount >= 1)
+            processIdObj = json_object_array_get_idx(Arguments, 0);
+    }
+
+    if (!processIdObj)
+    {
+        MCP_DEBUG_PRINTF("McpToolListMemoryRegions: missing processId parameter");
+        return PhReferenceEmptyString();
+    }
+
+    targetProcessId = UlongToHandle((ULONG)json_object_get_int64(processIdObj));
+    if (!targetProcessId)
+    {
+        MCP_DEBUG_PRINTF("McpToolListMemoryRegions: invalid processId");
+        return PhReferenceEmptyString();
+    }
+
+    // Step 2: Query memory item list with flags for region type and working set counters
+    // Note: This can take a long time for processes with many memory regions
+    // Add exception handling as it may access invalid memory
+    __try
+    {
+        status = PhQueryMemoryItemList(
+            targetProcessId,
+            PH_QUERY_MEMORY_REGION_TYPE | PH_QUERY_MEMORY_WS_COUNTERS,
+            &memoryItemList
+            );
+    }
+    __except(EXCEPTION_EXECUTE_HANDLER)
+    {
+        ULONG exceptionCode = GetExceptionCode();
+        MCP_DEBUG_PRINTF("McpToolListMemoryRegions: EXCEPTION 0x%08X in PhQueryMemoryItemList()", exceptionCode);
+        
+        if (exceptionCode == STATUS_ACCESS_VIOLATION)
+        {
+            MCP_DEBUG_PRINTF("McpToolListMemoryRegions: Access violation - process may be Protected Process Light (PPL) or otherwise inaccessible");
+            MCP_DEBUG_PRINTF("McpToolListMemoryRegions: Note: Even with SeDebugPrivilege, some protected processes cannot be queried");
+        }
+        
+        // Return valid empty JSON array on exception
+        jsonArray = PhCreateJsonArray();
+        if (jsonArray)
+        {
+            SIZE_T jsonLength;
+            PCSTR jsonString = json_object_to_json_string_length(jsonArray, JSON_C_TO_STRING_PLAIN, &jsonLength);
+            if (jsonString && jsonLength > 0)
+            {
+                result = PhConvertUtf8ToUtf16Ex(jsonString, jsonLength);
+            }
+            PhFreeJsonObject(jsonArray);
+        }
+        return result ? result : PhReferenceEmptyString();
+    }
+
+    if (!NT_SUCCESS(status))
+    {
+        MCP_DEBUG_PRINTF("McpToolListMemoryRegions: failed to query memory, status=0x%08X", (ULONG)status);
+        // Return valid empty JSON array on error
+        jsonArray = PhCreateJsonArray();
+        if (jsonArray)
+        {
+            SIZE_T jsonLength;
+            PCSTR jsonString = json_object_to_json_string_length(jsonArray, JSON_C_TO_STRING_PLAIN, &jsonLength);
+            if (jsonString && jsonLength > 0)
+            {
+                result = PhConvertUtf8ToUtf16Ex(jsonString, jsonLength);
+            }
+            PhFreeJsonObject(jsonArray);
+        }
+        return result ? result : PhReferenceEmptyString();
+    }
+
+    MCP_DEBUG_PRINTF("McpToolListMemoryRegions: PhQueryMemoryItemList succeeded, counting regions");
+
+    // Step 3: Count memory regions (with safety limit to prevent huge responses and infinite loops)
+    // Limit to 10000 regions to prevent response from being too large
+    const ULONG MAX_REGIONS = 10000;
+    PLIST_ENTRY visitedEntries[1000] = { 0 }; // Track visited entries to detect cycles
+    ULONG visitedCount = 0;
+    BOOLEAN cycleDetected = FALSE;
+    
+    __try
+    {
+        listEntry = memoryItemList.ListHead.Flink;
+        while (listEntry != &memoryItemList.ListHead && regionCount < MAX_REGIONS)
+        {
+            // Check for cycle (corrupted list)
+            for (ULONG i = 0; i < visitedCount && i < 1000; i++)
+            {
+                if (visitedEntries[i] == listEntry)
+                {
+                    cycleDetected = TRUE;
+                    MCP_DEBUG_PRINTF("McpToolListMemoryRegions: cycle detected in list, breaking");
+                    break;
+                }
+            }
+            
+            if (cycleDetected)
+                break;
+            
+            // Store visited entry (simple circular buffer)
+            if (visitedCount < 1000)
+            {
+                visitedEntries[visitedCount] = listEntry;
+                visitedCount++;
+            }
+            else
+            {
+                // Wrap around
+                visitedEntries[visitedCount % 1000] = listEntry;
+                visitedCount++;
+            }
+            
+            regionCount++;
+            listEntry = listEntry->Flink;
+            
+            // Safety check: if Flink is NULL or invalid, break
+            if (!listEntry)
+            {
+                MCP_DEBUG_PRINTF("McpToolListMemoryRegions: NULL list entry detected, breaking");
+                break;
+            }
+        }
+    }
+    __except(EXCEPTION_EXECUTE_HANDLER)
+    {
+        MCP_DEBUG_PRINTF("McpToolListMemoryRegions: EXCEPTION 0x%08X while counting regions", GetExceptionCode());
+        PhDeleteMemoryItemList(&memoryItemList);
+        // Return valid empty JSON array
+        jsonArray = PhCreateJsonArray();
+        if (jsonArray)
+        {
+            SIZE_T jsonLength;
+            PCSTR jsonString = json_object_to_json_string_length(jsonArray, JSON_C_TO_STRING_PLAIN, &jsonLength);
+            if (jsonString && jsonLength > 0)
+            {
+                result = PhConvertUtf8ToUtf16Ex(jsonString, jsonLength);
+            }
+            PhFreeJsonObject(jsonArray);
+        }
+        return result ? result : PhReferenceEmptyString();
+    }
+
+    if (regionCount == 0)
+    {
+        MCP_DEBUG_PRINTF("McpToolListMemoryRegions: found 0 memory regions (process may have exited or insufficient permissions)");
+        PhDeleteMemoryItemList(&memoryItemList);
+        jsonArray = PhCreateJsonArray();
+        if (jsonArray)
+        {
+            SIZE_T jsonLength;
+            PCSTR jsonString = json_object_to_json_string_length(jsonArray, JSON_C_TO_STRING_PLAIN, &jsonLength);
+            if (jsonString && jsonLength > 0)
+            {
+                result = PhConvertUtf8ToUtf16Ex(jsonString, jsonLength);
+            }
+            PhFreeJsonObject(jsonArray);
+        }
+        MCP_DEBUG_PRINTF("McpToolListMemoryRegions: EXIT (empty)");
+        return result ? result : PhReferenceEmptyString();
+    }
+
+    MCP_DEBUG_PRINTF("McpToolListMemoryRegions: found %lu memory regions", regionCount);
+
+    // Step 4: Create JSON array
+    jsonArray = PhCreateJsonArray();
+    if (!jsonArray)
+    {
+        PhDeleteMemoryItemList(&memoryItemList);
+        return PhReferenceEmptyString();
+    }
+
+    // Step 5: Serialize memory regions to JSON (with limit and cycle protection)
+    ULONG processedCount = 0;
+    PLIST_ENTRY visitedEntries2[1000] = { 0 };
+    ULONG visitedCount2 = 0;
+    BOOLEAN cycleDetected2 = FALSE;
+    
+    __try
+    {
+        listEntry = memoryItemList.ListHead.Flink;
+        while (listEntry != &memoryItemList.ListHead && processedCount < MAX_REGIONS && processedCount < regionCount)
+        {
+            // Check for cycle
+            for (ULONG i = 0; i < visitedCount2 && i < 1000; i++)
+            {
+                if (visitedEntries2[i] == listEntry)
+                {
+                    cycleDetected2 = TRUE;
+                    MCP_DEBUG_PRINTF("McpToolListMemoryRegions: cycle detected while serializing, breaking");
+                    break;
+                }
+            }
+            
+            if (cycleDetected2)
+                break;
+            
+            // Store visited entry
+            if (visitedCount2 < 1000)
+            {
+                visitedEntries2[visitedCount2] = listEntry;
+                visitedCount2++;
+            }
+            else
+            {
+                visitedEntries2[visitedCount2 % 1000] = listEntry;
+                visitedCount2++;
+            }
+            
+            PPH_MEMORY_ITEM memoryItem = NULL;
+
+            __try
+            {
+                memoryItem = CONTAINING_RECORD(listEntry, PH_MEMORY_ITEM, ListEntry);
+            }
+            __except(EXCEPTION_EXECUTE_HANDLER)
+            {
+                MCP_DEBUG_PRINTF("McpToolListMemoryRegions: EXCEPTION 0x%08X accessing memory item", GetExceptionCode());
+                PLIST_ENTRY nextEntry = listEntry->Flink;
+                if (!nextEntry || nextEntry == listEntry)
+                    break;
+                listEntry = nextEntry;
+                continue;
+            }
+
+            if (!memoryItem)
+            {
+                PLIST_ENTRY nextEntry = listEntry->Flink;
+                if (!nextEntry || nextEntry == listEntry)
+                    break;
+                listEntry = nextEntry;
+                continue;
+            }
+
+        jsonObject = PhCreateJsonObject();
+        if (!jsonObject)
+            break;
+
+        // Format base address as hex string
+        __try
+        {
+            if (memoryItem->BaseAddress)
+            {
+                baseAddressString = McpFormatPointer(memoryItem->BaseAddress);
+                if (baseAddressString)
+                {
+                    McpAddUtf16JsonField(jsonObject, "baseAddress", baseAddressString);
+                    PhDereferenceObject(baseAddressString);
+                    baseAddressString = NULL;
+                }
+                else
+                {
+                    PhAddJsonObject(jsonObject, "baseAddress", "");
+                }
+            }
+            else
+            {
+                PhAddJsonObject(jsonObject, "baseAddress", "");
+            }
+
+            PhAddJsonObjectUInt64(jsonObject, "size", memoryItem->RegionSize);
+            PhAddJsonObjectUInt64(jsonObject, "type", memoryItem->Type);
+            PhAddJsonObjectUInt64(jsonObject, "protection", memoryItem->Protect);
+            PhAddJsonObjectUInt64(jsonObject, "state", memoryItem->State);
+            PhAddJsonObjectUInt64(jsonObject, "workingSetSize", memoryItem->TotalWorkingSetPages * PAGE_SIZE);
+        }
+        __except(EXCEPTION_EXECUTE_HANDLER)
+        {
+            MCP_DEBUG_PRINTF("McpToolListMemoryRegions: EXCEPTION 0x%08X serializing region", GetExceptionCode());
+            PhFreeJsonObject(jsonObject);
+            jsonObject = NULL;
+            listEntry = listEntry->Flink;
+            continue;
+        }
+
+            PhAddJsonArrayObject(jsonArray, jsonObject);
+            processedCount++;
+            
+            PLIST_ENTRY nextEntry = listEntry->Flink;
+            if (!nextEntry || nextEntry == listEntry)
+            {
+                MCP_DEBUG_PRINTF("McpToolListMemoryRegions: invalid next entry, breaking");
+                break;
+            }
+            listEntry = nextEntry;
+        }
+    }
+    __except(EXCEPTION_EXECUTE_HANDLER)
+    {
+        MCP_DEBUG_PRINTF("McpToolListMemoryRegions: EXCEPTION 0x%08X while serializing regions", GetExceptionCode());
+        // Continue to cleanup and return what we have
+    }
+
+    if (processedCount >= MAX_REGIONS)
+    {
+        MCP_DEBUG_PRINTF("McpToolListMemoryRegions: truncated to %lu regions (limit reached)", MAX_REGIONS);
+    }
+
+    // Step 6: Cleanup memory list (with exception handling)
+    __try
+    {
+        PhDeleteMemoryItemList(&memoryItemList);
+    }
+    __except(EXCEPTION_EXECUTE_HANDLER)
+    {
+        MCP_DEBUG_PRINTF("McpToolListMemoryRegions: EXCEPTION 0x%08X in PhDeleteMemoryItemList()", GetExceptionCode());
+        // Continue - we still want to return the JSON we've built
+    }
+
+    // Step 6: Serialize JSON array to string
+    SIZE_T jsonLength;
+    PCSTR jsonString = json_object_to_json_string_length(jsonArray, JSON_C_TO_STRING_PLAIN, &jsonLength);
+    if (jsonString && jsonLength > 0)
+    {
+        result = PhConvertUtf8ToUtf16Ex(jsonString, jsonLength);
+    }
+
+    if (jsonArray)
+        PhFreeJsonObject(jsonArray);
+
+    MCP_DEBUG_PRINTF("McpToolListMemoryRegions: EXIT");
+    return result ? result : PhReferenceEmptyString();
+}
+
+// Tool handler: list_handles
+// Returns JSON array of open handles for a specific process (may require SeDebugPrivilege)
+static PPH_STRING McpToolListHandles(
+    _In_opt_ PVOID Arguments
+    )
+{
+    HANDLE processHandle = NULL;
+    HANDLE targetProcessId = NULL;
+    PVOID jsonArray = NULL;
+    PVOID jsonObject = NULL;
+    PPH_STRING result = NULL;
+    NTSTATUS status;
+    PSYSTEM_HANDLE_INFORMATION_EX handles = NULL;
+    ULONG handleCount = 0;
+    ULONG filteredCount = 0;
+    typedef struct _HANDLE_INFO {
+        HANDLE HandleValue;
+        ULONG HandleType;
+        PPH_STRING ObjectName;
+        ULONG AccessMask;
+        HANDLE ProcessId;
+    } HANDLE_INFO, *PHANDLE_INFO;
+    PHANDLE_INFO handleInfos = NULL;
+
+    MCP_DEBUG_PRINTF("McpToolListHandles: ENTER");
+
+    // Step 1: Parse required processId parameter
+    if (!Arguments)
+    {
+        MCP_DEBUG_PRINTF("McpToolListHandles: missing arguments");
+        return PhReferenceEmptyString();
+    }
+
+    PVOID processIdObj = NULL;
+    enum json_type argsType = json_object_get_type(Arguments);
+
+    if (argsType == json_type_object)
+    {
+        processIdObj = PhGetJsonObject(Arguments, "processId");
+    }
+    else if (argsType == json_type_array)
+    {
+        size_t paramCount = json_object_array_length(Arguments);
+        if (paramCount >= 1)
+            processIdObj = json_object_array_get_idx(Arguments, 0);
+    }
+
+    if (!processIdObj)
+    {
+        MCP_DEBUG_PRINTF("McpToolListHandles: missing processId parameter");
+        return PhReferenceEmptyString();
+    }
+
+    targetProcessId = UlongToHandle((ULONG)json_object_get_int64(processIdObj));
+    if (!targetProcessId)
+    {
+        MCP_DEBUG_PRINTF("McpToolListHandles: invalid processId");
+        return PhReferenceEmptyString();
+    }
+
+    // Step 2: Open process with required access rights (with exception handling)
+    // Note: PROCESS_DUP_HANDLE is needed for PhGetHandleInformation to duplicate handles and get metadata
+    __try
+    {
+        status = PhOpenProcess(
+            &processHandle,
+            PROCESS_QUERY_INFORMATION | PROCESS_DUP_HANDLE,
+            targetProcessId
+            );
+
+        if (!NT_SUCCESS(status))
+        {
+            status = PhOpenProcess(
+                &processHandle,
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_DUP_HANDLE,
+                targetProcessId
+                );
+        }
+    }
+    __except(EXCEPTION_EXECUTE_HANDLER)
+    {
+        ULONG exceptionCode = GetExceptionCode();
+        MCP_DEBUG_PRINTF("McpToolListHandles: EXCEPTION 0x%08X in PhOpenProcess()", exceptionCode);
+        // Return valid empty JSON array on exception
+        jsonArray = PhCreateJsonArray();
+        if (jsonArray)
+        {
+            SIZE_T jsonLength;
+            PCSTR jsonString = json_object_to_json_string_length(jsonArray, JSON_C_TO_STRING_PLAIN, &jsonLength);
+            if (jsonString && jsonLength > 0)
+            {
+                result = PhConvertUtf8ToUtf16Ex(jsonString, jsonLength);
+            }
+            PhFreeJsonObject(jsonArray);
+        }
+        return result ? result : PhReferenceEmptyString();
+    }
+
+    if (!NT_SUCCESS(status))
+    {
+        MCP_DEBUG_PRINTF("McpToolListHandles: failed to open process, status=0x%08X", (ULONG)status);
+        // Return valid empty JSON array on error
+        jsonArray = PhCreateJsonArray();
+        if (jsonArray)
+        {
+            SIZE_T jsonLength;
+            PCSTR jsonString = json_object_to_json_string_length(jsonArray, JSON_C_TO_STRING_PLAIN, &jsonLength);
+            if (jsonString && jsonLength > 0)
+            {
+                result = PhConvertUtf8ToUtf16Ex(jsonString, jsonLength);
+            }
+            PhFreeJsonObject(jsonArray);
+        }
+        return result ? result : PhReferenceEmptyString();
+    }
+
+    // Step 3: Try primary method - PhEnumHandlesGeneric with snapshot (process-specific) (with exception handling)
+    __try
+    {
+        status = PhEnumHandlesGeneric(
+            targetProcessId,
+            processHandle,
+            TRUE, // EnableHandleSnapshot
+            &handles
+            );
+    }
+    __except(EXCEPTION_EXECUTE_HANDLER)
+    {
+        ULONG exceptionCode = GetExceptionCode();
+        MCP_DEBUG_PRINTF("McpToolListHandles: EXCEPTION 0x%08X in PhEnumHandlesGeneric()", exceptionCode);
+        status = STATUS_UNSUCCESSFUL; // Force fallback
+    }
+
+    // Step 4: Fallback to PhEnumProcessHandles if available (Windows 8+) (with exception handling)
+    if (!NT_SUCCESS(status))
+    {
+        PPROCESS_HANDLE_SNAPSHOT_INFORMATION processHandles = NULL;
+
+        __try
+        {
+            status = PhEnumProcessHandles(processHandle, &processHandles);
+        }
+        __except(EXCEPTION_EXECUTE_HANDLER)
+        {
+            ULONG exceptionCode = GetExceptionCode();
+            MCP_DEBUG_PRINTF("McpToolListHandles: EXCEPTION 0x%08X in PhEnumProcessHandles()", exceptionCode);
+            status = STATUS_UNSUCCESSFUL;
+        }
+
+        if (NT_SUCCESS(status) && processHandles)
+        {
+            // Convert PROCESS_HANDLE_SNAPSHOT_INFORMATION to our format
+            handleCount = processHandles->NumberOfHandles;
+            if (handleCount > 0)
+            {
+                handleInfos = PhAllocate(handleCount * sizeof(HANDLE_INFO));
+                if (handleInfos)
+                {
+                    for (ULONG i = 0; i < handleCount; i++)
+                    {
+                        PHANDLE_INFO handleInfo = &handleInfos[filteredCount];
+                        PROCESS_HANDLE_TABLE_ENTRY_INFO* entry = &processHandles->Handles[i];
+
+                        memset(handleInfo, 0, sizeof(HANDLE_INFO));
+                        handleInfo->HandleValue = (HANDLE)(ULONG_PTR)entry->HandleValue;
+                        handleInfo->HandleType = entry->ObjectTypeIndex;
+                        handleInfo->AccessMask = entry->GrantedAccess;
+                        handleInfo->ProcessId = targetProcessId;
+                        filteredCount++;
+                    }
+                }
+            }
+            PhFree(processHandles);
+        }
+    }
+    else if (handles)
+    {
+        // Step 5: Filter handles for the target process and convert to our format
+        handleCount = handles->NumberOfHandles;
+        if (handleCount > 0)
+        {
+            handleInfos = PhAllocate(handleCount * sizeof(HANDLE_INFO));
+            if (handleInfos)
+            {
+                for (ULONG i = 0; i < handleCount; i++)
+                {
+                    PSYSTEM_HANDLE_TABLE_ENTRY_INFO_EX entry = &handles->Handles[i];
+
+                    // Filter by process ID
+                    if (entry->UniqueProcessId == targetProcessId)
+                    {
+                        PHANDLE_INFO handleInfo = &handleInfos[filteredCount];
+                        PPH_STRING objectName = NULL;
+
+                        memset(handleInfo, 0, sizeof(HANDLE_INFO));
+                        handleInfo->HandleValue = entry->HandleValue;
+                        handleInfo->HandleType = entry->ObjectTypeIndex;
+                        handleInfo->AccessMask = entry->GrantedAccess;
+                        handleInfo->ProcessId = entry->UniqueProcessId;
+
+                        // Try to get object name (may fail for some handle types) (with exception handling)
+                        {
+                            PPH_STRING typeName = NULL;
+                            __try
+                            {
+                                if (NT_SUCCESS(PhGetHandleInformation(
+                                    processHandle,
+                                    entry->HandleValue,
+                                    entry->ObjectTypeIndex,
+                                    NULL,
+                                    &typeName,
+                                    &objectName,
+                                    NULL
+                                    )))
+                                {
+                                    if (objectName)
+                                    {
+                                        PhReferenceObject(objectName);
+                                        handleInfo->ObjectName = objectName;
+                                    }
+                                    if (typeName)
+                                        PhDereferenceObject(typeName);
+                                }
+                            }
+                            __except(EXCEPTION_EXECUTE_HANDLER)
+                            {
+                                ULONG exceptionCode = GetExceptionCode();
+                                MCP_DEBUG_PRINTF("McpToolListHandles: EXCEPTION 0x%08X in PhGetHandleInformation(), skipping object name", exceptionCode);
+                                // Continue without object name
+                            }
+                        }
+
+                        filteredCount++;
+                    }
+                }
+            }
+        }
+        PhFree(handles);
+    }
+
+    NtClose(processHandle);
+
+    if (!NT_SUCCESS(status) && status != STATUS_ACCESS_DENIED)
+    {
+        if (handleInfos)
+        {
+            for (ULONG i = 0; i < filteredCount; i++)
+            {
+                if (handleInfos[i].ObjectName)
+                    PhDereferenceObject(handleInfos[i].ObjectName);
+            }
+            PhFree(handleInfos);
+        }
+        MCP_DEBUG_PRINTF("McpToolListHandles: enumeration failed, status=0x%08X", (ULONG)status);
+        return PhReferenceEmptyString();
+    }
+
+    if (status == STATUS_ACCESS_DENIED)
+    {
+        if (handleInfos)
+        {
+            for (ULONG i = 0; i < filteredCount; i++)
+            {
+                if (handleInfos[i].ObjectName)
+                    PhDereferenceObject(handleInfos[i].ObjectName);
+            }
+            PhFree(handleInfos);
+        }
+        MCP_DEBUG_PRINTF("McpToolListHandles: access denied - may require SeDebugPrivilege");
+        return PhReferenceEmptyString();
+    }
+
+    // Step 6: Create JSON array
+    jsonArray = PhCreateJsonArray();
+    if (!jsonArray)
+    {
+        if (handleInfos)
+        {
+            for (ULONG i = 0; i < filteredCount; i++)
+            {
+                if (handleInfos[i].ObjectName)
+                    PhDereferenceObject(handleInfos[i].ObjectName);
+            }
+            PhFree(handleInfos);
+        }
+        return PhReferenceEmptyString();
+    }
+
+    // Step 7: Serialize handles to JSON
+    for (ULONG i = 0; i < filteredCount; i++)
+    {
+        jsonObject = PhCreateJsonObject();
+        if (!jsonObject)
+            break;
+
+        PhAddJsonObjectUInt64(jsonObject, "handleValue", HandleToUlong(handleInfos[i].HandleValue));
+        PhAddJsonObjectUInt64(jsonObject, "handleType", handleInfos[i].HandleType);
+        PhAddJsonObjectUInt64(jsonObject, "accessMask", handleInfos[i].AccessMask);
+        PhAddJsonObjectUInt64(jsonObject, "processId", HandleToUlong(handleInfos[i].ProcessId));
+        McpAddUtf16JsonField(jsonObject, "objectName", handleInfos[i].ObjectName);
+
+        PhAddJsonArrayObject(jsonArray, jsonObject);
+    }
+
+    // Free handle strings
+    if (handleInfos)
+    {
+        for (ULONG i = 0; i < filteredCount; i++)
+        {
+            if (handleInfos[i].ObjectName)
+                PhDereferenceObject(handleInfos[i].ObjectName);
+        }
+        PhFree(handleInfos);
+    }
+
+    // Step 8: Serialize JSON array to string
+    SIZE_T jsonLength;
+    PCSTR jsonString = json_object_to_json_string_length(jsonArray, JSON_C_TO_STRING_PLAIN, &jsonLength);
+    if (jsonString && jsonLength > 0)
+    {
+        result = PhConvertUtf8ToUtf16Ex(jsonString, jsonLength);
+    }
+
+    if (jsonArray)
+        PhFreeJsonObject(jsonArray);
+
+    MCP_DEBUG_PRINTF("McpToolListHandles: EXIT");
+    return result ? result : PhReferenceEmptyString();
+}
+
 VOID McpRegisterToolHandlers(
     VOID
     )
@@ -971,5 +2275,29 @@ VOID McpRegisterToolHandlers(
     registration.Name = "get_process_details";
     registration.Description = "Get detailed information about a specific process by processId, with optional environment variables";
     registration.Handler = McpToolGetProcessDetails;
+    McpServerRegisterTool(&registration);
+
+    // Register list_threads tool
+    registration.Name = "list_threads";
+    registration.Description = "List all threads for a specific process";
+    registration.Handler = McpToolListThreads;
+    McpServerRegisterTool(&registration);
+
+    // Register list_modules tool
+    registration.Name = "list_modules";
+    registration.Description = "List all loaded modules/DLLs for a specific process";
+    registration.Handler = McpToolListModules;
+    McpServerRegisterTool(&registration);
+
+    // Register list_memory_regions tool
+    registration.Name = "list_memory_regions";
+    registration.Description = "List all memory regions for a specific process";
+    registration.Handler = McpToolListMemoryRegions;
+    McpServerRegisterTool(&registration);
+
+    // Register list_handles tool
+    registration.Name = "list_handles";
+    registration.Description = "List all open handles for a specific process (may require SeDebugPrivilege)";
+    registration.Handler = McpToolListHandles;
     McpServerRegisterTool(&registration);
 }

@@ -65,6 +65,53 @@ INT main(
     }
     MCP_DEBUG_PRINTF("main: phlib initialized");
 
+    // Step 1.5: Enable SeDebugPrivilege using System Informer SDK (required for querying protected processes)
+    // Follow System Informer's standard privilege elevation pattern
+    {
+        HANDLE tokenHandle = NULL;
+        BOOLEAN hasSeDebugPrivilege = FALSE;
+        NTSTATUS privStatus;
+        
+        // Step 1: Try to enable SeDebugPrivilege using phlib helper
+        privStatus = PhAdjustPrivilege(NULL, SE_DEBUG_PRIVILEGE, TRUE);
+        
+        if (NT_SUCCESS(privStatus))
+        {
+            MCP_DEBUG_PRINTF("main: PhAdjustPrivilege(SE_DEBUG_PRIVILEGE) returned success");
+        }
+        else
+        {
+            MCP_DEBUG_PRINTF("main: PhAdjustPrivilege(SE_DEBUG_PRIVILEGE) returned status=0x%08X", (ULONG)privStatus);
+        }
+        
+        // Step 2: Verify the privilege is actually enabled
+        privStatus = PhOpenProcessToken(
+            NtCurrentProcess(),
+            TOKEN_QUERY,
+            &tokenHandle
+            );
+        
+        if (NT_SUCCESS(privStatus))
+        {
+            hasSeDebugPrivilege = PhPrivilegeCheck(tokenHandle, SE_DEBUG_PRIVILEGE);
+            NtClose(tokenHandle);
+            
+            if (hasSeDebugPrivilege)
+            {
+                MCP_DEBUG_PRINTF("main: SeDebugPrivilege verified as enabled - protected processes should be accessible");
+            }
+            else
+            {
+                MCP_DEBUG_PRINTF("main: SeDebugPrivilege not enabled - protected processes may not be accessible");
+                MCP_DEBUG_PRINTF("main: Note: Run as administrator for full functionality");
+            }
+        }
+        else
+        {
+            MCP_DEBUG_PRINTF("main: Failed to open process token to verify privilege (status=0x%08X)", (ULONG)privStatus);
+        }
+    }
+
     // Step 2: Run MCP server on stdio
     // Note: We use PhEnumProcesses() directly in tool handlers, so no provider initialization needed
     MCP_DEBUG_PRINTF("main: entering server loop");
