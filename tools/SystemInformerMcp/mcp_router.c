@@ -148,7 +148,7 @@ static VOID HandleToolsList(
     // Tool 6: listMemoryRegions
     toolObject = PhCreateJsonObject();
     PhAddJsonObject(toolObject, "name", "listMemoryRegions");
-    PhAddJsonObject(toolObject, "description", "List memory regions for a specific process with optional pagination, filtering, and summary");
+    PhAddJsonObject(toolObject, "description", "List all memory regions for a specific process");
     inputSchema = PhCreateJsonObject();
     PhAddJsonObject(inputSchema, "type", "object");
     properties = PhCreateJsonObject();
@@ -156,66 +156,6 @@ static VOID HandleToolsList(
     PhAddJsonObject(processIdProperty, "type", "number");
     PhAddJsonObject(processIdProperty, "description", "Process ID");
     PhAddJsonObjectValue(properties, "processId", processIdProperty);
-    
-    // Optional: page number (1-based, default: 1)
-    PVOID pageProperty = PhCreateJsonObject();
-    PhAddJsonObject(pageProperty, "type", "number");
-    PhAddJsonObject(pageProperty, "description", "Page number (1-based, default: 1)");
-    PhAddJsonObjectValue(properties, "page", pageProperty);
-    
-    // Optional: page size (default: 100, max: 1000)
-    PVOID pageSizeProperty = PhCreateJsonObject();
-    PhAddJsonObject(pageSizeProperty, "type", "number");
-    PhAddJsonObject(pageSizeProperty, "description", "Number of regions per page (default: 100, max: 1000)");
-    PhAddJsonObjectValue(properties, "pageSize", pageSizeProperty);
-    
-    // Optional: filters object
-    PVOID filtersProperty = PhCreateJsonObject();
-    PhAddJsonObject(filtersProperty, "type", "object");
-    PhAddJsonObject(filtersProperty, "description", "Filter options for memory regions");
-    PVOID filterProperties = PhCreateJsonObject();
-    
-    PVOID protectionFilter = PhCreateJsonObject();
-    PhAddJsonObject(protectionFilter, "type", "array");
-    PhAddJsonObject(protectionFilter, "description", "Array of protection flags to include (e.g., [\"PAGE_READONLY\", \"PAGE_EXECUTE_READWRITE\"])");
-    PhAddJsonObjectValue(filterProperties, "protection", protectionFilter);
-    
-    PVOID stateFilter = PhCreateJsonObject();
-    PhAddJsonObject(stateFilter, "type", "array");
-    PhAddJsonObject(stateFilter, "description", "Array of state values to include (e.g., [\"MEM_COMMIT\", \"MEM_RESERVE\"])");
-    PhAddJsonObjectValue(filterProperties, "state", stateFilter);
-    
-    PVOID typeFilter = PhCreateJsonObject();
-    PhAddJsonObject(typeFilter, "type", "array");
-    PhAddJsonObject(typeFilter, "description", "Array of type values to include (e.g., [\"MEM_IMAGE\", \"MEM_MAPPED\"])");
-    PhAddJsonObjectValue(filterProperties, "type", typeFilter);
-    
-    PVOID minSizeFilter = PhCreateJsonObject();
-    PhAddJsonObject(minSizeFilter, "type", "number");
-    PhAddJsonObject(minSizeFilter, "description", "Minimum region size in bytes");
-    PhAddJsonObjectValue(filterProperties, "minSize", minSizeFilter);
-    
-    PVOID maxSizeFilter = PhCreateJsonObject();
-    PhAddJsonObject(maxSizeFilter, "type", "number");
-    PhAddJsonObject(maxSizeFilter, "description", "Maximum region size in bytes");
-    PhAddJsonObjectValue(filterProperties, "maxSize", maxSizeFilter);
-    
-    PhAddJsonObjectValue(filtersProperty, "properties", filterProperties);
-    PhAddJsonObjectValue(properties, "filters", filtersProperty);
-    
-    // Optional: format (default: "full", can be "condensed")
-    PVOID formatProperty = PhCreateJsonObject();
-    PhAddJsonObject(formatProperty, "type", "string");
-    PhAddJsonObject(formatProperty, "description", "Output format: 'full' (all fields) or 'condensed' (address, size, protection, state only)");
-    PhAddJsonObject(formatProperty, "enum", "[\"full\", \"condensed\"]");
-    PhAddJsonObjectValue(properties, "format", formatProperty);
-    
-    // Optional: summary (boolean, default: false)
-    PVOID summaryProperty = PhCreateJsonObject();
-    PhAddJsonObject(summaryProperty, "type", "boolean");
-    PhAddJsonObject(summaryProperty, "description", "If true, return summary statistics instead of region list");
-    PhAddJsonObjectValue(properties, "summary", summaryProperty);
-    
     PhAddJsonObjectValue(inputSchema, "properties", properties);
     PhAddJsonObjectValue(toolObject, "inputSchema", inputSchema);
     PhAddJsonArrayObject(toolsArray, toolObject);

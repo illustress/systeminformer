@@ -12,90 +12,6 @@
 
 #include "json_serializer.h"
 
-typedef struct _MCP_VALUE_COUNT_ENTRY
-{
-    ULONG Value;
-    ULONGLONG Count;
-} MCP_VALUE_COUNT_ENTRY, *PMCP_VALUE_COUNT_ENTRY;
-
-static BOOLEAN McpIncrementValueCountList(
-    _Inout_opt_ PPH_LIST List,
-    _In_ ULONG Value
-    )
-{
-    ULONG i;
-    PMCP_VALUE_COUNT_ENTRY entry;
-
-    if (!List)
-        return FALSE;
-
-    for (i = 0; i < List->Count; i++)
-    {
-        entry = List->Items[i];
-        if (entry && entry->Value == Value)
-        {
-            entry->Count++;
-            return TRUE;
-        }
-    }
-
-    entry = PhAllocate(sizeof(MCP_VALUE_COUNT_ENTRY));
-    if (!entry)
-        return FALSE;
-
-    entry->Value = Value;
-    entry->Count = 1;
-    PhAddItemList(List, entry);
-    return TRUE;
-}
-
-static VOID McpFreeValueCountList(
-    _Inout_opt_ PPH_LIST List
-    )
-{
-    ULONG i;
-
-    if (!List)
-        return;
-
-    for (i = 0; i < List->Count; i++)
-    {
-        if (List->Items[i])
-            PhFree(List->Items[i]);
-    }
-
-    PhDereferenceObject(List);
-}
-
-static PVOID McpValueCountListToJson(
-    _In_opt_ PPH_LIST List
-    )
-{
-    PVOID jsonObject;
-    ULONG i;
-
-    jsonObject = PhCreateJsonObject();
-    if (!jsonObject)
-        return NULL;
-
-    if (!List)
-        return jsonObject;
-
-    for (i = 0; i < List->Count; i++)
-    {
-        PMCP_VALUE_COUNT_ENTRY entry = List->Items[i];
-        CHAR key[16];
-
-        if (!entry)
-            continue;
-
-        _snprintf_s(key, sizeof(key), _TRUNCATE, "0x%08X", entry->Value);
-        PhAddJsonObjectUInt64(jsonObject, key, entry->Count);
-    }
-
-    return jsonObject;
-}
-
 // Helper function to format time as ISO-8601
 static PPH_STRING McpFormatIso8601Time(
     _In_ PLARGE_INTEGER Time
@@ -540,35 +456,19 @@ PVOID McpSerializeModuleList(
 }
 
 PVOID McpSerializeMemoryList(
-    _In_ PMCP_MEMORY_LIST MemoryList,
-    _In_ BOOLEAN CondensedFormat
+    _In_ PMCP_MEMORY_LIST MemoryList
     )
 {
     PVOID jsonArray;
-    PVOID resultObject;
     ULONG i;
 
     if (!MemoryList)
         return NULL;
 
-    // Step 1: Create result object with pagination metadata
-    resultObject = PhCreateJsonObject();
-    if (!resultObject)
-        return NULL;
-
-    // Add pagination metadata
-    PhAddJsonObjectUInt64(resultObject, "totalCount", MemoryList->TotalCount);
-    PhAddJsonObjectUInt64(resultObject, "count", MemoryList->Count);
-    PhAddJsonObjectUInt64(resultObject, "page", MemoryList->Page);
-    PhAddJsonObjectUInt64(resultObject, "pageSize", MemoryList->PageSize);
-
-    // Step 2: Create JSON array for regions
+    // Step 1: Create JSON array with NULL check
     jsonArray = PhCreateJsonArray();
     if (!jsonArray)
-    {
-        PhFreeJsonObject(resultObject);
         return NULL;
-    }
 
     for (i = 0; i < MemoryList->Count; i++)
     {
@@ -580,7 +480,6 @@ PVOID McpSerializeMemoryList(
         if (!memoryJson)
         {
             PhFreeJsonObject(jsonArray);
-            PhFreeJsonObject(resultObject);
             return NULL;
         }
 
@@ -595,7 +494,6 @@ PVOID McpSerializeMemoryList(
                     PhDereferenceObject(baseAddressString);
                     PhFreeJsonObject(memoryJson);
                     PhFreeJsonObject(jsonArray);
-                    PhFreeJsonObject(resultObject);
                     return NULL;
                 }
                 PhDereferenceObject(baseAddressString);
@@ -611,98 +509,15 @@ PVOID McpSerializeMemoryList(
         }
 
         PhAddJsonObjectUInt64(memoryJson, "size", regionInfo->Size);
+        PhAddJsonObjectUInt64(memoryJson, "type", regionInfo->Type);
         PhAddJsonObjectUInt64(memoryJson, "protection", regionInfo->Protection);
         PhAddJsonObjectUInt64(memoryJson, "state", regionInfo->State);
-
-        // Add additional fields only if not condensed format
-        if (!CondensedFormat)
-        {
-            PhAddJsonObjectUInt64(memoryJson, "type", regionInfo->Type);
-            PhAddJsonObjectUInt64(memoryJson, "workingSetSize", regionInfo->WorkingSetSize);
-        }
+        PhAddJsonObjectUInt64(memoryJson, "workingSetSize", regionInfo->WorkingSetSize);
 
         PhAddJsonArrayObject(jsonArray, memoryJson);
     }
 
-    PhAddJsonObjectValue(resultObject, "regions", jsonArray);
-    return resultObject;
-}
-
-PVOID McpSerializeMemorySummary(
-    _In_ PMCP_MEMORY_LIST MemoryList
-    )
-{
-    PVOID summaryObject;
-    ULONG i;
-    ULONGLONG totalSize = 0;
-    ULONGLONG totalWorkingSet = 0;
-    PPH_LIST protectionCounts = NULL;
-    PPH_LIST stateCounts = NULL;
-    PPH_LIST typeCounts = NULL;
-    PVOID protectionDist = NULL;
-    PVOID stateDist = NULL;
-    PVOID typeDist = NULL;
-
-    if (!MemoryList)
-        return NULL;
-
-    summaryObject = PhCreateJsonObject();
-    if (!summaryObject)
-        return NULL;
-
-    protectionCounts = PhCreateList(4);
-    stateCounts = PhCreateList(4);
-    typeCounts = PhCreateList(4);
-
-    // Step 1: Calculate summary statistics
-    for (i = 0; i < MemoryList->Count; i++)
-    {
-        PMCP_MEMORY_REGION_INFO regionInfo = &MemoryList->Regions[i];
-        
-        totalSize += regionInfo->Size;
-        totalWorkingSet += regionInfo->WorkingSetSize;
-
-        McpIncrementValueCountList(protectionCounts, regionInfo->Protection);
-        McpIncrementValueCountList(stateCounts, regionInfo->State);
-        McpIncrementValueCountList(typeCounts, regionInfo->Type);
-    }
-
-    // Step 2: Build summary JSON
-    // Note: TotalCount represents all filtered regions, Count represents regions in this page/sample
-    PhAddJsonObjectUInt64(summaryObject, "totalRegions", MemoryList->TotalCount);
-    PhAddJsonObjectUInt64(summaryObject, "sampledRegions", MemoryList->Count);
-    PhAddJsonObjectUInt64(summaryObject, "totalSize", totalSize);
-    PhAddJsonObjectUInt64(summaryObject, "totalWorkingSetSize", totalWorkingSet);
-
-    protectionDist = McpValueCountListToJson(protectionCounts);
-    stateDist = McpValueCountListToJson(stateCounts);
-    typeDist = McpValueCountListToJson(typeCounts);
-
-    if (!protectionDist || !stateDist || !typeDist)
-        goto Cleanup;
-
-    PhAddJsonObjectValue(summaryObject, "protectionDistribution", protectionDist);
-    PhAddJsonObjectValue(summaryObject, "stateDistribution", stateDist);
-    PhAddJsonObjectValue(summaryObject, "typeDistribution", typeDist);
-
-Cleanup:
-    McpFreeValueCountList(protectionCounts);
-    McpFreeValueCountList(stateCounts);
-    McpFreeValueCountList(typeCounts);
-
-    if (!protectionDist || !stateDist || !typeDist)
-    {
-        if (protectionDist)
-            PhFreeJsonObject(protectionDist);
-        if (stateDist)
-            PhFreeJsonObject(stateDist);
-        if (typeDist)
-            PhFreeJsonObject(typeDist);
-        PhFreeJsonObject(summaryObject);
-        summaryObject = NULL;
-    }
-
-    return summaryObject;
+    return jsonArray;
 }
 
 PVOID McpSerializeHandleList(

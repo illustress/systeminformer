@@ -124,8 +124,6 @@ typedef struct _MCP_MEMORY_LIST
     PMCP_MEMORY_REGION_INFO Regions;
     ULONG Count;
     ULONG TotalCount; // Total count before pagination/filtering
-    ULONG Page;
-    ULONG PageSize;
 } MCP_MEMORY_LIST, *PMCP_MEMORY_LIST;
 
 // Memory region filter structure
@@ -170,9 +168,6 @@ NTSTATUS McpListModules(
 
 NTSTATUS McpListMemoryRegions(
     _In_ HANDLE ProcessId,
-    _In_opt_ PMCP_MEMORY_FILTER Filter,
-    _In_ ULONG Page,
-    _In_ ULONG PageSize,
     _Out_ PMCP_MEMORY_LIST MemoryList
     );
 
