@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <ctype.h>
 #include <tlhelp32.h>
+#include <shlobj.h>
 #include "mcp_bridge.h"
 
 #define PIPE_NAME L"\\\\.\\pipe\\SystemInformerMcpServer"
@@ -107,39 +108,91 @@ VOID McpBridgeInitializeDebugLogging(
     }
     
 
-    // Step 2: Build absolute log file path under project root/logs directory
+    // Step 2: Build absolute log file path
+    // If running from Program Files, use user's LocalAppData to avoid permission issues
     GetLocalTime(&st);
     if (wcslen(projectRootPath) > 0)
     {
-        // Create logs directory if it doesn't exist
-        WCHAR logsDir[MAX_PATH];
-        swprintf_s(logsDir, ARRAYSIZE(logsDir), L"%s\\logs", projectRootPath);
-        CreateDirectoryW(logsDir, NULL);  // Ignore error if already exists
+        // Check if we're running from Program Files (requires admin rights to write)
+        BOOLEAN isProgramFiles = FALSE;
+        if (wcsstr(projectRootPath, L"Program Files") != NULL || 
+            wcsstr(projectRootPath, L"Program Files (x86)") != NULL)
+        {
+            isProgramFiles = TRUE;
+        }
         
-        // Create log file in project root/logs with absolute path
-        swprintf_s(
-            logPath,
-            ARRAYSIZE(logPath),
-            L"%s\\logs\\systeminformer_mcp_%04u%02u%02u_%02u%02u%02u.log",
-            projectRootPath,
-            st.wYear,
-            st.wMonth,
-            st.wDay,
-            st.wHour,
-            st.wMinute,
-            st.wSecond
-            );
+        if (isProgramFiles)
+        {
+            // Use LocalAppData for installed executables to avoid permission issues
+            WCHAR localAppDataPath[MAX_PATH];
+            if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, SHGFP_TYPE_CURRENT, localAppDataPath)))
+            {
+                WCHAR logsDir[MAX_PATH];
+                swprintf_s(logsDir, ARRAYSIZE(logsDir), L"%s\\SystemInformerMCP\\logs", localAppDataPath);
+                CreateDirectoryW(logsDir, NULL);  // Ignore error if already exists
+                
+                swprintf_s(
+                    logPath,
+                    ARRAYSIZE(logPath),
+                    L"%s\\SystemInformerMCP\\logs\\systeminformer_mcp_%04u%02u%02u_%02u%02u%02u.log",
+                    localAppDataPath,
+                    st.wYear,
+                    st.wMonth,
+                    st.wDay,
+                    st.wHour,
+                    st.wMinute,
+                    st.wSecond
+                    );
+            }
+            else
+            {
+                // Fallback to C:\logs if LocalAppData fails
+                CreateDirectoryW(L"C:\\logs", NULL);
+                swprintf_s(
+                    logPath,
+                    ARRAYSIZE(logPath),
+                    L"C:\\logs\\systeminformer_mcp_%04u%02u%02u_%02u%02u%02u.log",
+                    st.wYear,
+                    st.wMonth,
+                    st.wDay,
+                    st.wHour,
+                    st.wMinute,
+                    st.wSecond
+                    );
+            }
+        }
+        else
+        {
+            // Development build: use project root/logs directory
+            WCHAR logsDir[MAX_PATH];
+            swprintf_s(logsDir, ARRAYSIZE(logsDir), L"%s\\logs", projectRootPath);
+            CreateDirectoryW(logsDir, NULL);  // Ignore error if already exists
+            
+            swprintf_s(
+                logPath,
+                ARRAYSIZE(logPath),
+                L"%s\\logs\\systeminformer_mcp_%04u%02u%02u_%02u%02u%02u.log",
+                projectRootPath,
+                st.wYear,
+                st.wMonth,
+                st.wDay,
+                st.wHour,
+                st.wMinute,
+                st.wSecond
+                );
+        }
         
         // Debug: Log the determined paths
         MCP_BRIDGE_DEBUG_PRINTF("McpBridgeInitializeDebugLogging: project root=%ws, log path=%ws", projectRootPath, logPath);
     }
     else
     {
-        // Final fallback: use current directory (shouldn't happen)
+        // Final fallback: use C:\logs
+        CreateDirectoryW(L"C:\\logs", NULL);
         swprintf_s(
             logPath,
             ARRAYSIZE(logPath),
-            L"systeminformer_mcp_%04u%02u%02u_%02u%02u%02u.log",
+            L"C:\\logs\\systeminformer_mcp_%04u%02u%02u_%02u%02u%02u.log",
             st.wYear,
             st.wMonth,
             st.wDay,
@@ -942,7 +995,12 @@ NTSTATUS McpWriteResponse(
     SIZE_T jsonLength;
     PCSTR jsonString;
     DWORD bytesWritten;
+    DWORD totalBytesWritten;
+    ULONG bytesToWrite;
+    ULONG bytesRemaining;
+    BOOLEAN writeSuccess;
     CHAR headerBuffer[64];
+    NTSTATUS status = STATUS_SUCCESS;
 
     if (stdoutHandle == INVALID_HANDLE_VALUE)
         return STATUS_INVALID_HANDLE;
@@ -955,9 +1013,35 @@ NTSTATUS McpWriteResponse(
     {
         // Raw JSON mode: Write JSON body directly followed by newline
         MCP_BRIDGE_DEBUG_PRINTF("McpWriteResponse: writing raw JSON mode response (%zu bytes)", jsonLength);
-        WriteFile(stdoutHandle, jsonString, (ULONG)jsonLength, &bytesWritten, NULL);
-        WriteFile(stdoutHandle, "\n", 1, &bytesWritten, NULL);
-        MCP_BRIDGE_DEBUG_PRINTF("McpWriteResponse: wrote %lu bytes + newline", bytesWritten);
+        
+        // Step 1: Write JSON body (handle partial writes)
+        bytesRemaining = (ULONG)jsonLength;
+        totalBytesWritten = 0;
+        while (bytesRemaining > 0)
+        {
+            bytesToWrite = bytesRemaining;
+            writeSuccess = WriteFile(stdoutHandle, jsonString + totalBytesWritten, bytesToWrite, &bytesWritten, NULL);
+            if (!writeSuccess || bytesWritten == 0)
+            {
+                status = PhDosErrorToNtStatus(GetLastError());
+                MCP_BRIDGE_DEBUG_PRINTF("McpWriteResponse: WriteFile failed, status=0x%08X, wrote %lu of %lu bytes", 
+                    (ULONG)status, totalBytesWritten, (ULONG)jsonLength);
+                return status;
+            }
+            totalBytesWritten += bytesWritten;
+            bytesRemaining -= bytesWritten;
+        }
+        
+        // Step 2: Write newline
+        writeSuccess = WriteFile(stdoutHandle, "\n", 1, &bytesWritten, NULL);
+        if (!writeSuccess || bytesWritten != 1)
+        {
+            status = PhDosErrorToNtStatus(GetLastError());
+            MCP_BRIDGE_DEBUG_PRINTF("McpWriteResponse: failed to write newline, status=0x%08X", (ULONG)status);
+            return status;
+        }
+        
+        MCP_BRIDGE_DEBUG_PRINTF("McpWriteResponse: wrote %lu bytes + newline", totalBytesWritten);
     }
     else
     {
@@ -965,11 +1049,38 @@ NTSTATUS McpWriteResponse(
         _snprintf_s(headerBuffer, sizeof(headerBuffer), _TRUNCATE,
             "Content-Length: %llu\r\n\r\n", (ULONGLONG)jsonLength);
         MCP_BRIDGE_DEBUG_PRINTF("McpWriteResponse: writing framed response (header + %zu bytes)", jsonLength);
-        WriteFile(stdoutHandle, headerBuffer, (ULONG)strlen(headerBuffer), &bytesWritten, NULL);
-        WriteFile(stdoutHandle, jsonString, (ULONG)jsonLength, &bytesWritten, NULL);
-        MCP_BRIDGE_DEBUG_PRINTF("McpWriteResponse: wrote header + %lu bytes", bytesWritten);
+        
+        // Step 1: Write header
+        writeSuccess = WriteFile(stdoutHandle, headerBuffer, (ULONG)strlen(headerBuffer), &bytesWritten, NULL);
+        if (!writeSuccess)
+        {
+            status = PhDosErrorToNtStatus(GetLastError());
+            MCP_BRIDGE_DEBUG_PRINTF("McpWriteResponse: failed to write header, status=0x%08X", (ULONG)status);
+            return status;
+        }
+        
+        // Step 2: Write JSON body (handle partial writes)
+        bytesRemaining = (ULONG)jsonLength;
+        totalBytesWritten = 0;
+        while (bytesRemaining > 0)
+        {
+            bytesToWrite = bytesRemaining;
+            writeSuccess = WriteFile(stdoutHandle, jsonString + totalBytesWritten, bytesToWrite, &bytesWritten, NULL);
+            if (!writeSuccess || bytesWritten == 0)
+            {
+                status = PhDosErrorToNtStatus(GetLastError());
+                MCP_BRIDGE_DEBUG_PRINTF("McpWriteResponse: WriteFile failed, status=0x%08X, wrote %lu of %lu bytes", 
+                    (ULONG)status, totalBytesWritten, (ULONG)jsonLength);
+                return status;
+            }
+            totalBytesWritten += bytesWritten;
+            bytesRemaining -= bytesWritten;
+        }
+        
+        MCP_BRIDGE_DEBUG_PRINTF("McpWriteResponse: wrote header + %lu bytes", totalBytesWritten);
     }
 
+    // Step 3: Flush stdout to ensure data is sent
     FlushFileBuffers(stdoutHandle);
     MCP_BRIDGE_DEBUG_PRINTF("McpWriteResponse: flushed stdout");
     return STATUS_SUCCESS;
