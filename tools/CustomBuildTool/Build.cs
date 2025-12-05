@@ -584,6 +584,105 @@ namespace CustomBuildTool
             return true;
         }
 
+        public static bool CopySystemInformerMcp(BuildFlags Flags)
+        {
+            Program.PrintColorMessage(BuildTimeSpan(), ConsoleColor.DarkGray, false);
+            Program.PrintColorMessage("Copying SystemInformerMcp.exe...", ConsoleColor.Cyan, false);
+
+            try
+            {
+                bool copiedAny = false;
+
+                // Copy for 32-bit builds
+                if (Flags.HasFlag(BuildFlags.Build32bit))
+                {
+                    string source32 = "bin-cmake\\Release32\\SystemInformerMcp.exe";
+                    string dest32 = "bin\\Release32\\SystemInformerMcp.exe";
+
+                    if (File.Exists(source32))
+                    {
+                        if (!Directory.Exists("bin\\Release32"))
+                            Directory.CreateDirectory("bin\\Release32");
+
+                        Win32.CopyIfNewer(source32, dest32, Flags);
+                        copiedAny = true;
+                    }
+                }
+
+                // Copy for 64-bit builds
+                if (Flags.HasFlag(BuildFlags.Build64bit))
+                {
+                    string source64 = "bin-cmake\\Release64\\SystemInformerMcp.exe";
+                    string dest64 = "bin\\Release64\\SystemInformerMcp.exe";
+
+                    if (File.Exists(source64))
+                    {
+                        if (!Directory.Exists("bin\\Release64"))
+                            Directory.CreateDirectory("bin\\Release64");
+
+                        Win32.CopyIfNewer(source64, dest64, Flags);
+                        copiedAny = true;
+                    }
+                }
+
+                // Copy for ARM64 builds
+                if (Flags.HasFlag(BuildFlags.BuildArm64bit))
+                {
+                    string sourceArm64 = "bin-cmake\\ReleaseARM64\\SystemInformerMcp.exe";
+                    string destArm64 = "bin\\ReleaseARM64\\SystemInformerMcp.exe";
+
+                    if (File.Exists(sourceArm64))
+                    {
+                        if (!Directory.Exists("bin\\ReleaseARM64"))
+                            Directory.CreateDirectory("bin\\ReleaseARM64");
+
+                        Win32.CopyIfNewer(sourceArm64, destArm64, Flags);
+                        copiedAny = true;
+                    }
+                }
+
+                // If no flags specified, try to detect and copy based on what exists
+                if (!Flags.HasFlag(BuildFlags.Build32bit) && 
+                    !Flags.HasFlag(BuildFlags.Build64bit) && 
+                    !Flags.HasFlag(BuildFlags.BuildArm64bit))
+                {
+                    // Default to Release (all architectures)
+                    string[] architectures = { "Release32", "Release64", "ReleaseARM64" };
+                    
+                    foreach (string arch in architectures)
+                    {
+                        string source = $"bin-cmake\\{arch}\\SystemInformerMcp.exe";
+                        string dest = $"bin\\{arch}\\SystemInformerMcp.exe";
+
+                        if (File.Exists(source))
+                        {
+                            if (!Directory.Exists($"bin\\{arch}"))
+                                Directory.CreateDirectory($"bin\\{arch}");
+
+                            Win32.CopyIfNewer(source, dest, Flags);
+                            copiedAny = true;
+                        }
+                    }
+                }
+
+                if (copiedAny)
+                {
+                    Program.PrintColorMessage("SystemInformerMcp.exe copied successfully.", ConsoleColor.Green);
+                }
+                else
+                {
+                    Program.PrintColorMessage("SystemInformerMcp.exe not found in CMake output directories. Skipping.", ConsoleColor.Yellow);
+                }
+            }
+            catch (Exception ex)
+            {
+                Program.PrintColorMessage($"[ERROR] (CopySystemInformerMcp) {ex}", ConsoleColor.Red);
+                return false;
+            }
+
+            return true;
+        }
+
         public static bool ResignFiles()
         {
             var files = new List<string>();

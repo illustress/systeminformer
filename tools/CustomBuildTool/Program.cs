@@ -188,6 +188,8 @@ namespace CustomBuildTool
                 //    Environment.Exit(1);
                 if (!Build.CopyTextFiles(true, flags))
                     Environment.Exit(1);
+                if (!Build.CopySystemInformerMcp(flags))
+                    Environment.Exit(1);
                 if (!Build.BuildBinZip(flags))
                     Environment.Exit(1);
 
@@ -360,6 +362,8 @@ namespace CustomBuildTool
                 if (!Build.CopyWow64Files(flags))
                     Environment.Exit(1);
                 if (!Build.CopyTextFiles(true, flags))
+                    Environment.Exit(1);
+                if (!Build.CopySystemInformerMcp(flags))
                     Environment.Exit(1);
                 if (!Build.BuildBinZip(flags))
                     Environment.Exit(1);
