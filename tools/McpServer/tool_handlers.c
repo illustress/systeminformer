@@ -14,19 +14,19 @@
 #include "tool_handlers.h"
 
 // Include category tool registration headers
-#include "tools/process.h"
-#include "tools/thread.h"
-#include "tools/module.h"
-#include "tools/memory.h"
-#include "tools/handle.h"
-#include "tools/network.h"
-#include "tools/job.h"
-#include "tools/service.h"
-#include "tools/window.h"
-#include "tools/control.h"
-#include "tools/security.h"
-#include "tools/performance.h"
-#include "tools/apc.h"
+#include "tools/process/process.h"
+#include "tools/thread/thread.h"
+#include "tools/module/module.h"
+#include "tools/memory/memory.h"
+#include "tools/handle/handle.h"
+#include "tools/network/network.h"
+#include "tools/job/job.h"
+#include "tools/service/service.h"
+#include "tools/window/window.h"
+#include "tools/control/control.h"
+#include "tools/security/security.h"
+#include "tools/performance/performance.h"
+#include "tools/apc/apc.h"
 
 VOID McpRegisterAllTools(
     VOID

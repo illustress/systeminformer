@@ -756,19 +756,19 @@ VOID McpFreeApcList(
     );
 
 // Include category API headers
-#include "tools/process_api.h"
-#include "tools/thread_api.h"
-#include "tools/module_api.h"
-#include "tools/memory_api.h"
-#include "tools/handle_api.h"
-#include "tools/network_api.h"
-#include "tools/job_api.h"
-#include "tools/service_api.h"
-#include "tools/window_api.h"
-#include "tools/control_api.h"
-#include "tools/security_api.h"
-#include "tools/performance_api.h"
-#include "tools/apc_api.h"
+#include "tools/process/process_api.h"
+#include "tools/thread/thread_api.h"
+#include "tools/module/module_api.h"
+#include "tools/memory/memory_api.h"
+#include "tools/handle/handle_api.h"
+#include "tools/network/network_api.h"
+#include "tools/job/job_api.h"
+#include "tools/service/service_api.h"
+#include "tools/window/window_api.h"
+#include "tools/control/control_api.h"
+#include "tools/security/security_api.h"
+#include "tools/performance/performance_api.h"
+#include "tools/apc/apc_api.h"
 
 #endif
 

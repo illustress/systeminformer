@@ -12,81 +12,163 @@ set(HEADERS
 )
 source_group("Header Files" FILES ${HEADERS})
 
-set(TOOL_HEADERS
-    "tools/common.h"
-    "tools/process.h"
-    "tools/thread.h"
-    "tools/module.h"
-    "tools/memory.h"
-    "tools/handle.h"
-    "tools/network.h"
-    "tools/job.h"
-    "tools/service.h"
-    "tools/window.h"
-    "tools/control.h"
-    "tools/security.h"
-    "tools/performance.h"
-    "tools/apc.h"
+# Process category
+set(PROCESS_FILES
+    "tools/process/process.c"
+    "tools/process/process.h"
+    "tools/process/process_api.c"
+    "tools/process/process_api.h"
+    "tools/process/process_serializer.c"
+    "tools/process/process_serializer.h"
 )
-source_group("Tools\\Header Files" FILES ${TOOL_HEADERS})
+source_group("Tools\\Process" FILES ${PROCESS_FILES})
 
-set(TOOL_SOURCES
-    "tools/common.c"
-    "tools/process.c"
-    "tools/thread.c"
-    "tools/module.c"
-    "tools/memory.c"
-    "tools/handle.c"
-    "tools/network.c"
-    "tools/job.c"
-    "tools/service.c"
-    "tools/window.c"
-    "tools/control.c"
-    "tools/security.c"
-    "tools/performance.c"
-    "tools/apc.c"
+# Thread category
+set(THREAD_FILES
+    "tools/thread/thread.c"
+    "tools/thread/thread.h"
+    "tools/thread/thread_api.c"
+    "tools/thread/thread_api.h"
+    "tools/thread/thread_serializer.c"
+    "tools/thread/thread_serializer.h"
 )
-source_group("Tools\\Source Files" FILES ${TOOL_SOURCES})
+source_group("Tools\\Thread" FILES ${THREAD_FILES})
 
-set(API_HEADERS
-    "tools/process_api.h"
-    "tools/thread_api.h"
-    "tools/module_api.h"
-    "tools/memory_api.h"
-    "tools/handle_api.h"
-    "tools/network_api.h"
-    "tools/job_api.h"
-    "tools/service_api.h"
-    "tools/window_api.h"
-    "tools/control_api.h"
-    "tools/security_api.h"
-    "tools/performance_api.h"
-    "tools/apc_api.h"
+# Module category
+set(MODULE_FILES
+    "tools/module/module.c"
+    "tools/module/module.h"
+    "tools/module/module_api.c"
+    "tools/module/module_api.h"
+    "tools/module/module_serializer.c"
+    "tools/module/module_serializer.h"
 )
-source_group("Tools\\API Headers" FILES ${API_HEADERS})
+source_group("Tools\\Module" FILES ${MODULE_FILES})
 
-set(SERIALIZER_HEADERS
-    "tools/process_serializer.h"
-    "tools/thread_serializer.h"
-    "tools/module_serializer.h"
-    "tools/memory_serializer.h"
-    "tools/handle_serializer.h"
-    "tools/network_serializer.h"
-    "tools/job_serializer.h"
-    "tools/service_serializer.h"
-    "tools/window_serializer.h"
-    "tools/security_serializer.h"
-    "tools/performance_serializer.h"
-    "tools/apc_serializer.h"
+# Memory category
+set(MEMORY_FILES
+    "tools/memory/memory.c"
+    "tools/memory/memory.h"
+    "tools/memory/memory_api.c"
+    "tools/memory/memory_api.h"
+    "tools/memory/memory_serializer.c"
+    "tools/memory/memory_serializer.h"
 )
-source_group("Tools\\Serializer Headers" FILES ${SERIALIZER_HEADERS})
+source_group("Tools\\Memory" FILES ${MEMORY_FILES})
+
+# Handle category
+set(HANDLE_FILES
+    "tools/handle/handle.c"
+    "tools/handle/handle.h"
+    "tools/handle/handle_api.c"
+    "tools/handle/handle_api.h"
+    "tools/handle/handle_serializer.c"
+    "tools/handle/handle_serializer.h"
+)
+source_group("Tools\\Handle" FILES ${HANDLE_FILES})
+
+# Network category
+set(NETWORK_FILES
+    "tools/network/network.c"
+    "tools/network/network.h"
+    "tools/network/network_api.c"
+    "tools/network/network_api.h"
+    "tools/network/network_serializer.c"
+    "tools/network/network_serializer.h"
+)
+source_group("Tools\\Network" FILES ${NETWORK_FILES})
+
+# Job category
+set(JOB_FILES
+    "tools/job/job.c"
+    "tools/job/job.h"
+    "tools/job/job_api.c"
+    "tools/job/job_api.h"
+    "tools/job/job_serializer.c"
+    "tools/job/job_serializer.h"
+)
+source_group("Tools\\Job" FILES ${JOB_FILES})
+
+# Service category
+set(SERVICE_FILES
+    "tools/service/service.c"
+    "tools/service/service.h"
+    "tools/service/service_api.c"
+    "tools/service/service_api.h"
+    "tools/service/service_serializer.c"
+    "tools/service/service_serializer.h"
+)
+source_group("Tools\\Service" FILES ${SERVICE_FILES})
+
+# Window category
+set(WINDOW_FILES
+    "tools/window/window.c"
+    "tools/window/window.h"
+    "tools/window/window_api.c"
+    "tools/window/window_api.h"
+    "tools/window/window_serializer.c"
+    "tools/window/window_serializer.h"
+)
+source_group("Tools\\Window" FILES ${WINDOW_FILES})
+
+# Control category (no serializer)
+set(CONTROL_FILES
+    "tools/control/control.c"
+    "tools/control/control.h"
+    "tools/control/control_api.c"
+    "tools/control/control_api.h"
+)
+source_group("Tools\\Control" FILES ${CONTROL_FILES})
+
+# Security category
+set(SECURITY_FILES
+    "tools/security/security.c"
+    "tools/security/security.h"
+    "tools/security/security_api.c"
+    "tools/security/security_api.h"
+    "tools/security/security_serializer.c"
+    "tools/security/security_serializer.h"
+)
+source_group("Tools\\Security" FILES ${SECURITY_FILES})
+
+# Performance category
+set(PERFORMANCE_FILES
+    "tools/performance/performance.c"
+    "tools/performance/performance.h"
+    "tools/performance/performance_api.c"
+    "tools/performance/performance_api.h"
+    "tools/performance/performance_serializer.c"
+    "tools/performance/performance_serializer.h"
+)
+source_group("Tools\\Performance" FILES ${PERFORMANCE_FILES})
+
+# APC category
+set(APC_FILES
+    "tools/apc/apc.c"
+    "tools/apc/apc.h"
+    "tools/apc/apc_api.c"
+    "tools/apc/apc_api.h"
+    "tools/apc/apc_serializer.c"
+    "tools/apc/apc_serializer.h"
+)
+source_group("Tools\\APC" FILES ${APC_FILES})
+
+set(COMMON_HEADERS
+    "tools/common/common.h"
+    "tools/common/common_serializer.h"
+)
+source_group("Tools\\Common\\Header Files" FILES ${COMMON_HEADERS})
+
+set(COMMON_SOURCES
+    "tools/common/common.c"
+    "tools/common/common_serializer.c"
+)
+source_group("Tools\\Common\\Source Files" FILES ${COMMON_SOURCES})
 
 set(SOURCES
     "main.c"
     "mcp_server.c"
     "tool_handlers.c"
-    "mcp_process_api.c"
-    "json_serializer.c"
     "delayload_helper.c"
 )
 source_group("Source Files" FILES ${SOURCES})
@@ -119,10 +201,21 @@ source_group("Schemas" FILES ${SCHEMAS})
 
 set(ALL_FILES
     ${HEADERS}
-    ${TOOL_HEADERS}
-    ${TOOL_SOURCES}
-    ${API_HEADERS}
-    ${SERIALIZER_HEADERS}
+    ${PROCESS_FILES}
+    ${THREAD_FILES}
+    ${MODULE_FILES}
+    ${MEMORY_FILES}
+    ${HANDLE_FILES}
+    ${NETWORK_FILES}
+    ${JOB_FILES}
+    ${SERVICE_FILES}
+    ${WINDOW_FILES}
+    ${CONTROL_FILES}
+    ${SECURITY_FILES}
+    ${PERFORMANCE_FILES}
+    ${APC_FILES}
+    ${COMMON_HEADERS}
+    ${COMMON_SOURCES}
     ${SOURCES}
     ${SCHEMAS}
 )
