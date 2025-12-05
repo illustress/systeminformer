@@ -23,6 +23,41 @@
     "serviceType": {
       "type": "integer",
       "description": "Service type (SERVICE_WIN32_OWN_PROCESS, SERVICE_WIN32_SHARE_PROCESS, etc.)"
+    },
+    "description": {
+      "type": ["string", "null"],
+      "description": "Service description (null if not requested or unavailable)"
+    },
+    "binaryPathName": {
+      "type": ["string", "null"],
+      "description": "Binary path name (null if not requested or unavailable)"
+    },
+    "startType": {
+      "type": ["integer", "null"],
+      "description": "Start type (SERVICE_BOOT_START, SERVICE_SYSTEM_START, etc., null if not requested)"
+    },
+    "errorControl": {
+      "type": ["integer", "null"],
+      "description": "Error control (SERVICE_ERROR_IGNORE, etc., null if not requested)"
+    },
+    "dependencies": {
+      "type": ["array", "null"],
+      "description": "Array of dependency service names (null if not requested or unavailable)",
+      "items": {
+        "type": "string"
+      }
+    },
+    "serviceAccount": {
+      "type": ["string", "null"],
+      "description": "Service account name (null if not requested or unavailable)"
+    },
+    "delayedAutoStart": {
+      "type": ["boolean", "null"],
+      "description": "True if delayed auto-start is enabled (null if not requested or unavailable)"
+    },
+    "triggerInfo": {
+      "type": ["string", "null"],
+      "description": "Service trigger information as string (null if not requested or unavailable)"
     }
   },
   "required": ["serviceName", "processId", "state", "serviceType"]

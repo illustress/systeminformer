@@ -23,9 +23,18 @@ The MCP server provides comprehensive system inspection capabilities:
 - **Network connection enumeration**: List active TCP/UDP connections per process or system-wide
 - **Job object inspection**: Query job object details, limits, and member processes
 - **Memory reading**: Read process memory with hex/ASCII dumps (up to 64KB)
-- **Service mapping**: Map Windows services to their hosting processes
+- **Service mapping**: Map Windows services to their hosting processes (with optional detailed configuration)
 - **Module search**: Find processes with specific loaded modules (by name or hash)
 - **Window enumeration**: Get window information for GUI processes
+- **Module exports/imports**: Dump PE export tables and import directories from loaded modules
+- **Stack trace capture**: Capture stack traces for threads (requires SeDebugPrivilege, KPH recommended)
+- **Process event monitoring**: Subscribe to process start/exit notifications via polling
+- **Security token inspection**: Query process security tokens (integrity level, privileges, groups, AppContainer)
+- **Performance counters**: Expose per-process performance metrics (IOPS, faults/sec, context switches/sec, CPU deltas)
+- **Thread wait analysis**: Query thread wait reasons, wait channels, and blocked kernel objects
+- **Module signature search**: Find processes with modules matching PE hash or company name (with hash caching)
+- **Memory usage breakdown**: Provide working set analysis (private vs shareable, top allocations)
+- **APC queue inspection**: Inspect pending APCs for threads (requires KPH extension - Phase 2)
 
 ### Process Control Tools (Admin Required)
 
@@ -182,6 +191,74 @@ The Content-Length header specifies the exact number of bytes in the JSON body. 
 - `GetWindowLongPtr()` - Get window styles
 - `EnumChildWindows()` - Enumerate child windows
 
+### Module Export/Import Operations
+
+- `PhLoadMappedImageEx()` - Load PE image from file path
+- `PhLoadRemoteMappedImage()` - Load PE image from remote process memory
+- `PhGetProcessMappedFileName()` - Get mapped file name for a base address
+- `PhGetMappedImageExports()` - Parse export directory from mapped image
+- `PhGetMappedImageImports()` - Parse import directory from mapped image
+- `PhReadVirtualMemory()` - Read PE headers from remote process memory
+
+### Stack Trace Operations
+
+- `KphCaptureStackBackTraceThread()` - Capture stack trace via KPH (preferred, avoids thread suspension)
+- `RtlWalkFrameChain()` - User-mode stack walking (32-bit)
+- `StackWalk64()` - User-mode stack walking (64-bit)
+- `NtSuspendThread()` / `NtResumeThread()` - Thread suspension/resumption for consistent stack capture
+- `PhPrivilegeCheck()` - Check for SeDebugPrivilege
+- `PhGetSymbolFromAddress()` - Resolve symbol names from addresses
+
+### Process Event Monitoring
+
+- `McpListProcesses()` - Enumerate current process snapshot
+- `McpGetProcessDetails()` - Get detailed process information
+- Polling-based mechanism with cached state for process start/exit detection
+
+### Token Operations
+
+- `PhOpenProcessToken()` - Open process token handle
+- `PhGetTokenUser()` - Get token user SID
+- `PhGetTokenOwner()` - Get token owner SID
+- `PhGetTokenPrimaryGroup()` - Get primary group SID
+- `PhGetTokenGroups()` - Get token groups (opt-in)
+- `PhGetTokenPrivileges()` - Get token privileges (opt-in)
+- `PhGetTokenIntegrityLevelEx()` - Get integrity level
+- `PhGetTokenElevationType()` / `PhGetTokenElevation()` - Get elevation status
+- `PhGetTokenAppContainerSid()` / `PhGetTokenCapabilities()` - Get AppContainer info (Windows 8+, opt-in)
+
+### Performance Counter Operations
+
+- `PhReferenceProcessItem()` - Reference PH_PROCESS_ITEM for delta access
+- Accesses `PH_PROCESS_ITEM` delta fields: `IoReadDelta`, `IoWriteDelta`, `PageFaultsDelta`, `ContextSwitchesDelta`, `CpuKernelDelta`, `CpuUserDelta`
+- Requires `PH_PROCESS_PROVIDER` to be initialized and running
+
+### Thread Wait Operations
+
+- `PhEnumProcesses()` - Enumerate processes to get `SYSTEM_THREAD_INFORMATION`
+- `PhGetThreadLastSystemCall()` - Infer wait channel from last system call
+- Accesses `ThreadState` and `WaitReason` from `SYSTEM_THREAD_INFORMATION`
+- KPH can provide additional wait object resolution (if available)
+
+### Module Signature Search
+
+- `PhGetFileHash()` - Calculate SHA256 hash of module file
+- `PhGetFileStandardInformation()` / `PhGetFileBasicInformation()` - Check file modification time for cache invalidation
+- Hash caching with LRU eviction (1000 entries) to minimize disk I/O
+- Filters by company name and module name before hashing
+
+### Memory Usage Operations
+
+- `PhGetProcessWsCounters()` - Get working set counters (private/shareable pages)
+- `PhGetProcessAppMemoryInformation()` - Get commit usage information
+- `PhEnumProcessMemoryRegions()` - Enumerate memory regions with size filtering
+- Explicit limits: `topRegionCount` max 50, `minRegionSize` 64KB minimum
+
+### APC Queue Operations
+
+- `KphCommsIsConnected()` - Check if KPH is available
+- Requires KPH extension (`KphMsgQueryThreadApcQueue`) - currently returns `STATUS_NOT_IMPLEMENTED` (Phase 1)
+
 ### Minidump Operations
 
 - `PhWriteMiniDumpProcess()` - Generate process minidump
@@ -201,6 +278,15 @@ The Content-Length header specifies the exact number of bytes in the JSON body. 
 - `MCP_SERVICE_INFO`, `MCP_SERVICE_LIST` - Service information structures
 - `MCP_WINDOW_INFO`, `MCP_WINDOW_TREE` - Window information structures
 - `MCP_MODULE_SEARCH_RESULT`, `MCP_MODULE_SEARCH_MATCH` - Module search structures
+- `MCP_MODULE_EXPORT_LIST`, `MCP_MODULE_EXPORT_INFO` - Module export structures
+- `MCP_MODULE_IMPORT_LIST`, `MCP_MODULE_IMPORT_INFO` - Module import structures
+- `MCP_STACK_TRACE_LIST`, `MCP_STACK_FRAME_INFO` - Stack trace structures
+- `MCP_PROCESS_EVENT_LIST`, `MCP_PROCESS_EVENT_INFO` - Process event structures
+- `MCP_TOKEN_INFO`, `MCP_TOKEN_GROUP_INFO`, `MCP_TOKEN_PRIVILEGE_INFO`, `MCP_TOKEN_CAPABILITY_INFO` - Token information structures
+- `MCP_PERFORMANCE_COUNTERS` - Performance counter structures
+- `MCP_THREAD_WAIT_LIST`, `MCP_THREAD_WAIT_INFO` - Thread wait information structures
+- `MCP_MEMORY_USAGE_INFO`, `MCP_MEMORY_REGION_INFO` - Memory usage structures
+- `MCP_APC_LIST`, `MCP_APC_INFO` - APC queue structures
 
 ## Schema Validation
 
@@ -219,6 +305,15 @@ JSON schemas are located in `tools/McpServer/schemas/`:
 - `service_info.json` - Service information schema (includes service name, display name, status, type)
 - `window_info.json` - Window information schema (includes title, class, styles, parent/child relationships)
 - `module_search_result.json` - Module search result schema (includes process info and module details)
+- `module_export_list.json` - Module export list schema (includes export name, ordinal, address)
+- `module_import_list.json` - Module import list schema (includes imported DLLs and functions)
+- `stack_trace_list.json` - Stack trace list schema (includes frame addresses, symbols, offsets)
+- `process_event_list.json` - Process event list schema (includes event type, process info, timestamps)
+- `token_info.json` - Token information schema (includes integrity level, privileges, groups, AppContainer)
+- `performance_counters.json` - Performance counters schema (includes I/O, memory, CPU deltas)
+- `thread_wait_info.json` - Thread wait information schema (includes wait reason, channel, blocked object)
+- `memory_usage_info.json` - Memory usage schema (includes working set breakdown, top regions)
+- `apc_info.json` - APC information schema (includes APC type, routine addresses, pending status)
 
 Schemas follow JSON Schema Draft 7 and can be validated using standard tools. Schemas are automatically copied to the output directory during build.
 
@@ -450,6 +545,167 @@ Schemas follow JSON Schema Draft 7 and can be validated using standard tools. Sc
 }
 ```
 
+### Query Module Exports
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "query_module_exports",
+  "params": {
+    "processId": 1234,
+    "baseAddress": "0x7FF123456789",
+    "modulePath": "C:\\Windows\\System32\\kernel32.dll"
+  },
+  "id": 18
+}
+```
+
+### Query Module Imports
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "query_module_imports",
+  "params": {
+    "processId": 1234,
+    "baseAddress": "0x7FF123456789"
+  },
+  "id": 19
+}
+```
+
+### Capture Thread Stack
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "capture_thread_stack",
+  "params": {
+    "processId": 1234,
+    "threadId": 5678
+  },
+  "id": 20
+}
+```
+
+### Monitor Process Events
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "monitor_process_events",
+  "params": {
+    "duration": 5000,
+    "processNameFilter": "notepad.exe",
+    "sessionFilter": 1,
+    "eventTypes": ["start", "exit"]
+  },
+  "id": 21
+}
+```
+
+### Dump Token Info
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "dump_token_info",
+  "params": {
+    "processId": 1234,
+    "includeGroups": false,
+    "includePrivileges": false,
+    "includeAppContainer": false
+  },
+  "id": 22
+}
+```
+
+### List Performance Counters
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "list_performance_counters",
+  "params": {
+    "processId": 1234
+  },
+  "id": 23
+}
+```
+
+### Query Thread Waits
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "query_thread_waits",
+  "params": {
+    "processId": 1234,
+    "threadId": 5678
+  },
+  "id": 24
+}
+```
+
+### List Process Modules by Signature
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "list_process_modules_by_signature",
+  "params": {
+    "moduleHash": "a1b2c3d4e5f6...",
+    "companyName": "Microsoft Corporation",
+    "moduleName": "kernel32.dll"
+  },
+  "id": 25
+}
+```
+
+### Query Memory Usage
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "query_memory_usage",
+  "params": {
+    "processId": 1234,
+    "includeTopRegions": true,
+    "topRegionCount": 10,
+    "minRegionSize": 65536
+  },
+  "id": 26
+}
+```
+
+### Enumerate APC Queue
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "enumerate_apc_queue",
+  "params": {
+    "processId": 1234,
+    "threadId": 5678
+  },
+  "id": 27
+}
+```
+
+### List Services by Process (with Config)
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "list_services_by_process",
+  "params": {
+    "processId": 1234,
+    "includeConfig": true
+  },
+  "id": 28
+}
+```
+
 ### Response Format
 
 ```json
@@ -576,6 +832,82 @@ Most operations require:
 - No special privileges required
 - Uses standard Windows window enumeration APIs
 - Only returns windows for the specified process
+
+### Module Export/Import Queries
+
+- Requires `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ` access
+- Module path resolution: attempts lookup via `McpListModules`, falls back to `PhGetProcessMappedFileName`
+- Remote-memory PE parsing: used when file path unavailable (in-memory modules)
+- Returns `STATUS_INVALID_IMAGE_FORMAT` if PE headers are invalid
+
+### Stack Trace Capture
+
+- Requires `SeDebugPrivilege` (returns `STATUS_PRIVILEGE_NOT_HELD` if not held)
+- Requires `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_SUSPEND_RESUME` access
+- KPH recommended: avoids thread suspension, provides kernel-mode traces
+- Without KPH: manually suspends/resumes threads, may miss kernel frames
+- Bitness matching: 32-bit server cannot walk 64-bit stacks (returns error)
+- Returns explicit error if KPH unavailable and thread suspension fails
+
+### Process Event Monitoring
+
+- No special privileges required
+- Polling-based: compares snapshots over specified duration
+- Cached state: maintains previous process list for diff calculation
+- Filters: process name, session ID, event types (start/exit)
+- Performance: polling interval depends on snapshot cost
+
+### Token Information Queries
+
+- Requires `PROCESS_QUERY_INFORMATION` access
+- Groups/privileges/AppContainer: opt-in flags (default `false`) to avoid large buffer allocations
+- AppContainer APIs: Windows 8+ only, gracefully handles older OS versions
+- Returns `STATUS_ACCESS_DENIED` if token cannot be opened
+
+### Performance Counters
+
+- Requires `PH_PROCESS_PROVIDER` to be initialized and running
+- Returns `STATUS_INVALID_PARAMETER` if provider not initialized
+- Deltas available after two update cycles (provider collects snapshots periodically)
+- Update interval: typically 1 second (configurable via `MCP_PROVIDER_INTERVAL_MS`)
+
+### Thread Wait Queries
+
+- Requires `SeDebugPrivilege` (returns `STATUS_ACCESS_DENIED` if not held)
+- Requires `PROCESS_QUERY_INFORMATION` on every PID (via `PhEnumProcesses`)
+- Fallback approach: always returns state/reason, attempts channel resolution only if KPH available
+- Wait channel/blocked object: may be `null` if not resolvable without KPH
+
+### Module Signature Search
+
+- No special privileges required
+- Hash calculation: cached per file path (LRU, 1000 entries)
+- Cache invalidation: checks file size and modification time
+- Performance: filters by name/company before hashing to minimize disk I/O
+- File access errors during hashing: handled gracefully (skips module)
+
+### Memory Usage Queries
+
+- Requires `PROCESS_QUERY_INFORMATION` access
+- Top regions enumeration: explicit limits prevent performance issues
+  - `topRegionCount`: maximum 50 regions
+  - `minRegionSize`: minimum 64KB (filters small regions)
+- Returns `STATUS_ACCESS_DENIED` if process cannot be opened
+
+### APC Queue Enumeration
+
+- Requires KPH (KSystemInformer) driver extension
+- Currently returns `STATUS_NOT_IMPLEMENTED` (Phase 1)
+- Phase 2: requires `KphMsgQueryThreadApcQueue` message to be added to KPH driver
+- Returns explicit error message indicating KPH extension requirement
+
+### Service Configuration (Extended)
+
+- `list_services_by_process` with `includeConfig: true`:
+  - Requires `SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS` access
+  - May require elevated privileges for some service information
+  - New fields are optional in JSON schema for backward compatibility
+  - Returns `STATUS_ACCESS_DENIED` if service config cannot be queried
 
 ## Network Connection States
 

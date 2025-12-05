@@ -1,0 +1,76 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "title": "Memory Usage Information",
+  "description": "Working set breakdown and memory usage for a process",
+  "properties": {
+    "workingSetSize": {
+      "type": "integer",
+      "description": "Current working set size in bytes"
+    },
+    "peakWorkingSetSize": {
+      "type": "integer",
+      "description": "Peak working set size in bytes"
+    },
+    "privatePages": {
+      "type": "integer",
+      "description": "Number of private pages"
+    },
+    "shareablePages": {
+      "type": "integer",
+      "description": "Number of shareable pages"
+    },
+    "sharedPages": {
+      "type": "integer",
+      "description": "Number of shared pages"
+    },
+    "privatePagesSize": {
+      "type": "integer",
+      "description": "Size of private pages in bytes"
+    },
+    "shareablePagesSize": {
+      "type": "integer",
+      "description": "Size of shareable pages in bytes"
+    },
+    "sharedPagesSize": {
+      "type": "integer",
+      "description": "Size of shared pages in bytes"
+    },
+    "privateCommitUsage": {
+      "type": "integer",
+      "description": "Private commit usage in bytes"
+    },
+    "sharedCommitUsage": {
+      "type": "integer",
+      "description": "Shared commit usage in bytes"
+    },
+    "topRegions": {
+      "type": ["array", "null"],
+      "description": "Top N memory regions by size (null if not requested, max 50)",
+      "items": {
+        "type": "object",
+        "properties": {
+          "baseAddress": {
+            "type": "string",
+            "description": "Base address as hex string"
+          },
+          "size": {
+            "type": "integer",
+            "description": "Region size in bytes"
+          },
+          "type": {
+            "type": "integer",
+            "description": "Memory type (MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE)"
+          },
+          "protection": {
+            "type": "integer",
+            "description": "Memory protection flags"
+          }
+        },
+        "required": ["baseAddress", "size", "type", "protection"]
+      }
+    }
+  },
+  "required": ["workingSetSize", "peakWorkingSetSize", "privatePages", "shareablePages", "sharedPages", "privatePagesSize", "shareablePagesSize", "sharedPagesSize"]
+}
+

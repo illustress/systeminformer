@@ -40,6 +40,10 @@ set(SCHEMAS
     "schemas/stack_trace_info.json"
     "schemas/process_event_info.json"
     "schemas/token_info.json"
+    "schemas/performance_counters.json"
+    "schemas/thread_wait_info.json"
+    "schemas/memory_usage_info.json"
+    "schemas/apc_info.json"
 )
 source_group("Schemas" FILES ${SCHEMAS})
 

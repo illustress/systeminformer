@@ -90,5 +90,21 @@ PVOID McpSerializeTokenInfo(
     _In_ PMCP_TOKEN_INFO TokenInfo
     );
 
+PVOID McpSerializePerformanceCounters(
+    _In_ PMCP_PERFORMANCE_COUNTERS Counters
+    );
+
+PVOID McpSerializeThreadWaitList(
+    _In_ PMCP_THREAD_WAIT_LIST WaitList
+    );
+
+PVOID McpSerializeMemoryUsageInfo(
+    _In_ PMCP_MEMORY_USAGE_INFO MemoryUsage
+    );
+
+PVOID McpSerializeApcList(
+    _In_ PMCP_APC_LIST ApcList
+    );
+
 #endif
 

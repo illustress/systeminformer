@@ -2102,6 +2102,7 @@ NTSTATUS McpQueryProcessMemory(
 // Services by process wrapper
 NTSTATUS McpListServicesByProcess(
     _In_ HANDLE ProcessId,
+    _In_ BOOLEAN IncludeConfig, // default false for backward compatibility
     _Out_ PMCP_SERVICE_LIST ServiceList
     )
 {
@@ -2148,6 +2149,7 @@ NTSTATUS McpListServicesByProcess(
         if (UlongToHandle(services[i].ServiceStatusProcess.dwProcessId) == ProcessId)
         {
             PMCP_SERVICE_INFO serviceInfo = &serviceInfos[filteredCount];
+            HANDLE serviceHandle = NULL;
 
             memset(serviceInfo, 0, sizeof(MCP_SERVICE_INFO));
 
@@ -2159,6 +2161,113 @@ NTSTATUS McpListServicesByProcess(
             serviceInfo->ProcessId = ProcessId;
             serviceInfo->State = services[i].ServiceStatusProcess.dwCurrentState;
             serviceInfo->ServiceType = services[i].ServiceStatusProcess.dwServiceType;
+
+            // Step 4: If includeConfig is true, query additional config.
+            if (IncludeConfig)
+            {
+            // Open service handle for config queries.
+            {
+                SC_HANDLE serviceHandleValue = NULL;
+                status = PhOpenService(
+                    &serviceHandleValue,
+                    SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS,
+                    services[i].lpServiceName
+                    );
+                serviceHandle = serviceHandleValue;
+            }
+
+                if (NT_SUCCESS(status))
+                {
+                    LPQUERY_SERVICE_CONFIG serviceConfig = NULL;
+
+                    // Query basic service config.
+                    status = PhGetServiceConfig(serviceHandle, &serviceConfig);
+                    if (NT_SUCCESS(status) && serviceConfig)
+                    {
+                        if (serviceConfig->lpBinaryPathName)
+                            serviceInfo->BinaryPathName = PhCreateString(serviceConfig->lpBinaryPathName);
+                        serviceInfo->StartType = serviceConfig->dwStartType;
+                        serviceInfo->HasStartType = TRUE;
+                        serviceInfo->ErrorControl = serviceConfig->dwErrorControl;
+                        serviceInfo->HasErrorControl = TRUE;
+                        if (serviceConfig->lpServiceStartName && serviceConfig->lpServiceStartName[0] != L'\0')
+                            serviceInfo->ServiceAccount = PhCreateString(serviceConfig->lpServiceStartName);
+
+                        // Query dependencies.
+                        if (serviceConfig->lpDependencies && serviceConfig->lpDependencies[0] != L'\0')
+                        {
+                            PWSTR depPtr = serviceConfig->lpDependencies;
+                            ULONG depCount = 0;
+                            PPH_STRING* dependencies = NULL;
+                            ULONG depCapacity = 8;
+
+                            // Count dependencies.
+                            while (*depPtr != L'\0')
+                            {
+                                SIZE_T depLen = wcslen(depPtr);
+                                if (depLen > 0)
+                                    depCount++;
+                                depPtr += depLen + 1;
+                            }
+
+                            if (depCount > 0)
+                            {
+                                dependencies = PhAllocate(depCount * sizeof(PPH_STRING));
+                                if (dependencies)
+                                {
+                                    depPtr = serviceConfig->lpDependencies;
+                                    ULONG depIdx = 0;
+                                    while (*depPtr != L'\0' && depIdx < depCount)
+                                    {
+                                        SIZE_T depLen = wcslen(depPtr);
+                                        if (depLen > 0)
+                                        {
+                                            dependencies[depIdx] = PhCreateString(depPtr);
+                                            depIdx++;
+                                        }
+                                        depPtr += depLen + 1;
+                                    }
+                                    serviceInfo->Dependencies = dependencies;
+                                    serviceInfo->DependencyCount = depIdx;
+                                }
+                            }
+
+                            PhFree(serviceConfig);
+                        }
+                        else
+                        {
+                            PhFree(serviceConfig);
+                        }
+                    }
+
+                    // Query service config2 for description and delayed auto-start.
+                    {
+                        PPH_STRING description = NULL;
+                        BOOLEAN delayedAutoStart = FALSE;
+
+                        // Get description using helper function.
+                        description = PhGetServiceDescription(serviceHandle);
+                        if (description)
+                        {
+                            serviceInfo->Description = description;
+                        }
+
+                        // Get delayed auto-start using helper function.
+                        if (PhGetServiceDelayedAutoStart(serviceHandle, &delayedAutoStart))
+                        {
+                            serviceInfo->DelayedAutoStart = delayedAutoStart;
+                            serviceInfo->HasDelayedAutoStart = TRUE;
+                        }
+
+                        // Query trigger info if available (Windows 7+).
+                        // Note: Trigger info is complex, so we'll skip it for now.
+                        // Could be added later if needed.
+                    }
+
+                    NtClose(serviceHandle);
+                }
+                // If service handle open fails, continue without config (graceful degradation).
+            }
 
             filteredCount++;
         }
@@ -2636,10 +2745,30 @@ VOID McpFreeServiceList(
 
     for (i = 0; i < ServiceList->Count; i++)
     {
-        if (ServiceList->Services[i].ServiceName)
-            PhDereferenceObject(ServiceList->Services[i].ServiceName);
-        if (ServiceList->Services[i].DisplayName)
-            PhDereferenceObject(ServiceList->Services[i].DisplayName);
+        PMCP_SERVICE_INFO serviceInfo = &ServiceList->Services[i];
+
+        if (serviceInfo->ServiceName)
+            PhDereferenceObject(serviceInfo->ServiceName);
+        if (serviceInfo->DisplayName)
+            PhDereferenceObject(serviceInfo->DisplayName);
+        if (serviceInfo->Description)
+            PhDereferenceObject(serviceInfo->Description);
+        if (serviceInfo->BinaryPathName)
+            PhDereferenceObject(serviceInfo->BinaryPathName);
+        if (serviceInfo->ServiceAccount)
+            PhDereferenceObject(serviceInfo->ServiceAccount);
+        if (serviceInfo->TriggerInfo)
+            PhDereferenceObject(serviceInfo->TriggerInfo);
+        if (serviceInfo->Dependencies)
+        {
+            ULONG j;
+            for (j = 0; j < serviceInfo->DependencyCount; j++)
+            {
+                if (serviceInfo->Dependencies[j])
+                    PhDereferenceObject(serviceInfo->Dependencies[j]);
+            }
+            PhFree(serviceInfo->Dependencies);
+        }
     }
 
     PhFree(ServiceList->Services);
@@ -4451,5 +4580,1138 @@ VOID McpFreeTokenInfo(
     }
 
     memset(TokenInfo, 0, sizeof(MCP_TOKEN_INFO));
+}
+
+// Performance counters wrapper
+NTSTATUS McpListPerformanceCounters(
+    _In_ HANDLE ProcessId,
+    _Out_ PMCP_PERFORMANCE_COUNTERS Counters
+    )
+{
+    NTSTATUS status;
+    PPH_PROCESS_ITEM processItem = NULL;
+
+    memset(Counters, 0, sizeof(MCP_PERFORMANCE_COUNTERS));
+
+    // Step 1: Verify process provider is running.
+    // Check if provider thread is started (indicates provider initialization completed).
+    extern BOOLEAN McpProviderThreadStarted;
+    if (!McpProviderThreadStarted)
+    {
+        return STATUS_INVALID_PARAMETER; // Provider not initialized
+    }
+
+    // Step 2: Reference PH_PROCESS_ITEM for the process.
+    processItem = PhReferenceProcessItem(ProcessId);
+    if (!processItem)
+    {
+        return STATUS_NOT_FOUND;
+    }
+
+    // Step 3: Check if deltas are available.
+    // Deltas require at least two provider update cycles.
+    // TimeSequenceNumber starts at 0 and increments with each update.
+    if (processItem->TimeSequenceNumber < 1)
+    {
+        // First snapshot - deltas not available yet.
+        Counters->ProviderInitialized = FALSE;
+        Counters->UpdateIntervalMs = 1000; // MCP_PROVIDER_INTERVAL_MS from main.c
+        PhDereferenceObject(processItem);
+        return STATUS_SUCCESS;
+    }
+
+    // Step 4: Extract deltas from PH_PROCESS_ITEM.
+    Counters->ReadOpsDelta = processItem->IoReadCountDelta.Delta;
+    Counters->WriteOpsDelta = processItem->IoWriteCountDelta.Delta;
+    Counters->OtherOpsDelta = processItem->IoOtherCountDelta.Delta;
+    Counters->ReadBytesDelta = processItem->IoReadDelta.Delta;
+    Counters->WriteBytesDelta = processItem->IoWriteDelta.Delta;
+    Counters->OtherBytesDelta = processItem->IoOtherDelta.Delta;
+    Counters->PageFaultsDelta = processItem->PageFaultsDelta.Delta;
+    Counters->HardFaultsDelta = processItem->HardFaultsDelta.Delta;
+    Counters->PrivateBytesDelta = processItem->PrivateBytesDelta.Delta;
+    Counters->CpuKernelDelta = processItem->CpuKernelDelta.Delta;
+    Counters->CpuUserDelta = processItem->CpuUserDelta.Delta;
+    Counters->ContextSwitchesDelta = processItem->ContextSwitchesDelta.Delta;
+
+    // Step 5: Get provider update interval (default 1000ms).
+    Counters->UpdateIntervalMs = 1000; // MCP_PROVIDER_INTERVAL_MS from main.c
+
+    // Step 6: Extract network counters if Windows 11+.
+    if (WindowsVersion >= WINDOWS_11_24H2)
+    {
+        Counters->BytesSent = processItem->NetworkCounters.BytesOut;
+        Counters->BytesReceived = processItem->NetworkCounters.BytesIn;
+        Counters->NetworkCountersAvailable = TRUE;
+    }
+    else
+    {
+        Counters->BytesSent = 0;
+        Counters->BytesReceived = 0;
+        Counters->NetworkCountersAvailable = FALSE;
+    }
+
+    // Step 7: Extract disk counters (always available from PH_PROCESS_ITEM).
+    Counters->DiskReadBytes = processItem->DiskCounters.BytesRead;
+    Counters->DiskWriteBytes = processItem->DiskCounters.BytesWritten;
+    Counters->DiskCountersAvailable = TRUE;
+
+    // Step 8: Mark as initialized.
+    Counters->ProviderInitialized = TRUE;
+
+    // Step 9: Dereference process item.
+    PhDereferenceObject(processItem);
+
+    return STATUS_SUCCESS;
+}
+
+// Thread wait information wrapper
+NTSTATUS McpQueryThreadWaits(
+    _In_ HANDLE ProcessId,
+    _In_opt_ HANDLE ThreadId,
+    _Out_ PMCP_THREAD_WAIT_LIST WaitList
+    )
+{
+    NTSTATUS status;
+    HANDLE tokenHandle = NULL;
+    BOOLEAN hasSeDebugPrivilege = FALSE;
+    PVOID processes = NULL;
+    PSYSTEM_PROCESS_INFORMATION processInfo = NULL;
+    PSYSTEM_THREAD_INFORMATION threads = NULL;
+    PMCP_THREAD_WAIT_INFO waits = NULL;
+    ULONG waitCount = 0;
+    ULONG waitCapacity = 0;
+    ULONG i;
+
+    memset(WaitList, 0, sizeof(MCP_THREAD_WAIT_LIST));
+
+    // Step 1: Check for SeDebugPrivilege.
+    status = PhOpenProcessToken(
+        NtCurrentProcess(),
+        TOKEN_QUERY,
+        &tokenHandle
+        );
+    if (NT_SUCCESS(status))
+    {
+        hasSeDebugPrivilege = PhPrivilegeCheck(tokenHandle, SE_DEBUG_PRIVILEGE);
+        NtClose(tokenHandle);
+    }
+
+    // Step 2: If privilege not available, return error.
+    if (!hasSeDebugPrivilege)
+    {
+        return STATUS_ACCESS_DENIED;
+    }
+
+    // Step 3: Get process snapshot using PhEnumProcesses.
+    status = PhEnumProcesses(&processes);
+    if (!NT_SUCCESS(status))
+    {
+        return status;
+    }
+
+    // Step 4: Find the target process.
+    processInfo = PhFindProcessInformation(processes, ProcessId);
+    if (!processInfo)
+    {
+        PhFree(processes);
+        return STATUS_NOT_FOUND;
+    }
+
+    // Step 5: Allocate wait info array.
+    threads = processInfo->Threads;
+    if (ThreadId)
+    {
+        // Single thread - find it.
+        waitCapacity = 1;
+        waits = PhAllocate(sizeof(MCP_THREAD_WAIT_INFO));
+        if (!waits)
+        {
+            PhFree(processes);
+            return STATUS_NO_MEMORY;
+        }
+        memset(waits, 0, sizeof(MCP_THREAD_WAIT_INFO));
+
+        for (i = 0; i < processInfo->NumberOfThreads; i++)
+        {
+            if (threads[i].ClientId.UniqueThread == ThreadId)
+            {
+                waits[0].ThreadId = ThreadId;
+                waits[0].ProcessId = ProcessId;
+                waits[0].ThreadState = threads[i].ThreadState;
+                waits[0].WaitReason = threads[i].WaitReason;
+                waits[0].WaitTime = threads[i].WaitTime;
+                waitCount = 1;
+                break;
+            }
+        }
+
+        if (waitCount == 0)
+        {
+            PhFree(waits);
+            PhFree(processes);
+            return STATUS_NOT_FOUND;
+        }
+    }
+    else
+    {
+        // All threads.
+        waitCapacity = processInfo->NumberOfThreads;
+        waits = PhAllocate(waitCapacity * sizeof(MCP_THREAD_WAIT_INFO));
+        if (!waits)
+        {
+            PhFree(processes);
+            return STATUS_NO_MEMORY;
+        }
+        memset(waits, 0, waitCapacity * sizeof(MCP_THREAD_WAIT_INFO));
+
+        for (i = 0; i < processInfo->NumberOfThreads; i++)
+        {
+            waits[i].ThreadId = threads[i].ClientId.UniqueThread;
+            waits[i].ProcessId = ProcessId;
+            waits[i].ThreadState = threads[i].ThreadState;
+            waits[i].WaitReason = threads[i].WaitReason;
+            waits[i].WaitTime = threads[i].WaitTime;
+            waitCount++;
+        }
+    }
+
+    // Step 6: Attempt wait channel resolution if KPH is available.
+    if (KphCommsIsConnected())
+    {
+        // KPH available - could query wait block information if KPH message exists.
+        // For now, leave wait channel fields as NULL (Phase 1 fallback).
+        // Phase 2: Add KPH message to query wait channel.
+    }
+    else
+    {
+        // Step 7: Fallback - try to infer wait object using PhGetThreadLastSystemCall.
+        // This is best-effort and may not always work.
+        for (i = 0; i < waitCount; i++)
+        {
+            if (waits[i].ThreadState == Waiting)
+            {
+                HANDLE threadHandle = NULL;
+                THREAD_LAST_SYSCALL_INFORMATION lastSyscall;
+
+                status = PhOpenThread(
+                    &threadHandle,
+                    THREAD_QUERY_INFORMATION,
+                    waits[i].ThreadId
+                    );
+                if (NT_SUCCESS(status))
+                {
+                    if (NT_SUCCESS(PhGetThreadLastSystemCall(threadHandle, &lastSyscall)))
+                    {
+                        // Could infer object type from system call number.
+                        // For now, leave as NULL (best-effort).
+                    }
+                    NtClose(threadHandle);
+                }
+            }
+        }
+    }
+
+    PhFree(processes);
+
+    WaitList->Waits = waits;
+    WaitList->Count = waitCount;
+
+    return STATUS_SUCCESS;
+}
+
+// Hash cache entry structure
+typedef struct _MCP_MODULE_HASH_CACHE_ENTRY
+{
+    PPH_STRING FilePath;
+    LARGE_INTEGER FileSize;
+    LARGE_INTEGER LastWriteTime;
+    PPH_STRING HashString;
+} MCP_MODULE_HASH_CACHE_ENTRY, *PMCP_MODULE_HASH_CACHE_ENTRY;
+
+static MCP_MODULE_HASH_CACHE_ENTRY* McpModuleHashCache = NULL;
+static ULONG McpModuleHashCacheCount = 0;
+static ULONG McpModuleHashCacheCapacity = 0;
+static PH_FAST_LOCK McpModuleHashCacheLock = PH_FAST_LOCK_INIT;
+
+// Module search by signature wrapper
+NTSTATUS McpListProcessModulesBySignature(
+    _In_opt_ PPH_STRING ModuleHash,
+    _In_opt_ PPH_STRING CompanyName,
+    _In_opt_ PPH_STRING ModuleName,
+    _In_opt_ HANDLE ProcessIdFilter,
+    _Out_ PMCP_MODULE_SEARCH_RESULT SearchResult
+    )
+{
+    NTSTATUS status;
+    PPH_PROCESS_ITEM* processItems = NULL;
+    ULONG numberOfProcessItems = 0;
+    PMCP_MODULE_SEARCH_MATCH matches = NULL;
+    ULONG matchCount = 0;
+    ULONG matchCapacity = 0;
+    ULONG i, j;
+
+    memset(SearchResult, 0, sizeof(MCP_MODULE_SEARCH_RESULT));
+
+    // At least one filter must be provided.
+    if (!ModuleHash && !CompanyName && !ModuleName)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    // Step 1: If only moduleName and/or companyName provided (no hash), reuse existing search.
+    if (!ModuleHash)
+    {
+        if (!ModuleName)
+        {
+            // Company name only - enumerate all modules and filter by company name.
+            // Enumerate processes (all or filtered).
+            if (ProcessIdFilter)
+            {
+                PPH_PROCESS_ITEM processItem = PhReferenceProcessItem(ProcessIdFilter);
+                if (!processItem)
+                    return STATUS_NOT_FOUND;
+
+                processItems = PhAllocate(sizeof(PPH_PROCESS_ITEM));
+                if (!processItems)
+                {
+                    PhDereferenceObject(processItem);
+                    return STATUS_NO_MEMORY;
+                }
+                processItems[0] = processItem;
+                numberOfProcessItems = 1;
+            }
+            else
+            {
+                PhEnumProcessItems(&processItems, &numberOfProcessItems);
+            }
+
+            if (numberOfProcessItems == 0)
+            {
+                // No processes to search - clean up and return empty result.
+                if (processItems)
+                    PhFree(processItems);
+                SearchResult->Matches = NULL;
+                SearchResult->Count = 0;
+                return STATUS_SUCCESS;
+            }
+
+            matchCapacity = 16;
+            matches = PhAllocate(matchCapacity * sizeof(MCP_MODULE_SEARCH_MATCH));
+            if (!matches)
+            {
+                for (i = 0; i < numberOfProcessItems; i++)
+                {
+                    if (processItems[i])
+                        PhDereferenceObject(processItems[i]);
+                }
+                PhFree(processItems);
+                return STATUS_NO_MEMORY;
+            }
+
+            // Enumerate all modules and filter by company name.
+            for (i = 0; i < numberOfProcessItems; i++)
+            {
+                PPH_PROCESS_ITEM processItem = processItems[i];
+                MCP_MODULE_LIST moduleList;
+                ULONG j;
+
+                if (!processItem)
+                    continue;
+
+                // Get modules for this process.
+                status = McpListModules(processItem->ProcessId, &moduleList);
+                if (!NT_SUCCESS(status))
+                    continue;
+
+                // Filter modules by company name.
+                for (j = 0; j < moduleList.Count; j++)
+                {
+                    PMCP_MODULE_INFO moduleInfo = &moduleList.Modules[j];
+                    BOOLEAN companyMatches = FALSE;
+
+                    if (moduleInfo->FileName)
+                    {
+                        PH_IMAGE_VERSION_INFO versionInfo;
+                        PhInitializeImageVersionInfoEx(&versionInfo, &moduleInfo->FileName->sr, TRUE);
+
+                        if (!PhIsNullOrEmptyString(versionInfo.CompanyName))
+                        {
+                            if (PhFindStringInStringRef(&versionInfo.CompanyName->sr, &CompanyName->sr, TRUE) != SIZE_MAX)
+                            {
+                                companyMatches = TRUE;
+                            }
+                        }
+
+                        PhDeleteImageVersionInfo(&versionInfo);
+                    }
+
+                    if (companyMatches)
+                    {
+                        if (matchCount >= matchCapacity)
+                        {
+                            ULONG newCapacity = matchCapacity * 2;
+                            PMCP_MODULE_SEARCH_MATCH newMatches = PhReAllocate(matches, newCapacity * sizeof(MCP_MODULE_SEARCH_MATCH));
+                            if (!newMatches)
+                            {
+                                // Out of memory - free collected matches and return error.
+                                McpFreeModuleList(&moduleList);
+                                // Free all collected matches and their referenced strings.
+                                for (ULONG k = 0; k < matchCount; k++)
+                                {
+                                    if (matches[k].ProcessName)
+                                        PhDereferenceObject(matches[k].ProcessName);
+                                    if (matches[k].ModuleInfo)
+                                    {
+                                        if (matches[k].ModuleInfo->FileName)
+                                            PhDereferenceObject(matches[k].ModuleInfo->FileName);
+                                        if (matches[k].ModuleInfo->BaseName)
+                                            PhDereferenceObject(matches[k].ModuleInfo->BaseName);
+                                        PhFree(matches[k].ModuleInfo);
+                                    }
+                                }
+                                PhFree(matches);
+                                // Cleanup process items.
+                                for (i = 0; i < numberOfProcessItems; i++)
+                                {
+                                    if (processItems[i])
+                                        PhDereferenceObject(processItems[i]);
+                                }
+                                PhFree(processItems);
+                                // Return error - no partial results on OOM.
+                                return STATUS_NO_MEMORY;
+                            }
+                            matches = newMatches;
+                            matchCapacity = newCapacity;
+                        }
+
+                        // Create match entry with deep-copied module info.
+                        PMCP_MODULE_SEARCH_MATCH match = &matches[matchCount];
+                        memset(match, 0, sizeof(MCP_MODULE_SEARCH_MATCH));
+
+                        match->ProcessId = processItem->ProcessId;
+                        if (processItem->ProcessName)
+                        {
+                            PhReferenceObject(processItem->ProcessName);
+                            match->ProcessName = processItem->ProcessName;
+                        }
+
+                        // Allocate new module info structure and deep-copy.
+                        match->ModuleInfo = PhAllocate(sizeof(MCP_MODULE_INFO));
+                        if (match->ModuleInfo)
+                        {
+                            memset(match->ModuleInfo, 0, sizeof(MCP_MODULE_INFO));
+                            match->ModuleInfo->BaseAddress = moduleInfo->BaseAddress;
+                            match->ModuleInfo->Size = moduleInfo->Size;
+                            match->ModuleInfo->LoadCount = moduleInfo->LoadCount;
+                            match->ModuleInfo->EntryPoint = moduleInfo->EntryPoint;
+
+                            if (moduleInfo->FileName)
+                            {
+                                PhReferenceObject(moduleInfo->FileName);
+                                match->ModuleInfo->FileName = moduleInfo->FileName;
+                            }
+                            if (moduleInfo->BaseName)
+                            {
+                                PhReferenceObject(moduleInfo->BaseName);
+                                match->ModuleInfo->BaseName = moduleInfo->BaseName;
+                            }
+                        }
+
+                        matchCount++;
+                    }
+                }
+
+                McpFreeModuleList(&moduleList);
+            }
+
+cleanup_company_only:
+            // Cleanup process items.
+            for (i = 0; i < numberOfProcessItems; i++)
+            {
+                if (processItems[i])
+                    PhDereferenceObject(processItems[i]);
+            }
+            PhFree(processItems);
+
+            SearchResult->Matches = matches;
+            SearchResult->Count = matchCount;
+
+            return STATUS_SUCCESS;
+        }
+
+        // Call existing McpSearchModules with module name.
+        status = McpSearchModules(ModuleName, NULL, ProcessIdFilter, SearchResult);
+        if (!NT_SUCCESS(status))
+        {
+            return status;
+        }
+
+        // Filter by company name if provided.
+        if (CompanyName && SearchResult->Count > 0)
+        {
+            PMCP_MODULE_SEARCH_MATCH filteredMatches = NULL;
+            PMCP_MODULE_SEARCH_MATCH originalMatches = SearchResult->Matches;
+            ULONG originalCount = SearchResult->Count;
+            ULONG filteredCount = 0;
+            ULONG filteredCapacity = 0;
+
+            for (i = 0; i < originalCount; i++)
+            {
+                PMCP_MODULE_SEARCH_MATCH match = &originalMatches[i];
+                BOOLEAN companyMatches = FALSE;
+
+                // Get version info for this module to check company name.
+                if (match->ModuleInfo && match->ModuleInfo->FileName)
+                {
+                    PH_IMAGE_VERSION_INFO versionInfo;
+                    PhInitializeImageVersionInfoEx(&versionInfo, &match->ModuleInfo->FileName->sr, TRUE);
+
+                    if (!PhIsNullOrEmptyString(versionInfo.CompanyName))
+                    {
+                        if (PhFindStringInStringRef(&versionInfo.CompanyName->sr, &CompanyName->sr, TRUE) != SIZE_MAX)
+                        {
+                            companyMatches = TRUE;
+                        }
+                    }
+
+                    PhDeleteImageVersionInfo(&versionInfo);
+                }
+
+                if (companyMatches)
+                {
+                    if (filteredCount >= filteredCapacity)
+                    {
+                        ULONG newCapacity = filteredCapacity == 0 ? 16 : filteredCapacity * 2;
+                        PMCP_MODULE_SEARCH_MATCH newMatches = PhReAllocate(filteredMatches, newCapacity * sizeof(MCP_MODULE_SEARCH_MATCH));
+                        if (!newMatches)
+                        {
+                            // Free what we've allocated so far (shallow copies, so just free the array).
+                            if (filteredMatches)
+                                PhFree(filteredMatches);
+                            // Free original matches (including all references).
+                            McpFreeModuleSearchResult(SearchResult);
+                            return STATUS_NO_MEMORY;
+                        }
+                        filteredMatches = newMatches;
+                        filteredCapacity = newCapacity;
+                    }
+
+                    // Copy match (shallow copy - references are kept).
+                    filteredMatches[filteredCount] = *match;
+                    filteredCount++;
+                }
+                else
+                {
+                    // This entry doesn't match - free its references before we lose the pointer.
+                    if (match->ProcessName)
+                        PhDereferenceObject(match->ProcessName);
+                    if (match->ModuleInfo)
+                    {
+                        if (match->ModuleInfo->FileName)
+                            PhDereferenceObject(match->ModuleInfo->FileName);
+                        if (match->ModuleInfo->BaseName)
+                            PhDereferenceObject(match->ModuleInfo->BaseName);
+                        PhFree(match->ModuleInfo);
+                    }
+                }
+            }
+
+            // Free original matches array (referenced objects have been either moved to filteredMatches or freed above).
+            PhFree(originalMatches);
+
+            // Update result with filtered matches.
+            SearchResult->Matches = filteredMatches;
+            SearchResult->Count = filteredCount;
+        }
+
+        return STATUS_SUCCESS;
+    }
+
+    // Step 2: Hash provided - need to enumerate and hash modules.
+    // Enumerate processes (all or filtered).
+    if (ProcessIdFilter)
+    {
+        PPH_PROCESS_ITEM processItem = PhReferenceProcessItem(ProcessIdFilter);
+        if (!processItem)
+            return STATUS_NOT_FOUND;
+
+        processItems = PhAllocate(sizeof(PPH_PROCESS_ITEM));
+        if (!processItems)
+        {
+            PhDereferenceObject(processItem);
+            return STATUS_NO_MEMORY;
+        }
+        processItems[0] = processItem;
+        numberOfProcessItems = 1;
+    }
+    else
+    {
+        PhEnumProcessItems(&processItems, &numberOfProcessItems);
+    }
+
+    if (numberOfProcessItems == 0)
+    {
+        if (ProcessIdFilter)
+            PhFree(processItems);
+        return STATUS_SUCCESS;
+    }
+
+    matchCapacity = 16;
+    matches = PhAllocate(matchCapacity * sizeof(MCP_MODULE_SEARCH_MATCH));
+    if (!matches)
+    {
+        for (i = 0; i < numberOfProcessItems; i++)
+        {
+            if (processItems[i])
+                PhDereferenceObject(processItems[i]);
+        }
+        if (ProcessIdFilter)
+            PhFree(processItems);
+        else
+            PhFree(processItems);
+        return STATUS_NO_MEMORY;
+    }
+
+    // Step 3: Search each process for matching modules.
+    for (i = 0; i < numberOfProcessItems; i++)
+    {
+        PPH_PROCESS_ITEM processItem = processItems[i];
+        MCP_MODULE_LIST moduleList;
+        ULONG j;
+
+        if (!processItem)
+            continue;
+
+        // Get modules for this process.
+        status = McpListModules(processItem->ProcessId, &moduleList);
+        if (!NT_SUCCESS(status))
+            continue;
+
+        // Search modules for matches.
+        for (j = 0; j < moduleList.Count; j++)
+        {
+            PMCP_MODULE_INFO moduleInfo = &moduleList.Modules[j];
+            BOOLEAN nameMatches = TRUE;
+            BOOLEAN companyMatches = TRUE;
+            BOOLEAN hashMatches = FALSE;
+
+            // Check name match if provided.
+            if (ModuleName)
+            {
+                nameMatches = FALSE;
+                if (moduleInfo->BaseName)
+                {
+                    if (PhFindStringInStringRef(&moduleInfo->BaseName->sr, &ModuleName->sr, TRUE) != SIZE_MAX)
+                        nameMatches = TRUE;
+                }
+                if (!nameMatches && moduleInfo->FileName)
+                {
+                    if (PhFindStringInStringRef(&moduleInfo->FileName->sr, &ModuleName->sr, TRUE) != SIZE_MAX)
+                        nameMatches = TRUE;
+                }
+            }
+
+            // Check company name match if provided.
+            if (CompanyName && nameMatches && moduleInfo->FileName)
+            {
+                PH_IMAGE_VERSION_INFO versionInfo;
+                PhInitializeImageVersionInfoEx(&versionInfo, &moduleInfo->FileName->sr, TRUE);
+
+                companyMatches = FALSE;
+                if (!PhIsNullOrEmptyString(versionInfo.CompanyName))
+                {
+                    if (PhFindStringInStringRef(&versionInfo.CompanyName->sr, &CompanyName->sr, TRUE) != SIZE_MAX)
+                    {
+                        companyMatches = TRUE;
+                    }
+                }
+
+                PhDeleteImageVersionInfo(&versionInfo);
+            }
+
+            // Only hash if name and company match (if provided).
+            if (nameMatches && companyMatches && moduleInfo->FileName)
+            {
+                PPH_STRING calculatedHash = NULL;
+                BOOLEAN foundInCache = FALSE;
+
+                // Step 4: Check hash cache.
+                PhAcquireFastLockShared(&McpModuleHashCacheLock);
+                for (ULONG k = 0; k < McpModuleHashCacheCount; k++)
+                {
+                    PMCP_MODULE_HASH_CACHE_ENTRY cacheEntry = &McpModuleHashCache[k];
+                    if (PhEqualStringRef(&cacheEntry->FilePath->sr, &moduleInfo->FileName->sr, TRUE))
+                    {
+                        // Check file size and last write time to verify cache is still valid.
+                        HANDLE fileHandle = NULL;
+                        FILE_STANDARD_INFORMATION fileInfo;
+                        LARGE_INTEGER lastWriteTime;
+
+                        if (NT_SUCCESS(PhCreateFile(
+                            &fileHandle,
+                            &moduleInfo->FileName->sr,
+                            FILE_GENERIC_READ,
+                            FILE_ATTRIBUTE_NORMAL,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            FILE_OPEN,
+                            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT
+                            )))
+                        {
+                            FILE_BASIC_INFORMATION basicInfo;
+                            if (NT_SUCCESS(PhGetFileStandardInformation(fileHandle, &fileInfo)) &&
+                                NT_SUCCESS(PhGetFileBasicInformation(fileHandle, &basicInfo)))
+                            {
+                                lastWriteTime = basicInfo.LastWriteTime;
+                                if (fileInfo.EndOfFile.QuadPart == cacheEntry->FileSize.QuadPart &&
+                                    lastWriteTime.QuadPart == cacheEntry->LastWriteTime.QuadPart)
+                                {
+                                    // Cache hit.
+                                    PhReferenceObject(cacheEntry->HashString);
+                                    calculatedHash = cacheEntry->HashString;
+                                    foundInCache = TRUE;
+                                }
+                            }
+                            NtClose(fileHandle);
+                        }
+                        break;
+                    }
+                }
+                PhReleaseFastLockShared(&McpModuleHashCacheLock);
+
+                // Step 5: Calculate hash if not in cache.
+                if (!foundInCache)
+                {
+                    HANDLE fileHandle = NULL;
+                    PH_HASH_CONTEXT hashContext;
+                    LARGE_INTEGER fileSize;
+                    ULONG64 bytesRemaining;
+                    BYTE buffer[PAGE_SIZE * 2];
+                    ULONG bytesRead;
+
+                    status = PhCreateFile(
+                        &fileHandle,
+                        &moduleInfo->FileName->sr,
+                        FILE_GENERIC_READ,
+                        FILE_ATTRIBUTE_NORMAL,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        FILE_OPEN,
+                        FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT
+                        );
+
+                    if (NT_SUCCESS(status))
+                    {
+                        if (NT_SUCCESS(PhGetFileSize(fileHandle, &fileSize)) &&
+                            NT_SUCCESS(PhInitializeHash(&hashContext, Sha256HashAlgorithm)))
+                        {
+                            bytesRemaining = fileSize.QuadPart;
+
+                            while (bytesRemaining > 0)
+                            {
+                                ULONG toRead = (ULONG)min(bytesRemaining, sizeof(buffer));
+                                status = PhReadFile(fileHandle, buffer, toRead, NULL, &bytesRead);
+                                if (!NT_SUCCESS(status) || bytesRead == 0)
+                                    break;
+
+                                PhUpdateHash(&hashContext, buffer, bytesRead);
+                                bytesRemaining -= bytesRead;
+                            }
+
+                            if (NT_SUCCESS(status))
+                            {
+                                status = PhFinalHashString(&hashContext, &calculatedHash);
+                            }
+                        }
+
+                        NtClose(fileHandle);
+                    }
+
+                    // Step 6: Add to cache (if successful).
+                    if (NT_SUCCESS(status) && calculatedHash)
+                    {
+                        FILE_STANDARD_INFORMATION fileInfo;
+                        LARGE_INTEGER lastWriteTime;
+
+                        if (NT_SUCCESS(PhCreateFile(
+                            &fileHandle,
+                            &moduleInfo->FileName->sr,
+                            FILE_GENERIC_READ,
+                            FILE_ATTRIBUTE_NORMAL,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            FILE_OPEN,
+                            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT
+                            )))
+                        {
+                            FILE_BASIC_INFORMATION basicInfo;
+                            if (NT_SUCCESS(PhGetFileStandardInformation(fileHandle, &fileInfo)) &&
+                                NT_SUCCESS(PhGetFileBasicInformation(fileHandle, &basicInfo)))
+                            {
+                                lastWriteTime = basicInfo.LastWriteTime;
+                                PhAcquireFastLockExclusive(&McpModuleHashCacheLock);
+
+                                // Check if cache is full (limit 1000 entries).
+                                if (McpModuleHashCacheCount >= 1000)
+                                {
+                                    // Simple LRU: remove first entry (oldest).
+                                    if (McpModuleHashCache[0].FilePath)
+                                        PhDereferenceObject(McpModuleHashCache[0].FilePath);
+                                    if (McpModuleHashCache[0].HashString)
+                                        PhDereferenceObject(McpModuleHashCache[0].HashString);
+                                    memmove(&McpModuleHashCache[0], &McpModuleHashCache[1], (McpModuleHashCacheCount - 1) * sizeof(MCP_MODULE_HASH_CACHE_ENTRY));
+                                    McpModuleHashCacheCount--;
+                                }
+
+                                // Add new entry.
+                                if (McpModuleHashCacheCount >= McpModuleHashCacheCapacity)
+                                {
+                                    ULONG newCapacity = McpModuleHashCacheCapacity == 0 ? 16 : McpModuleHashCacheCapacity * 2;
+                                    PMCP_MODULE_HASH_CACHE_ENTRY newCache = PhReAllocate(McpModuleHashCache, newCapacity * sizeof(MCP_MODULE_HASH_CACHE_ENTRY));
+                                    if (newCache)
+                                    {
+                                        McpModuleHashCache = newCache;
+                                        McpModuleHashCacheCapacity = newCapacity;
+                                    }
+                                }
+
+                                if (McpModuleHashCacheCount < McpModuleHashCacheCapacity)
+                                {
+                                    PMCP_MODULE_HASH_CACHE_ENTRY cacheEntry = &McpModuleHashCache[McpModuleHashCacheCount];
+                                    PhReferenceObject(moduleInfo->FileName);
+                                    cacheEntry->FilePath = moduleInfo->FileName;
+                                    cacheEntry->FileSize = fileInfo.EndOfFile;
+                                    cacheEntry->LastWriteTime = lastWriteTime;
+                                    PhReferenceObject(calculatedHash);
+                                    cacheEntry->HashString = calculatedHash;
+                                    McpModuleHashCacheCount++;
+                                }
+
+                                PhReleaseFastLockExclusive(&McpModuleHashCacheLock);
+                            }
+
+                            NtClose(fileHandle);
+                        }
+                    }
+                }
+
+                // Step 7: Compare hash.
+                if (calculatedHash)
+                {
+                    if (PhEqualStringRef(&calculatedHash->sr, &ModuleHash->sr, FALSE))
+                    {
+                        hashMatches = TRUE;
+                    }
+                    PhDereferenceObject(calculatedHash);
+                }
+            }
+
+            if (nameMatches && companyMatches && hashMatches)
+            {
+                // Step 8: Add match.
+                if (matchCount >= matchCapacity)
+                {
+                    ULONG newCapacity = matchCapacity * 2;
+                    PMCP_MODULE_SEARCH_MATCH newMatches = PhReAllocate(matches, newCapacity * sizeof(MCP_MODULE_SEARCH_MATCH));
+                    if (!newMatches)
+                    {
+                        break;
+                    }
+                    matches = newMatches;
+                    matchCapacity = newCapacity;
+                }
+
+                {
+                    PMCP_MODULE_SEARCH_MATCH match = &matches[matchCount];
+
+                    memset(match, 0, sizeof(MCP_MODULE_SEARCH_MATCH));
+
+                    match->ProcessId = processItem->ProcessId;
+                    if (processItem->ProcessName)
+                    {
+                        PhReferenceObject(processItem->ProcessName);
+                        match->ProcessName = processItem->ProcessName;
+                    }
+
+                    // Allocate new module info structure.
+                    match->ModuleInfo = PhAllocate(sizeof(MCP_MODULE_INFO));
+                    if (match->ModuleInfo)
+                    {
+                        memset(match->ModuleInfo, 0, sizeof(MCP_MODULE_INFO));
+                        match->ModuleInfo->BaseAddress = moduleInfo->BaseAddress;
+                        match->ModuleInfo->Size = moduleInfo->Size;
+                        if (moduleInfo->FileName)
+                        {
+                            PhReferenceObject(moduleInfo->FileName);
+                            match->ModuleInfo->FileName = moduleInfo->FileName;
+                        }
+                        if (moduleInfo->BaseName)
+                        {
+                            PhReferenceObject(moduleInfo->BaseName);
+                            match->ModuleInfo->BaseName = moduleInfo->BaseName;
+                        }
+                        match->ModuleInfo->LoadCount = moduleInfo->LoadCount;
+                        match->ModuleInfo->EntryPoint = moduleInfo->EntryPoint;
+                    }
+
+                    matchCount++;
+                }
+            }
+        }
+
+        McpFreeModuleList(&moduleList);
+    }
+
+    // Cleanup process items.
+    for (i = 0; i < numberOfProcessItems; i++)
+    {
+        if (processItems[i])
+            PhDereferenceObject(processItems[i]);
+    }
+    if (ProcessIdFilter)
+        PhFree(processItems);
+    else
+        PhFree(processItems);
+
+    SearchResult->Matches = matches;
+    SearchResult->Count = matchCount;
+
+    return STATUS_SUCCESS;
+}
+
+// Memory usage wrapper
+NTSTATUS McpQueryMemoryUsage(
+    _In_ HANDLE ProcessId,
+    _In_ BOOLEAN IncludeTopRegions,
+    _In_ ULONG TopRegionCount, // max 50 enforced in handler
+    _In_ ULONGLONG MinRegionSize, // min 64KB enforced in handler
+    _Out_ PMCP_MEMORY_USAGE_INFO MemoryUsage
+    )
+{
+    NTSTATUS status;
+    HANDLE processHandle = NULL;
+    PPH_PROCESS_ITEM processItem = NULL;
+    PH_PROCESS_WS_COUNTERS wsCounters;
+    PROCESS_JOB_MEMORY_INFO appMemoryInfo;
+    PMCP_MEMORY_REGION_USAGE_INFO topRegions = NULL;
+    ULONG topRegionCount = 0;
+    PH_MEMORY_ITEM_LIST memoryItemList;
+    PLIST_ENTRY listEntry;
+    PMCP_MEMORY_REGION_USAGE_INFO regionArray = NULL;
+    ULONG regionArrayCount = 0;
+    ULONG regionArrayCapacity = 0;
+
+    memset(MemoryUsage, 0, sizeof(MCP_MEMORY_USAGE_INFO));
+    memset(&wsCounters, 0, sizeof(wsCounters));
+    memset(&appMemoryInfo, 0, sizeof(appMemoryInfo));
+    memset(&memoryItemList, 0, sizeof(memoryItemList));
+
+    // Step 1: Open process with PROCESS_QUERY_INFORMATION.
+    status = PhOpenProcess(
+        &processHandle,
+        PROCESS_QUERY_INFORMATION,
+        ProcessId
+        );
+    if (!NT_SUCCESS(status))
+        return status;
+
+    // Step 2: Get working set information using PhGetProcessWsCounters.
+    status = PhGetProcessWsCounters(processHandle, &wsCounters);
+    if (NT_SUCCESS(status))
+    {
+        MemoryUsage->PrivatePages = wsCounters.NumberOfPrivatePages;
+        MemoryUsage->ShareablePages = wsCounters.NumberOfShareablePages;
+        MemoryUsage->SharedPages = wsCounters.NumberOfSharedPages;
+        MemoryUsage->PrivatePagesSize = wsCounters.NumberOfPrivatePages * PAGE_SIZE;
+        MemoryUsage->ShareablePagesSize = wsCounters.NumberOfShareablePages * PAGE_SIZE;
+        MemoryUsage->SharedPagesSize = wsCounters.NumberOfSharedPages * PAGE_SIZE;
+    }
+
+    // Step 3: Get commit usage using PhGetProcessAppMemoryInformation (if available).
+    status = PhGetProcessAppMemoryInformation(processHandle, &appMemoryInfo);
+    if (NT_SUCCESS(status))
+    {
+        MemoryUsage->PrivateCommitUsage = appMemoryInfo.PrivateCommitUsage;
+        MemoryUsage->SharedCommitUsage = appMemoryInfo.SharedCommitUsage;
+    }
+
+    // Step 4: Get VM counters from PH_PROCESS_ITEM.
+    processItem = PhReferenceProcessItem(ProcessId);
+    if (processItem)
+    {
+        MemoryUsage->WorkingSetSize = processItem->VmCounters.WorkingSetSize;
+        MemoryUsage->PeakWorkingSetSize = processItem->VmCounters.PeakWorkingSetSize;
+        PhDereferenceObject(processItem);
+    }
+
+    // Step 5: If includeTopRegions is true, enumerate and sort regions.
+    if (IncludeTopRegions && TopRegionCount > 0)
+    {
+        // Enumerate memory regions using PhQueryMemoryItemList.
+        status = PhQueryMemoryItemList(
+            ProcessId,
+            PH_QUERY_MEMORY_REGION_TYPE,
+            &memoryItemList
+            );
+        if (NT_SUCCESS(status))
+        {
+            // Step 6: First pass - count regions that meet minimum size requirement.
+            listEntry = memoryItemList.ListHead.Flink;
+            while (listEntry != &memoryItemList.ListHead)
+            {
+                PPH_MEMORY_ITEM memoryItem = CONTAINING_RECORD(listEntry, PH_MEMORY_ITEM, ListEntry);
+                if (memoryItem->RegionSize >= MinRegionSize)
+                {
+                    regionArrayCount++;
+                }
+                listEntry = listEntry->Flink;
+            }
+
+            // Step 7: Allocate array for all qualifying regions.
+            if (regionArrayCount > 0)
+            {
+                regionArray = PhAllocate(regionArrayCount * sizeof(MCP_MEMORY_REGION_USAGE_INFO));
+                if (regionArray)
+                {
+                    // Step 8: Collect all qualifying regions.
+                    ULONG collectedCount = 0;
+                    listEntry = memoryItemList.ListHead.Flink;
+                    while (listEntry != &memoryItemList.ListHead)
+                    {
+                        PPH_MEMORY_ITEM memoryItem = CONTAINING_RECORD(listEntry, PH_MEMORY_ITEM, ListEntry);
+
+                        // Filter by minimum size.
+                        if (memoryItem->RegionSize >= MinRegionSize)
+                        {
+                            regionArray[collectedCount].BaseAddress = memoryItem->BaseAddress;
+                            regionArray[collectedCount].Size = memoryItem->RegionSize;
+                            regionArray[collectedCount].Type = memoryItem->Type;
+                            regionArray[collectedCount].Protection = memoryItem->Protect;
+                            collectedCount++;
+                        }
+
+                        listEntry = listEntry->Flink;
+                    }
+
+                    // Step 9: Sort by size (descending) - simple bubble sort for small arrays.
+                    for (ULONG i = 0; i < collectedCount - 1; i++)
+                    {
+                        for (ULONG j = 0; j < collectedCount - i - 1; j++)
+                        {
+                            if (regionArray[j].Size < regionArray[j + 1].Size)
+                            {
+                                MCP_MEMORY_REGION_USAGE_INFO temp = regionArray[j];
+                                regionArray[j] = regionArray[j + 1];
+                                regionArray[j + 1] = temp;
+                            }
+                        }
+                    }
+
+                    // Step 10: Take top N regions (already sorted, just limit count).
+                    topRegionCount = min(collectedCount, TopRegionCount);
+                    if (topRegionCount > 0)
+                    {
+                        topRegions = PhAllocate(topRegionCount * sizeof(MCP_MEMORY_REGION_USAGE_INFO));
+                        if (topRegions)
+                        {
+                            memcpy(topRegions, regionArray, topRegionCount * sizeof(MCP_MEMORY_REGION_USAGE_INFO));
+                        }
+                        else
+                        {
+                            topRegionCount = 0;
+                        }
+                    }
+                }
+            }
+
+            PhDeleteMemoryItemList(&memoryItemList);
+        }
+
+        if (regionArray)
+            PhFree(regionArray);
+    }
+
+    MemoryUsage->TopRegions = topRegions;
+    MemoryUsage->TopRegionCount = topRegionCount;
+
+    NtClose(processHandle);
+
+    return STATUS_SUCCESS;
+}
+
+// APC enumeration wrapper (Phase 1 - Stub)
+NTSTATUS McpEnumerateApcQueue(
+    _In_ HANDLE ProcessId,
+    _In_opt_ HANDLE ThreadId,
+    _Out_ PMCP_APC_LIST ApcList
+    )
+{
+    UNREFERENCED_PARAMETER(ProcessId);
+    UNREFERENCED_PARAMETER(ThreadId);
+
+    memset(ApcList, 0, sizeof(MCP_APC_LIST));
+
+    // Step 1: Check if KPH is available.
+    if (!KphCommsIsConnected())
+    {
+        return STATUS_NOT_IMPLEMENTED; // "APC enumeration requires KPH driver"
+    }
+
+    // Step 2: Check if KPH message KphMsgQueryThreadApcQueue exists.
+    // The message does not exist in kphmsg.h, so return not implemented.
+    // Phase 2: After KPH extension, check for message ID and implement full functionality.
+    return STATUS_NOT_IMPLEMENTED; // "KPH message KphMsgQueryThreadApcQueue not available - KPH extension required (see Phase 2)"
+}
+
+// Free functions for new structures
+VOID McpFreeThreadWaitList(
+    _Inout_ PMCP_THREAD_WAIT_LIST WaitList
+    )
+{
+    ULONG i;
+
+    if (!WaitList || !WaitList->Waits)
+        return;
+
+    for (i = 0; i < WaitList->Count; i++)
+    {
+        if (WaitList->Waits[i].WaitChannel)
+            PhDereferenceObject(WaitList->Waits[i].WaitChannel);
+        if (WaitList->Waits[i].BlockedObjectHandle)
+            PhDereferenceObject(WaitList->Waits[i].BlockedObjectHandle);
+        if (WaitList->Waits[i].BlockedObjectType)
+            PhDereferenceObject(WaitList->Waits[i].BlockedObjectType);
+    }
+
+    PhFree(WaitList->Waits);
+    WaitList->Waits = NULL;
+    WaitList->Count = 0;
+}
+
+VOID McpFreeMemoryUsageInfo(
+    _Inout_ PMCP_MEMORY_USAGE_INFO MemoryUsage
+    )
+{
+    if (!MemoryUsage)
+        return;
+
+    if (MemoryUsage->TopRegions)
+    {
+        PhFree(MemoryUsage->TopRegions);
+        MemoryUsage->TopRegions = NULL;
+    }
+
+    MemoryUsage->TopRegionCount = 0;
+    memset(MemoryUsage, 0, sizeof(MCP_MEMORY_USAGE_INFO));
+}
+
+VOID McpFreeApcList(
+    _Inout_ PMCP_APC_LIST ApcList
+    )
+{
+    if (!ApcList || !ApcList->Apcs)
+        return;
+
+    PhFree(ApcList->Apcs);
+    ApcList->Apcs = NULL;
+    ApcList->Count = 0;
 }
 

@@ -992,6 +992,7 @@ static NTSTATUS McpToolListServicesByProcess(
     NTSTATUS status;
     MCP_SERVICE_LIST serviceList;
     HANDLE processId = NULL;
+    BOOLEAN includeConfig = FALSE; // Default false for backward compatibility
     PVOID resultObject = NULL;
 
     memset(&serviceList, 0, sizeof(serviceList));
@@ -1001,12 +1002,15 @@ static NTSTATUS McpToolListServicesByProcess(
     if (!NT_SUCCESS(status))
         return status;
 
-    // Step 2: Get service list.
-    status = McpListServicesByProcess(processId, &serviceList);
+    // Step 2: Parse optional includeConfig parameter (default false).
+    includeConfig = McpParseBooleanParam(RequestParams, "includeConfig", FALSE);
+
+    // Step 3: Get service list.
+    status = McpListServicesByProcess(processId, includeConfig, &serviceList);
     if (!NT_SUCCESS(status))
         return status;
 
-    // Step 3: Serialize to JSON.
+    // Step 4: Serialize to JSON.
     resultObject = McpSerializeServiceList(&serviceList);
 
     // Free service list
@@ -1513,6 +1517,388 @@ static NTSTATUS McpToolDumpTokenInfo(
     return STATUS_SUCCESS;
 }
 
+// Tool handler: list_performance_counters
+static NTSTATUS McpToolListPerformanceCounters(
+    _In_ PVOID RequestParams,
+    _Out_ PVOID* Response
+    )
+{
+    NTSTATUS status;
+    MCP_PERFORMANCE_COUNTERS counters;
+    HANDLE processId = NULL;
+    PVOID resultObject = NULL;
+
+    memset(&counters, 0, sizeof(counters));
+
+    // Step 1: Parse required processId.
+    status = McpParseProcessIdParam(RequestParams, &processId);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    // Step 2: Get performance counters.
+    status = McpListPerformanceCounters(processId, &counters);
+    if (!NT_SUCCESS(status))
+    {
+        if (status == STATUS_INVALID_PARAMETER)
+        {
+            // Process provider not running - return clear error
+            return status;
+        }
+        return status;
+    }
+
+    // Step 3: Serialize to JSON.
+    resultObject = McpSerializePerformanceCounters(&counters);
+
+    if (!resultObject)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    *Response = resultObject;
+    return STATUS_SUCCESS;
+}
+
+// Tool handler: query_thread_waits
+static NTSTATUS McpToolQueryThreadWaits(
+    _In_ PVOID RequestParams,
+    _Out_ PVOID* Response
+    )
+{
+    NTSTATUS status;
+    MCP_THREAD_WAIT_LIST waitList;
+    HANDLE processId = NULL;
+    HANDLE threadId = NULL;
+    PVOID resultObject = NULL;
+    PVOID threadIdObj = NULL;
+    enum json_type paramsType;
+
+    memset(&waitList, 0, sizeof(waitList));
+
+    // Step 1: Parse required processId.
+    status = McpParseProcessIdParam(RequestParams, &processId);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    // Step 2: Parse optional threadId.
+    if (RequestParams)
+    {
+        paramsType = json_object_get_type(RequestParams);
+        if (paramsType == json_type_object)
+        {
+            threadIdObj = PhGetJsonObject(RequestParams, "threadId");
+        }
+        else if (paramsType == json_type_array)
+        {
+            if (json_object_array_length(RequestParams) >= 2)
+                threadIdObj = json_object_array_get_idx(RequestParams, 1);
+        }
+
+        if (threadIdObj)
+        {
+            ULONGLONG threadIdValue = PhGetJsonUInt64Object(threadIdObj);
+            if (threadIdValue > ULONG_MAX)
+                return STATUS_INVALID_PARAMETER;
+            threadId = UlongToHandle((ULONG)threadIdValue);
+        }
+    }
+
+    // Step 3: Get thread wait information.
+    status = McpQueryThreadWaits(processId, threadId, &waitList);
+    if (!NT_SUCCESS(status))
+    {
+        if (status == STATUS_ACCESS_DENIED)
+        {
+            // SeDebugPrivilege not available - return clear error
+            return status;
+        }
+        return status;
+    }
+
+    // Step 4: Serialize to JSON.
+    resultObject = McpSerializeThreadWaitList(&waitList);
+
+    // Free wait list
+    McpFreeThreadWaitList(&waitList);
+
+    if (!resultObject)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    *Response = resultObject;
+    return STATUS_SUCCESS;
+}
+
+// Tool handler: list_process_modules_by_signature
+static NTSTATUS McpToolListProcessModulesBySignature(
+    _In_ PVOID RequestParams,
+    _Out_ PVOID* Response
+    )
+{
+    NTSTATUS status;
+    MCP_MODULE_SEARCH_RESULT searchResult;
+    PPH_STRING moduleHash = NULL;
+    PPH_STRING companyName = NULL;
+    PPH_STRING moduleName = NULL;
+    HANDLE processIdFilter = NULL;
+    PVOID resultObject = NULL;
+    PVOID moduleHashObj = NULL;
+    PVOID companyNameObj = NULL;
+    PVOID moduleNameObj = NULL;
+    enum json_type paramsType;
+    BOOLEAN hasFilter = FALSE;
+
+    memset(&searchResult, 0, sizeof(searchResult));
+
+    // Step 1: Parse optional filters (at least one must be provided).
+    if (!RequestParams)
+        return STATUS_INVALID_PARAMETER;
+
+    paramsType = json_object_get_type(RequestParams);
+
+    if (paramsType == json_type_object)
+    {
+        moduleHashObj = PhGetJsonObject(RequestParams, "moduleHash");
+        companyNameObj = PhGetJsonObject(RequestParams, "companyName");
+        moduleNameObj = PhGetJsonObject(RequestParams, "moduleName");
+        status = McpParseOptionalProcessIdParam(RequestParams, &processIdFilter);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+    else if (paramsType == json_type_array)
+    {
+        size_t paramCount = json_object_array_length(RequestParams);
+        if (paramCount >= 1)
+            moduleHashObj = json_object_array_get_idx(RequestParams, 0);
+        if (paramCount >= 2)
+            companyNameObj = json_object_array_get_idx(RequestParams, 1);
+        if (paramCount >= 3)
+            moduleNameObj = json_object_array_get_idx(RequestParams, 2);
+        if (paramCount >= 4)
+        {
+            PVOID processIdObj = json_object_array_get_idx(RequestParams, 3);
+            if (processIdObj)
+            {
+                ULONGLONG processIdValue = PhGetJsonUInt64Object(processIdObj);
+                if (processIdValue > ULONG_MAX)
+                    return STATUS_INVALID_PARAMETER;
+                processIdFilter = UlongToHandle((ULONG)processIdValue);
+            }
+        }
+    }
+
+    // Step 2: Convert JSON strings to PPH_STRING.
+    if (moduleHashObj)
+    {
+        PPH_STRING hashString = PhGetJsonObjectString(moduleHashObj);
+        if (hashString)
+        {
+            moduleHash = hashString;
+            hasFilter = TRUE;
+        }
+    }
+
+    if (companyNameObj)
+    {
+        PPH_STRING companyString = PhGetJsonObjectString(companyNameObj);
+        if (companyString)
+        {
+            companyName = companyString;
+            hasFilter = TRUE;
+        }
+    }
+
+    if (moduleNameObj)
+    {
+        PPH_STRING nameString = PhGetJsonObjectString(moduleNameObj);
+        if (nameString)
+        {
+            moduleName = nameString;
+            hasFilter = TRUE;
+        }
+    }
+
+    if (!hasFilter)
+    {
+        if (moduleHash)
+            PhDereferenceObject(moduleHash);
+        if (companyName)
+            PhDereferenceObject(companyName);
+        if (moduleName)
+            PhDereferenceObject(moduleName);
+        return STATUS_INVALID_PARAMETER; // At least one filter required
+    }
+
+    // Step 3: Search modules by signature.
+    status = McpListProcessModulesBySignature(moduleHash, companyName, moduleName, processIdFilter, &searchResult);
+
+    // Cleanup strings
+    if (moduleHash)
+        PhDereferenceObject(moduleHash);
+    if (companyName)
+        PhDereferenceObject(companyName);
+    if (moduleName)
+        PhDereferenceObject(moduleName);
+
+    if (!NT_SUCCESS(status))
+        return status;
+
+    // Step 4: Serialize to JSON.
+    resultObject = McpSerializeModuleSearchResult(&searchResult);
+
+    // Free search result
+    McpFreeModuleSearchResult(&searchResult);
+
+    if (!resultObject)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    *Response = resultObject;
+    return STATUS_SUCCESS;
+}
+
+// Tool handler: query_memory_usage
+static NTSTATUS McpToolQueryMemoryUsage(
+    _In_ PVOID RequestParams,
+    _Out_ PVOID* Response
+    )
+{
+    NTSTATUS status;
+    MCP_MEMORY_USAGE_INFO memoryUsage;
+    HANDLE processId = NULL;
+    BOOLEAN includeTopRegions = FALSE;
+    ULONG topRegionCount = 10;
+    ULONGLONG minRegionSize = 65536; // 64KB default
+    PVOID resultObject = NULL;
+    PVOID topRegionCountObj = NULL;
+    PVOID minRegionSizeObj = NULL;
+    enum json_type paramsType;
+
+    memset(&memoryUsage, 0, sizeof(memoryUsage));
+
+    // Step 1: Parse required processId.
+    status = McpParseProcessIdParam(RequestParams, &processId);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    // Step 2: Parse optional parameters.
+    includeTopRegions = McpParseBooleanParam(RequestParams, "includeTopRegions", FALSE);
+
+    if (RequestParams)
+    {
+        paramsType = json_object_get_type(RequestParams);
+        if (paramsType == json_type_object)
+        {
+            topRegionCountObj = PhGetJsonObject(RequestParams, "topRegionCount");
+            minRegionSizeObj = PhGetJsonObject(RequestParams, "minRegionSize");
+        }
+        else if (paramsType == json_type_array)
+        {
+            size_t paramCount = json_object_array_length(RequestParams);
+            if (paramCount >= 2)
+                topRegionCountObj = json_object_array_get_idx(RequestParams, 1);
+            if (paramCount >= 3)
+                minRegionSizeObj = json_object_array_get_idx(RequestParams, 2);
+        }
+
+        if (topRegionCountObj)
+        {
+            ULONGLONG countValue = PhGetJsonUInt64Object(topRegionCountObj);
+            topRegionCount = (ULONG)min(countValue, 50ULL); // Enforce max 50
+            if (topRegionCount == 0)
+                topRegionCount = 10; // Default if 0
+        }
+
+        if (minRegionSizeObj)
+        {
+            ULONGLONG sizeValue = PhGetJsonUInt64Object(minRegionSizeObj);
+            minRegionSize = max(sizeValue, 65536ULL); // Enforce min 64KB
+        }
+    }
+
+    // Step 3: Get memory usage.
+    status = McpQueryMemoryUsage(processId, includeTopRegions, topRegionCount, minRegionSize, &memoryUsage);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    // Step 4: Serialize to JSON.
+    resultObject = McpSerializeMemoryUsageInfo(&memoryUsage);
+
+    // Free memory usage info
+    McpFreeMemoryUsageInfo(&memoryUsage);
+
+    if (!resultObject)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    *Response = resultObject;
+    return STATUS_SUCCESS;
+}
+
+// Tool handler: enumerate_apc_queue (Phase 1 - Stub)
+static NTSTATUS McpToolEnumerateApcQueue(
+    _In_ PVOID RequestParams,
+    _Out_ PVOID* Response
+    )
+{
+    NTSTATUS status;
+    MCP_APC_LIST apcList;
+    HANDLE processId = NULL;
+    HANDLE threadId = NULL;
+    PVOID resultObject = NULL;
+    PVOID threadIdObj = NULL;
+    enum json_type paramsType;
+
+    memset(&apcList, 0, sizeof(apcList));
+
+    // Step 1: Parse required processId.
+    status = McpParseProcessIdParam(RequestParams, &processId);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    // Step 2: Parse optional threadId.
+    if (RequestParams)
+    {
+        paramsType = json_object_get_type(RequestParams);
+        if (paramsType == json_type_object)
+        {
+            threadIdObj = PhGetJsonObject(RequestParams, "threadId");
+        }
+        else if (paramsType == json_type_array)
+        {
+            if (json_object_array_length(RequestParams) >= 2)
+                threadIdObj = json_object_array_get_idx(RequestParams, 1);
+        }
+
+        if (threadIdObj)
+        {
+            ULONGLONG threadIdValue = PhGetJsonUInt64Object(threadIdObj);
+            if (threadIdValue > ULONG_MAX)
+                return STATUS_INVALID_PARAMETER;
+            threadId = UlongToHandle((ULONG)threadIdValue);
+        }
+    }
+
+    // Step 3: Enumerate APC queue (Phase 1 - returns not implemented).
+    status = McpEnumerateApcQueue(processId, threadId, &apcList);
+    if (!NT_SUCCESS(status))
+    {
+        if (status == STATUS_NOT_IMPLEMENTED)
+        {
+            // Return clear error about KPH extension requirement
+            return status;
+        }
+        return status;
+    }
+
+    // Step 4: Serialize to JSON (Phase 2 only).
+    resultObject = McpSerializeApcList(&apcList);
+
+    // Free APC list
+    McpFreeApcList(&apcList);
+
+    if (!resultObject)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    *Response = resultObject;
+    return STATUS_SUCCESS;
+}
+
 VOID McpRegisterAllTools(
     VOID
     )
@@ -1649,5 +2035,35 @@ VOID McpRegisterAllTools(
     registration.Name = "dump_token_info";
     registration.Description = "Return process security token data (integrity level, privileges, groups, AppContainer)";
     registration.Handler = McpToolDumpTokenInfo;
+    McpServerRegisterTool(&registration);
+
+    // Register list_performance_counters
+    registration.Name = "list_performance_counters";
+    registration.Description = "Expose per-process performance counters (IOPS, faults/sec, context switches/sec, CPU time deltas)";
+    registration.Handler = McpToolListPerformanceCounters;
+    McpServerRegisterTool(&registration);
+
+    // Register query_thread_waits
+    registration.Name = "query_thread_waits";
+    registration.Description = "Return wait reason, wait channel (if available), and blocked kernel object for each thread (requires SeDebugPrivilege)";
+    registration.Handler = McpToolQueryThreadWaits;
+    McpServerRegisterTool(&registration);
+
+    // Register list_process_modules_by_signature
+    registration.Name = "list_process_modules_by_signature";
+    registration.Description = "Find processes with modules matching PE hash or company name (hash calculation is cached)";
+    registration.Handler = McpToolListProcessModulesBySignature;
+    McpServerRegisterTool(&registration);
+
+    // Register query_memory_usage
+    registration.Name = "query_memory_usage";
+    registration.Description = "Provide working set breakdown (private vs shareable, top allocations with explicit limits)";
+    registration.Handler = McpToolQueryMemoryUsage;
+    McpServerRegisterTool(&registration);
+
+    // Register enumerate_apc_queue (Phase 1 - Stub)
+    registration.Name = "enumerate_apc_queue";
+    registration.Description = "Inspect pending APCs for threads (user + kernel queues) - requires KPH extension (Phase 2)";
+    registration.Handler = McpToolEnumerateApcQueue;
     McpServerRegisterTool(&registration);
 }

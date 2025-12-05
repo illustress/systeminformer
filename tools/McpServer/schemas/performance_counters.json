@@ -1,0 +1,82 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "title": "Performance Counters",
+  "description": "Performance counters for a process (IOPS, faults/sec, context switches/sec, CPU time deltas)",
+  "properties": {
+    "readOpsDelta": {
+      "type": "integer",
+      "description": "Read operations per second"
+    },
+    "writeOpsDelta": {
+      "type": "integer",
+      "description": "Write operations per second"
+    },
+    "otherOpsDelta": {
+      "type": "integer",
+      "description": "Other operations per second"
+    },
+    "readBytesDelta": {
+      "type": "integer",
+      "description": "Read bytes per second"
+    },
+    "writeBytesDelta": {
+      "type": "integer",
+      "description": "Write bytes per second"
+    },
+    "otherBytesDelta": {
+      "type": "integer",
+      "description": "Other bytes per second"
+    },
+    "pageFaultsDelta": {
+      "type": "integer",
+      "description": "Page faults per second"
+    },
+    "hardFaultsDelta": {
+      "type": "integer",
+      "description": "Hard faults per second"
+    },
+    "privateBytesDelta": {
+      "type": "integer",
+      "description": "Private bytes delta per second"
+    },
+    "cpuKernelDelta": {
+      "type": "integer",
+      "description": "CPU kernel time delta per second (100-nanosecond intervals)"
+    },
+    "cpuUserDelta": {
+      "type": "integer",
+      "description": "CPU user time delta per second (100-nanosecond intervals)"
+    },
+    "contextSwitchesDelta": {
+      "type": "integer",
+      "description": "Context switches per second"
+    },
+    "bytesSent": {
+      "type": ["integer", "null"],
+      "description": "Network bytes sent (Windows 11+, null if not available)"
+    },
+    "bytesReceived": {
+      "type": ["integer", "null"],
+      "description": "Network bytes received (Windows 11+, null if not available)"
+    },
+    "diskReadBytes": {
+      "type": ["integer", "null"],
+      "description": "Disk read bytes (null if not available)"
+    },
+    "diskWriteBytes": {
+      "type": ["integer", "null"],
+      "description": "Disk write bytes (null if not available)"
+    },
+    "providerInitialized": {
+      "type": "boolean",
+      "description": "True if process provider is initialized and deltas are available"
+    },
+    "updateIntervalMs": {
+      "type": "integer",
+      "description": "Provider update interval in milliseconds"
+    }
+  },
+  "required": ["providerInitialized", "updateIntervalMs"]
+}
+

@@ -763,7 +763,7 @@ PVOID McpSerializeJobInfo(
     {
         for (i = 0; i < JobInfo->SiblingProcessCount; i++)
         {
-            PVOID intObj = json_object_new_int64((INT64)HandleToUlong(JobInfo->SiblingProcessIds[i]));
+            PVOID intObj = (PVOID)json_object_new_int64((INT64)HandleToUlong(JobInfo->SiblingProcessIds[i]));
             if (intObj)
             {
                 PhAddJsonArrayObject(siblingArray, intObj);
@@ -791,7 +791,7 @@ PVOID McpSerializeJobMemberList(
 
     for (i = 0; i < MemberList->Count; i++)
     {
-        PVOID intObj = json_object_new_int64((INT64)HandleToUlong(MemberList->ProcessIds[i]));
+        PVOID intObj = (PVOID)json_object_new_int64((INT64)HandleToUlong(MemberList->ProcessIds[i]));
         if (intObj)
         {
             PhAddJsonArrayObject(jsonArray, intObj);
@@ -901,6 +901,106 @@ PVOID McpSerializeServiceList(
             return NULL;
         }
 
+        // Add optional config fields (only if not NULL to maintain backward compatibility).
+        if (serviceInfo->Description)
+        {
+            if (!McpAddUtf16JsonField(serviceJson, "description", serviceInfo->Description))
+            {
+                PhFreeJsonObject(serviceJson);
+                PhFreeJsonObject(jsonArray);
+                return NULL;
+            }
+        }
+
+        if (serviceInfo->BinaryPathName)
+        {
+            if (!McpAddUtf16JsonField(serviceJson, "binaryPathName", serviceInfo->BinaryPathName))
+            {
+                PhFreeJsonObject(serviceJson);
+                PhFreeJsonObject(jsonArray);
+                return NULL;
+            }
+        }
+
+        if (serviceInfo->HasStartType)
+        {
+            PhAddJsonObjectUInt64(serviceJson, "startType", serviceInfo->StartType);
+        }
+
+        if (serviceInfo->HasErrorControl)
+        {
+            PhAddJsonObjectUInt64(serviceJson, "errorControl", serviceInfo->ErrorControl);
+        }
+
+        if (serviceInfo->Dependencies && serviceInfo->DependencyCount > 0)
+        {
+            PVOID dependenciesArray = PhCreateJsonArray();
+            if (dependenciesArray)
+            {
+                ULONG j;
+                for (j = 0; j < serviceInfo->DependencyCount; j++)
+                {
+                    if (serviceInfo->Dependencies[j])
+                    {
+                        // Convert UTF-16 to UTF-8 for JSON string object
+                        SIZE_T utf8Length = 0;
+                        PSTR utf8Buffer = NULL;
+                        PVOID depStringJson = NULL;
+
+                        if (NT_SUCCESS(PhConvertUtf16ToUtf8Size(&utf8Length, PhGetString(serviceInfo->Dependencies[j]), serviceInfo->Dependencies[j]->Length)))
+                        {
+                            utf8Buffer = PhAllocate(utf8Length);
+                            if (utf8Buffer)
+                            {
+                                if (NT_SUCCESS(PhConvertUtf16ToUtf8Buffer(utf8Buffer, utf8Length, NULL, PhGetString(serviceInfo->Dependencies[j]), serviceInfo->Dependencies[j]->Length)))
+                                {
+                                    extern PVOID PhCreateJsonStringObject(_In_ PCSTR Value);
+                                    depStringJson = PhCreateJsonStringObject(utf8Buffer);
+                                    if (depStringJson)
+                                    {
+                                        PhAddJsonArrayObject(dependenciesArray, depStringJson);
+                                    }
+                                }
+                                PhFree(utf8Buffer);
+                            }
+                        }
+                    }
+                }
+            }
+            PhAddJsonObjectValue(serviceJson, "dependencies", dependenciesArray);
+        }
+
+        if (serviceInfo->ServiceAccount)
+        {
+            if (!McpAddUtf16JsonField(serviceJson, "serviceAccount", serviceInfo->ServiceAccount))
+            {
+                PhFreeJsonObject(serviceJson);
+                PhFreeJsonObject(jsonArray);
+                return NULL;
+            }
+        }
+
+        // DelayedAutoStart is only emitted if it was successfully retrieved.
+        if (serviceInfo->HasDelayedAutoStart)
+        {
+            extern PVOID json_object_new_boolean(_In_ BOOLEAN Value);
+            PVOID boolObj = json_object_new_boolean(serviceInfo->DelayedAutoStart);
+            if (boolObj)
+            {
+                PhAddJsonObjectValue(serviceJson, "delayedAutoStart", boolObj);
+            }
+        }
+
+        if (serviceInfo->TriggerInfo)
+        {
+            if (!McpAddUtf16JsonField(serviceJson, "triggerInfo", serviceInfo->TriggerInfo))
+            {
+                PhFreeJsonObject(serviceJson);
+                PhFreeJsonObject(jsonArray);
+                return NULL;
+            }
+        }
+
         PhAddJsonArrayObject(jsonArray, serviceJson);
     }
 
@@ -963,7 +1063,7 @@ PVOID McpSerializeWindowTree(
         {
             for (j = 0; j < windowInfo->ChildCount; j++)
             {
-                PVOID intObj = json_object_new_uint64(windowInfo->ChildHandles[j]);
+                PVOID intObj = (PVOID)json_object_new_uint64(windowInfo->ChildHandles[j]);
                 if (intObj)
                 {
                     PhAddJsonArrayObject(childArray, intObj);
@@ -1735,5 +1835,369 @@ PVOID McpSerializeTokenInfo(
     }
 
     return jsonObject;
+}
+
+PVOID McpSerializePerformanceCounters(
+    _In_ PMCP_PERFORMANCE_COUNTERS Counters
+    )
+{
+    PVOID jsonObject;
+
+    jsonObject = PhCreateJsonObject();
+    if (!jsonObject)
+        return NULL;
+
+    PhAddJsonObjectUInt64(jsonObject, "readOpsDelta", Counters->ReadOpsDelta);
+    PhAddJsonObjectUInt64(jsonObject, "writeOpsDelta", Counters->WriteOpsDelta);
+    PhAddJsonObjectUInt64(jsonObject, "otherOpsDelta", Counters->OtherOpsDelta);
+    PhAddJsonObjectUInt64(jsonObject, "readBytesDelta", Counters->ReadBytesDelta);
+    PhAddJsonObjectUInt64(jsonObject, "writeBytesDelta", Counters->WriteBytesDelta);
+    PhAddJsonObjectUInt64(jsonObject, "otherBytesDelta", Counters->OtherBytesDelta);
+    PhAddJsonObjectUInt64(jsonObject, "pageFaultsDelta", Counters->PageFaultsDelta);
+    PhAddJsonObjectUInt64(jsonObject, "hardFaultsDelta", Counters->HardFaultsDelta);
+    PhAddJsonObjectUInt64(jsonObject, "privateBytesDelta", Counters->PrivateBytesDelta);
+    PhAddJsonObjectUInt64(jsonObject, "cpuKernelDelta", Counters->CpuKernelDelta);
+    PhAddJsonObjectUInt64(jsonObject, "cpuUserDelta", Counters->CpuUserDelta);
+    PhAddJsonObjectUInt64(jsonObject, "contextSwitchesDelta", Counters->ContextSwitchesDelta);
+
+    // Always emit network counters as integers when available (even if zero).
+    if (Counters->NetworkCountersAvailable)
+    {
+        PhAddJsonObjectUInt64(jsonObject, "bytesSent", Counters->BytesSent);
+        PhAddJsonObjectUInt64(jsonObject, "bytesReceived", Counters->BytesReceived);
+    }
+    else
+    {
+        PhAddJsonObject(jsonObject, "bytesSent", NULL);
+        PhAddJsonObject(jsonObject, "bytesReceived", NULL);
+    }
+
+    // Always emit disk counters as integers when available (even if zero).
+    if (Counters->DiskCountersAvailable)
+    {
+        PhAddJsonObjectUInt64(jsonObject, "diskReadBytes", Counters->DiskReadBytes);
+        PhAddJsonObjectUInt64(jsonObject, "diskWriteBytes", Counters->DiskWriteBytes);
+    }
+    else
+    {
+        PhAddJsonObject(jsonObject, "diskReadBytes", NULL);
+        PhAddJsonObject(jsonObject, "diskWriteBytes", NULL);
+    }
+
+    {
+        extern PVOID json_object_new_boolean(_In_ BOOLEAN Value);
+        PVOID boolObj = json_object_new_boolean(Counters->ProviderInitialized);
+        if (boolObj)
+        {
+            PhAddJsonObjectValue(jsonObject, "providerInitialized", boolObj);
+        }
+    }
+    PhAddJsonObjectUInt64(jsonObject, "updateIntervalMs", Counters->UpdateIntervalMs);
+
+    return jsonObject;
+}
+
+PVOID McpSerializeThreadWaitList(
+    _In_ PMCP_THREAD_WAIT_LIST WaitList
+    )
+{
+    PVOID jsonArray;
+    ULONG i;
+
+    jsonArray = PhCreateJsonArray();
+    if (!jsonArray)
+        return NULL;
+
+    for (i = 0; i < WaitList->Count; i++)
+    {
+        PMCP_THREAD_WAIT_INFO waitInfo = &WaitList->Waits[i];
+        PVOID waitJson = PhCreateJsonObject();
+        if (waitJson)
+        {
+            PhAddJsonObjectUInt64(waitJson, "threadId", HandleToUlong(waitInfo->ThreadId));
+            PhAddJsonObjectUInt64(waitJson, "processId", HandleToUlong(waitInfo->ProcessId));
+            PhAddJsonObjectUInt64(waitJson, "threadState", waitInfo->ThreadState);
+
+            // Add thread state string.
+            if (waitInfo->ThreadState < MaximumThreadState && PhKThreadStateNames[waitInfo->ThreadState].Buffer)
+            {
+                PPH_STRING stateString = PhCreateString2(&PhKThreadStateNames[waitInfo->ThreadState]);
+                if (stateString)
+                {
+                    if (!McpAddUtf16JsonField(waitJson, "threadStateString", stateString))
+                    {
+                        PhDereferenceObject(stateString);
+                        PhDereferenceObject(waitJson);
+                        continue;
+                    }
+                    PhDereferenceObject(stateString);
+                }
+            }
+            else
+            {
+                PhAddJsonObject(waitJson, "threadStateString", "");
+            }
+
+            PhAddJsonObjectUInt64(waitJson, "waitReason", waitInfo->WaitReason);
+
+            // Add wait reason string.
+            if (waitInfo->WaitReason < MaximumWaitReason && PhKWaitReasonNames[waitInfo->WaitReason].Buffer)
+            {
+                PPH_STRING reasonString = PhCreateString2(&PhKWaitReasonNames[waitInfo->WaitReason]);
+                if (reasonString)
+                {
+                    if (!McpAddUtf16JsonField(waitJson, "waitReasonString", reasonString))
+                    {
+                        PhDereferenceObject(reasonString);
+                        PhDereferenceObject(waitJson);
+                        continue;
+                    }
+                    PhDereferenceObject(reasonString);
+                }
+            }
+            else
+            {
+                PhAddJsonObject(waitJson, "waitReasonString", "");
+            }
+
+            PhAddJsonObjectUInt64(waitJson, "waitTime", waitInfo->WaitTime);
+
+            if (waitInfo->WaitChannel)
+            {
+                if (!McpAddUtf16JsonField(waitJson, "waitChannel", waitInfo->WaitChannel))
+                {
+                    PhDereferenceObject(waitJson);
+                    continue;
+                }
+            }
+            else
+            {
+                PhAddJsonObject(waitJson, "waitChannel", NULL);
+            }
+
+            if (waitInfo->BlockedObjectHandle)
+            {
+                if (!McpAddUtf16JsonField(waitJson, "blockedObjectHandle", waitInfo->BlockedObjectHandle))
+                {
+                    PhDereferenceObject(waitJson);
+                    continue;
+                }
+            }
+            else
+            {
+                PhAddJsonObject(waitJson, "blockedObjectHandle", NULL);
+            }
+
+            if (waitInfo->BlockedObjectType)
+            {
+                if (!McpAddUtf16JsonField(waitJson, "blockedObjectType", waitInfo->BlockedObjectType))
+                {
+                    PhDereferenceObject(waitJson);
+                    continue;
+                }
+            }
+            else
+            {
+                PhAddJsonObject(waitJson, "blockedObjectType", NULL);
+            }
+
+            PhAddJsonArrayObject(jsonArray, waitJson);
+        }
+    }
+
+    return jsonArray;
+}
+
+PVOID McpSerializeMemoryUsageInfo(
+    _In_ PMCP_MEMORY_USAGE_INFO MemoryUsage
+    )
+{
+    PVOID jsonObject;
+    ULONG i;
+
+    jsonObject = PhCreateJsonObject();
+    if (!jsonObject)
+        return NULL;
+
+    PhAddJsonObjectUInt64(jsonObject, "workingSetSize", MemoryUsage->WorkingSetSize);
+    PhAddJsonObjectUInt64(jsonObject, "peakWorkingSetSize", MemoryUsage->PeakWorkingSetSize);
+    PhAddJsonObjectUInt64(jsonObject, "privatePages", MemoryUsage->PrivatePages);
+    PhAddJsonObjectUInt64(jsonObject, "shareablePages", MemoryUsage->ShareablePages);
+    PhAddJsonObjectUInt64(jsonObject, "sharedPages", MemoryUsage->SharedPages);
+    PhAddJsonObjectUInt64(jsonObject, "privatePagesSize", MemoryUsage->PrivatePagesSize);
+    PhAddJsonObjectUInt64(jsonObject, "shareablePagesSize", MemoryUsage->ShareablePagesSize);
+    PhAddJsonObjectUInt64(jsonObject, "sharedPagesSize", MemoryUsage->SharedPagesSize);
+    PhAddJsonObjectUInt64(jsonObject, "privateCommitUsage", MemoryUsage->PrivateCommitUsage);
+    PhAddJsonObjectUInt64(jsonObject, "sharedCommitUsage", MemoryUsage->SharedCommitUsage);
+
+    if (MemoryUsage->TopRegions && MemoryUsage->TopRegionCount > 0)
+    {
+        PVOID regionsArray = PhCreateJsonArray();
+        if (regionsArray)
+        {
+            for (i = 0; i < MemoryUsage->TopRegionCount; i++)
+            {
+                PMCP_MEMORY_REGION_USAGE_INFO region = &MemoryUsage->TopRegions[i];
+                PVOID regionJson = PhCreateJsonObject();
+                if (regionJson)
+                {
+                    WCHAR addressBuffer[PH_PTR_STR_LEN_1];
+                    PhPrintPointer(addressBuffer, region->BaseAddress);
+                    PPH_STRING addressString = PhCreateString(addressBuffer);
+                    if (addressString)
+                    {
+                        if (!McpAddUtf16JsonField(regionJson, "baseAddress", addressString))
+                        {
+                            PhDereferenceObject(addressString);
+                            PhDereferenceObject(regionJson);
+                            continue;
+                        }
+                        PhDereferenceObject(addressString);
+                    }
+                    else
+                    {
+                        PhAddJsonObject(regionJson, "baseAddress", "");
+                    }
+
+                    PhAddJsonObjectUInt64(regionJson, "size", region->Size);
+                    PhAddJsonObjectUInt64(regionJson, "type", region->Type);
+                    PhAddJsonObjectUInt64(regionJson, "protection", region->Protection);
+
+                    PhAddJsonArrayObject(regionsArray, regionJson);
+                }
+            }
+        }
+        PhAddJsonObjectValue(jsonObject, "topRegions", regionsArray);
+    }
+    else
+    {
+        PhAddJsonObject(jsonObject, "topRegions", NULL);
+    }
+
+    return jsonObject;
+}
+
+PVOID McpSerializeApcList(
+    _In_ PMCP_APC_LIST ApcList
+    )
+{
+    PVOID jsonArray;
+    ULONG i;
+
+    jsonArray = PhCreateJsonArray();
+    if (!jsonArray)
+        return NULL;
+
+    for (i = 0; i < ApcList->Count; i++)
+    {
+        PMCP_APC_INFO apcInfo = &ApcList->Apcs[i];
+        PVOID apcJson = PhCreateJsonObject();
+        if (apcJson)
+        {
+            PhAddJsonObjectUInt64(apcJson, "threadId", HandleToUlong(apcInfo->ThreadId));
+            PhAddJsonObjectUInt64(apcJson, "processId", HandleToUlong(apcInfo->ProcessId));
+            PhAddJsonObjectUInt64(apcJson, "apcType", apcInfo->ApcType);
+
+            // Add APC type string.
+            {
+                PPH_STRING typeString = NULL;
+                switch (apcInfo->ApcType)
+                {
+                case 0:
+                    typeString = PhCreateString(L"User");
+                    break;
+                case 1:
+                    typeString = PhCreateString(L"Kernel");
+                    break;
+                case 2:
+                    typeString = PhCreateString(L"Normal");
+                    break;
+                case 3:
+                    typeString = PhCreateString(L"Special");
+                    break;
+                default:
+                    typeString = PhCreateString(L"Unknown");
+                    break;
+                }
+                if (typeString)
+                {
+                    if (!McpAddUtf16JsonField(apcJson, "apcTypeString", typeString))
+                    {
+                        PhDereferenceObject(typeString);
+                        PhDereferenceObject(apcJson);
+                        continue;
+                    }
+                    PhDereferenceObject(typeString);
+                }
+                else
+                {
+                    PhAddJsonObject(apcJson, "apcTypeString", "");
+                }
+            }
+
+            {
+                WCHAR addressBuffer[PH_PTR_STR_LEN_1];
+                PhPrintPointer(addressBuffer, apcInfo->RoutineAddress);
+                PPH_STRING addressString = PhCreateString(addressBuffer);
+                if (addressString)
+                {
+                    if (!McpAddUtf16JsonField(apcJson, "routineAddress", addressString))
+                    {
+                        PhDereferenceObject(addressString);
+                        PhDereferenceObject(apcJson);
+                        continue;
+                    }
+                    PhDereferenceObject(addressString);
+                }
+                else
+                {
+                    PhAddJsonObject(apcJson, "routineAddress", "");
+                }
+            }
+
+            if (apcInfo->NormalRoutineAddress)
+            {
+                WCHAR addressBuffer[PH_PTR_STR_LEN_1];
+                PhPrintPointer(addressBuffer, apcInfo->NormalRoutineAddress);
+                PPH_STRING addressString = PhCreateString(addressBuffer);
+                if (addressString)
+                {
+                    if (!McpAddUtf16JsonField(apcJson, "normalRoutineAddress", addressString))
+                    {
+                        PhDereferenceObject(addressString);
+                        PhDereferenceObject(apcJson);
+                        continue;
+                    }
+                    PhDereferenceObject(addressString);
+                }
+                else
+                {
+                    PhAddJsonObject(apcJson, "normalRoutineAddress", "");
+                }
+            }
+            else
+            {
+                PhAddJsonObject(apcJson, "normalRoutineAddress", NULL);
+            }
+
+            {
+                extern PVOID json_object_new_boolean(_In_ BOOLEAN Value);
+                PVOID boolObj = json_object_new_boolean(apcInfo->IsPending);
+                if (boolObj)
+                {
+                    PhAddJsonObjectValue(apcJson, "isPending", boolObj);
+                }
+                boolObj = json_object_new_boolean(apcInfo->IsInserted);
+                if (boolObj)
+                {
+                    PhAddJsonObjectValue(apcJson, "isInserted", boolObj);
+                }
+            }
+
+            PhAddJsonArrayObject(jsonArray, apcJson);
+        }
+    }
+
+    return jsonArray;
 }
 
