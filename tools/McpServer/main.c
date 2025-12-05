@@ -94,7 +94,6 @@ INT main(
     )
 {
     NTSTATUS status;
-    PPH_STRING appDir = NULL;
 
     McpInitializeDebugLogging();
     MCP_DEBUG_PRINTF("main: start");
@@ -102,28 +101,59 @@ INT main(
 
     // Set DLL directory to application directory so SystemInformer.exe can be found
     // This is needed for delay-loading SystemInformer.exe
-    appDir = PhGetApplicationDirectory();
-    if (appDir)
+    // Use Win32 API instead of PhGetApplicationDirectory() to avoid potential hangs
+    MCP_DEBUG_PRINTF("main: getting application directory via GetModuleFileNameW()");
     {
-        SetDllDirectory(PhGetString(appDir));
-        MCP_DEBUG_PRINTF("main: set DLL directory to %wZ", appDir);
-        PhDereferenceObject(appDir);
+        WCHAR modulePath[MAX_PATH];
+        DWORD pathLength = GetModuleFileNameW(NULL, modulePath, MAX_PATH);
+        
+        if (pathLength > 0 && pathLength < MAX_PATH)
+        {
+            WCHAR* lastBackslash = wcsrchr(modulePath, L'\\');
+            if (lastBackslash)
+            {
+                *lastBackslash = L'\0';
+                MCP_DEBUG_PRINTF("main: setting DLL directory to %ws", modulePath);
+                SetDllDirectory(modulePath);
+                MCP_DEBUG_PRINTF("main: DLL directory set");
+            }
+            else
+            {
+                MCP_DEBUG_PRINTF("main: no backslash found in module path, skipping DLL directory setup");
+            }
+        }
+        else
+        {
+            MCP_DEBUG_PRINTF("main: GetModuleFileNameW() failed or path too long, skipping DLL directory setup");
+        }
     }
 
     // Initialize phlib
-    if (!NT_SUCCESS(status = PhInitializePhLib(L"System Informer MCP Server")))
+    MCP_DEBUG_PRINTF("main: calling PhInitializePhLib()");
+    status = PhInitializePhLib(L"System Informer MCP Server");
+    MCP_DEBUG_PRINTF("main: PhInitializePhLib() returned status 0x%08X", (ULONG)status);
+    if (!NT_SUCCESS(status))
+    {
+        MCP_DEBUG_PRINTF("main: PhInitializePhLib() failed, exiting");
         return 1;
+    }
     MCP_DEBUG_PRINTF("main: phlib initialized");
 
     // Initialize process provider support so SDK wrappers can resolve processes.
+    MCP_DEBUG_PRINTF("main: calling McpInitializeProcessProvider()");
     status = McpInitializeProcessProvider();
+    MCP_DEBUG_PRINTF("main: McpInitializeProcessProvider() returned status 0x%08X", (ULONG)status);
     if (!NT_SUCCESS(status))
+    {
+        MCP_DEBUG_PRINTF("main: McpInitializeProcessProvider() failed, going to cleanup");
         goto CleanupExit;
+    }
     MCP_DEBUG_PRINTF("main: process provider initialized");
 
     // Run MCP server on stdio
     MCP_DEBUG_PRINTF("main: entering server loop");
     status = McpServerRun();
+    MCP_DEBUG_PRINTF("main: McpServerRun() returned status 0x%08X", (ULONG)status);
     MCP_DEBUG_PRINTF("main: server loop exited (0x%08X)", (ULONG)status);
 
 CleanupExit:
