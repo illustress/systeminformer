@@ -53,4 +53,5 @@ target_link_libraries(SystemInformerMcp PRIVATE
     gdi32
     comdlg32
     winhttp
+    shell32
 )
