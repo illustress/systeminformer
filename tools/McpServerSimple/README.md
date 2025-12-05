@@ -26,11 +26,13 @@ McpServerSimple.exe
 1. **Build the Server** - Ensure the MCP server is built (see [Building](#building) section above).
 
 2. **Configure Cursor** - Edit the MCP settings file:
+
    ```
    %APPDATA%\Cursor\User\globalStorage\saoudrizwan.claude-dev\settings\cline_mcp_settings.json
    ```
 
    **Configuration File Content**:
+
    ```json
    {
      "mcpServers": {
@@ -59,6 +61,7 @@ Returns the current system time in multiple formats.
 **Parameters**: None
 
 **Returns**:
+
 ```json
 {
   "utc": "2024-11-24T23:30:45Z",
@@ -89,4 +92,3 @@ McpServerSimple.exe
 ```
 
 Logs will be written to `mcp_server.log` in the current directory, or to the path specified by `MCP_SERVER_LOG_PATH`. If `MCP_SERVER_LOG` is not set or set to an unrecognized value, logging remains enabled by default.
-
