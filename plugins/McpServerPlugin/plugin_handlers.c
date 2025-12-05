@@ -6884,17 +6884,103 @@ PVOID HandleMonitorProcessEvents(
     if (!Params)
         return PluginCreateErrorResult(-32602, "Parameters required");
 
-    nameFilter = PhGetJsonValueAsString(Params, "nameFilter");
-
+    //
+    // Parameter parsing:
+    // - Preferred path: use the "filters" object as described by the MCP tools/list schema
+    //   (filters: { name, session, eventTypes }) plus optional top-level "duration".
+    // - Backward compatibility: if "filters" is not present, fall back to legacy flat
+    //   parameters: nameFilter, session, eventTypes, duration.
+    //
     {
-        ULONGLONG sessionValue = PhGetJsonValueAsUInt64(Params, "session");
-        if (sessionValue != 0)
+        PVOID filtersObject = PhGetJsonObject(Params, "filters");
+
+        if (filtersObject)
         {
-            sessionFilter = (ULONG)sessionValue;
-            hasSessionFilter = TRUE;
+            //
+            // New schema: filters.name, filters.session, filters.eventTypes.
+            //
+            PPH_STRING nameString = PhGetJsonValueAsString(filtersObject, "name");
+            if (nameString)
+            {
+                nameFilter = nameString;
+            }
+
+            {
+                ULONGLONG sessionValue = PhGetJsonValueAsUInt64(filtersObject, "session");
+                if (sessionValue != 0)
+                {
+                    sessionFilter = (ULONG)sessionValue;
+                    hasSessionFilter = TRUE;
+                }
+            }
+
+            {
+                PVOID eventTypesObject = PhGetJsonObject(filtersObject, "eventTypes");
+                if (eventTypesObject && json_object_get_type(eventTypesObject) == json_type_array)
+                {
+                    size_t eventTypeLength = json_object_array_length(eventTypesObject);
+                    size_t index;
+
+                    for (index = 0; index < eventTypeLength; index++)
+                    {
+                        PVOID value = json_object_array_get_idx(eventTypesObject, index);
+                        PCSTR typeName = json_object_get_string(value);
+
+                        if (!typeName)
+                            continue;
+
+                        if (_stricmp(typeName, "create") == 0)
+                            wantCreate = TRUE;
+                        else if (_stricmp(typeName, "exit") == 0)
+                            wantExit = TRUE;
+                    }
+                }
+            }
+        }
+        else
+        {
+            //
+            // Legacy schema: nameFilter, session, eventTypes at the top level.
+            //
+            nameFilter = PhGetJsonValueAsString(Params, "nameFilter");
+
+            {
+                ULONGLONG sessionValue = PhGetJsonValueAsUInt64(Params, "session");
+                if (sessionValue != 0)
+                {
+                    sessionFilter = (ULONG)sessionValue;
+                    hasSessionFilter = TRUE;
+                }
+            }
+
+            {
+                PVOID eventTypesObject = PhGetJsonObject(Params, "eventTypes");
+                if (eventTypesObject && json_object_get_type(eventTypesObject) == json_type_array)
+                {
+                    size_t eventTypeLength = json_object_array_length(eventTypesObject);
+                    size_t index;
+
+                    for (index = 0; index < eventTypeLength; index++)
+                    {
+                        PVOID value = json_object_array_get_idx(eventTypesObject, index);
+                        PCSTR typeName = json_object_get_string(value);
+
+                        if (!typeName)
+                            continue;
+
+                        if (_stricmp(typeName, "create") == 0)
+                            wantCreate = TRUE;
+                        else if (_stricmp(typeName, "exit") == 0)
+                            wantExit = TRUE;
+                    }
+                }
+            }
         }
     }
 
+    //
+    // duration is always read from the top level, matching the tools/list schema.
+    //
     {
         ULONGLONG durationValue = PhGetJsonValueAsUInt64(Params, "duration");
         if (durationValue <= MCP_MONITOR_MAX_DURATION_SECONDS)
@@ -6907,33 +6993,13 @@ PVOID HandleMonitorProcessEvents(
         }
     }
 
+    //
+    // If the caller did not specify eventTypes, default to monitoring both creates and exits.
+    //
+    if (!wantCreate && !wantExit)
     {
-        PVOID eventTypesObj = PhGetJsonObject(Params, "eventTypes");
-        if (eventTypesObj && json_object_get_type(eventTypesObj) == json_type_array)
-        {
-            size_t eventTypeLength = json_object_array_length(eventTypesObj);
-            size_t idx;
-
-            for (idx = 0; idx < eventTypeLength; idx++)
-            {
-                PVOID value = json_object_array_get_idx(eventTypesObj, idx);
-                PCSTR typeName = json_object_get_string(value);
-
-                if (!typeName)
-                    continue;
-
-                if (_stricmp(typeName, "create") == 0)
-                    wantCreate = TRUE;
-                else if (_stricmp(typeName, "exit") == 0)
-                    wantExit = TRUE;
-            }
-        }
-
-        if (!wantCreate && !wantExit)
-        {
-            wantCreate = TRUE;
-            wantExit = TRUE;
-        }
+        wantCreate = TRUE;
+        wantExit = TRUE;
     }
 
     _snprintf_s(debugMsg, sizeof(debugMsg), _TRUNCATE,
