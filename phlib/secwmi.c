@@ -261,7 +261,7 @@ NTSTATUS PhpGetPowerPolicySecurityDescriptor(
 
     // We can use GUIDs for schemes, policies or other values but we only query the default scheme. (dmex)
 #ifdef _MSC_VER
-    typedef DWORD (WINAPI *PPOWER_GET_ACTIVE_SCHEME)(_In_opt_ HKEY, _Outptr_ GUID*);
+    typedef DWORD (WINAPI *PPOWER_GET_ACTIVE_SCHEME)(_In_opt_ HKEY, _Outptr_ PGUID*);
     status = ((PPOWER_GET_ACTIVE_SCHEME)PowerGetActiveScheme_I)(
         NULL,
         &policyGuid
@@ -327,7 +327,7 @@ NTSTATUS PhpSetPowerPolicySecurityDescriptor(
         return STATUS_PROCEDURE_NOT_FOUND;
 
 #ifdef _MSC_VER
-    typedef DWORD (WINAPI *PPOWER_GET_ACTIVE_SCHEME)(_In_opt_ HKEY, _Outptr_ GUID*);
+    typedef DWORD (WINAPI *PPOWER_GET_ACTIVE_SCHEME)(_In_opt_ HKEY, _Outptr_ PGUID*);
     status = ((PPOWER_GET_ACTIVE_SCHEME)PowerGetActiveScheme_I)(
         NULL,
         &policyGuid
