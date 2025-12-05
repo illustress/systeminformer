@@ -1,0 +1,34 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "title": "Thread Information",
+  "description": "Information about a Windows thread",
+  "properties": {
+    "threadId": {
+      "type": "integer",
+      "description": "Thread ID (TID)"
+    },
+    "processId": {
+      "type": "integer",
+      "description": "Process ID (PID)"
+    },
+    "basePriority": {
+      "type": "integer",
+      "description": "Base priority"
+    },
+    "priority": {
+      "type": "integer",
+      "description": "Current priority"
+    },
+    "kernelTime": {
+      "type": "integer",
+      "description": "Kernel CPU time in 100-nanosecond intervals"
+    },
+    "userTime": {
+      "type": "integer",
+      "description": "User CPU time in 100-nanosecond intervals"
+    }
+  },
+  "required": ["threadId", "processId"]
+}
+

@@ -204,6 +204,59 @@ PVOID McpSerializeProcessInfo(
         PhAddJsonObjectUInt64(jsonObject, "privateBytes", ProcessInfo->PrivateBytes);
         PhAddJsonObjectUInt64(jsonObject, "numberOfThreads", ProcessInfo->NumberOfThreads);
         PhAddJsonObjectUInt64(jsonObject, "numberOfHandles", ProcessInfo->NumberOfHandles);
+
+        // Enhanced fields
+        PhAddJsonObjectUInt64(jsonObject, "peakWorkingSetSize", ProcessInfo->PeakWorkingSetSize);
+        PhAddJsonObjectUInt64(jsonObject, "peakVirtualSize", ProcessInfo->PeakVirtualSize);
+        PhAddJsonObjectUInt64(jsonObject, "peakPageFileUsage", ProcessInfo->PeakPageFileUsage);
+        PhAddJsonObjectUInt64(jsonObject, "pageFaultCount", ProcessInfo->PageFaultCount);
+        PhAddJsonObjectUInt64(jsonObject, "virtualSize", ProcessInfo->VirtualSize);
+        PhAddJsonObjectUInt64(jsonObject, "pageFileUsage", ProcessInfo->PageFileUsage);
+        PhAddJsonObjectUInt64(jsonObject, "readOperationCount", ProcessInfo->ReadOperationCount);
+        PhAddJsonObjectUInt64(jsonObject, "writeOperationCount", ProcessInfo->WriteOperationCount);
+        PhAddJsonObjectUInt64(jsonObject, "readTransferCount", ProcessInfo->ReadTransferCount);
+        PhAddJsonObjectUInt64(jsonObject, "writeTransferCount", ProcessInfo->WriteTransferCount);
+
+        // Environment variables (if present)
+        if (ProcessInfo->Environment && ProcessInfo->EnvironmentCount > 0)
+        {
+            PVOID envArray = PhCreateJsonArray();
+            if (envArray)
+            {
+                ULONG i;
+                for (i = 0; i < ProcessInfo->EnvironmentCount; i++)
+                {
+                    if (ProcessInfo->Environment[i])
+                    {
+                        SIZE_T utf8Length;
+                        PSTR utf8Buffer = NULL;
+                        PVOID envStringJson = NULL;
+
+                        // Convert UTF-16 to UTF-8 for JSON string object
+                        if (NT_SUCCESS(PhConvertUtf16ToUtf8Size(&utf8Length, PhGetString(ProcessInfo->Environment[i]), ProcessInfo->Environment[i]->Length)))
+                        {
+                            utf8Buffer = PhAllocate(utf8Length);
+                            if (utf8Buffer)
+                            {
+                                if (NT_SUCCESS(PhConvertUtf16ToUtf8Buffer(utf8Buffer, utf8Length, NULL, PhGetString(ProcessInfo->Environment[i]), ProcessInfo->Environment[i]->Length)))
+                                {
+                                    // Create JSON string object using json-c library directly
+                                    // (PhCreateJsonStringObject exists but isn't in the header)
+                                    extern PVOID PhCreateJsonStringObject(_In_ PCSTR Value);
+                                    envStringJson = PhCreateJsonStringObject(utf8Buffer);
+                                    if (envStringJson)
+                                    {
+                                        PhAddJsonArrayObject(envArray, envStringJson);
+                                    }
+                                }
+                                PhFree(utf8Buffer);
+                            }
+                        }
+                    }
+                }
+                PhAddJsonObjectValue(jsonObject, "environment", envArray);
+            }
+        }
     }
 
     return jsonObject;
@@ -243,6 +296,270 @@ PVOID McpSerializeProcessList(
             PhFreeJsonObject(jsonArray);
             return NULL;
         }
+    }
+
+    return jsonArray;
+}
+
+// Helper to format pointer address as hex string
+static PPH_STRING McpFormatPointer(
+    _In_ PVOID Pointer
+    )
+{
+    WCHAR buffer[PH_PTR_STR_LEN_1];
+    PhPrintPointer(buffer, Pointer);
+    return PhCreateString(buffer);
+}
+
+PVOID McpSerializeThreadList(
+    _In_ PMCP_THREAD_LIST ThreadList
+    )
+{
+    PVOID jsonArray;
+    ULONG i;
+
+    if (!ThreadList)
+        return NULL;
+
+    // Step 1: Create JSON array with NULL check
+    jsonArray = PhCreateJsonArray();
+    if (!jsonArray)
+        return NULL;
+
+    for (i = 0; i < ThreadList->Count; i++)
+    {
+        PVOID threadJson;
+        PMCP_THREAD_INFO threadInfo = &ThreadList->Threads[i];
+        PPH_STRING startAddressString = NULL;
+
+        threadJson = PhCreateJsonObject();
+        if (!threadJson)
+        {
+            PhFreeJsonObject(jsonArray);
+            return NULL;
+        }
+
+        PhAddJsonObjectUInt64(threadJson, "threadId", HandleToUlong(threadInfo->ThreadId));
+        PhAddJsonObjectUInt64(threadJson, "processId", HandleToUlong(threadInfo->ProcessId));
+        PhAddJsonObjectInt64(threadJson, "basePriority", threadInfo->BasePriority);
+        PhAddJsonObjectInt64(threadJson, "priority", threadInfo->Priority);
+        PhAddJsonObjectInt64(threadJson, "kernelTime", threadInfo->KernelTime.QuadPart);
+        PhAddJsonObjectInt64(threadJson, "userTime", threadInfo->UserTime.QuadPart);
+
+        PhAddJsonArrayObject(jsonArray, threadJson);
+    }
+
+    return jsonArray;
+}
+
+PVOID McpSerializeModuleList(
+    _In_ PMCP_MODULE_LIST ModuleList
+    )
+{
+    PVOID jsonArray;
+    ULONG i;
+
+    if (!ModuleList)
+        return NULL;
+
+    // Step 1: Create JSON array with NULL check
+    jsonArray = PhCreateJsonArray();
+    if (!jsonArray)
+        return NULL;
+
+    for (i = 0; i < ModuleList->Count; i++)
+    {
+        PVOID moduleJson;
+        PMCP_MODULE_INFO moduleInfo = &ModuleList->Modules[i];
+        PPH_STRING baseAddressString = NULL;
+        PPH_STRING entryPointString = NULL;
+
+        moduleJson = PhCreateJsonObject();
+        if (!moduleJson)
+        {
+            PhFreeJsonObject(jsonArray);
+            return NULL;
+        }
+
+        // Format base address as hex string
+        if (moduleInfo->BaseAddress)
+        {
+            baseAddressString = McpFormatPointer(moduleInfo->BaseAddress);
+            if (baseAddressString)
+            {
+                if (!McpAddUtf16JsonField(moduleJson, "baseAddress", baseAddressString))
+                {
+                    PhDereferenceObject(baseAddressString);
+                    PhFreeJsonObject(moduleJson);
+                    PhFreeJsonObject(jsonArray);
+                    return NULL;
+                }
+                PhDereferenceObject(baseAddressString);
+            }
+            else
+            {
+                PhAddJsonObject(moduleJson, "baseAddress", "");
+            }
+        }
+        else
+        {
+            PhAddJsonObject(moduleJson, "baseAddress", "");
+        }
+
+        PhAddJsonObjectUInt64(moduleJson, "size", moduleInfo->Size);
+
+        if (!McpAddUtf16JsonField(moduleJson, "fileName", moduleInfo->FileName))
+        {
+            PhFreeJsonObject(moduleJson);
+            PhFreeJsonObject(jsonArray);
+            return NULL;
+        }
+
+        if (!McpAddUtf16JsonField(moduleJson, "baseName", moduleInfo->BaseName))
+        {
+            PhFreeJsonObject(moduleJson);
+            PhFreeJsonObject(jsonArray);
+            return NULL;
+        }
+
+        PhAddJsonObjectUInt64(moduleJson, "loadCount", moduleInfo->LoadCount);
+
+        // Format entry point as hex string
+        if (moduleInfo->EntryPoint)
+        {
+            entryPointString = McpFormatPointer(moduleInfo->EntryPoint);
+            if (entryPointString)
+            {
+                if (!McpAddUtf16JsonField(moduleJson, "entryPoint", entryPointString))
+                {
+                    PhDereferenceObject(entryPointString);
+                    PhFreeJsonObject(moduleJson);
+                    PhFreeJsonObject(jsonArray);
+                    return NULL;
+                }
+                PhDereferenceObject(entryPointString);
+            }
+            else
+            {
+                PhAddJsonObject(moduleJson, "entryPoint", "");
+            }
+        }
+        else
+        {
+            PhAddJsonObject(moduleJson, "entryPoint", "");
+        }
+
+        PhAddJsonArrayObject(jsonArray, moduleJson);
+    }
+
+    return jsonArray;
+}
+
+PVOID McpSerializeMemoryList(
+    _In_ PMCP_MEMORY_LIST MemoryList
+    )
+{
+    PVOID jsonArray;
+    ULONG i;
+
+    if (!MemoryList)
+        return NULL;
+
+    // Step 1: Create JSON array with NULL check
+    jsonArray = PhCreateJsonArray();
+    if (!jsonArray)
+        return NULL;
+
+    for (i = 0; i < MemoryList->Count; i++)
+    {
+        PVOID memoryJson;
+        PMCP_MEMORY_REGION_INFO regionInfo = &MemoryList->Regions[i];
+        PPH_STRING baseAddressString = NULL;
+
+        memoryJson = PhCreateJsonObject();
+        if (!memoryJson)
+        {
+            PhFreeJsonObject(jsonArray);
+            return NULL;
+        }
+
+        // Format base address as hex string
+        if (regionInfo->BaseAddress)
+        {
+            baseAddressString = McpFormatPointer(regionInfo->BaseAddress);
+            if (baseAddressString)
+            {
+                if (!McpAddUtf16JsonField(memoryJson, "baseAddress", baseAddressString))
+                {
+                    PhDereferenceObject(baseAddressString);
+                    PhFreeJsonObject(memoryJson);
+                    PhFreeJsonObject(jsonArray);
+                    return NULL;
+                }
+                PhDereferenceObject(baseAddressString);
+            }
+            else
+            {
+                PhAddJsonObject(memoryJson, "baseAddress", "");
+            }
+        }
+        else
+        {
+            PhAddJsonObject(memoryJson, "baseAddress", "");
+        }
+
+        PhAddJsonObjectUInt64(memoryJson, "size", regionInfo->Size);
+        PhAddJsonObjectUInt64(memoryJson, "type", regionInfo->Type);
+        PhAddJsonObjectUInt64(memoryJson, "protection", regionInfo->Protection);
+        PhAddJsonObjectUInt64(memoryJson, "state", regionInfo->State);
+        PhAddJsonObjectUInt64(memoryJson, "workingSetSize", regionInfo->WorkingSetSize);
+
+        PhAddJsonArrayObject(jsonArray, memoryJson);
+    }
+
+    return jsonArray;
+}
+
+PVOID McpSerializeHandleList(
+    _In_ PMCP_HANDLE_LIST HandleList
+    )
+{
+    PVOID jsonArray;
+    ULONG i;
+
+    if (!HandleList)
+        return NULL;
+
+    // Step 1: Create JSON array with NULL check
+    jsonArray = PhCreateJsonArray();
+    if (!jsonArray)
+        return NULL;
+
+    for (i = 0; i < HandleList->Count; i++)
+    {
+        PVOID handleJson;
+        PMCP_HANDLE_INFO handleInfo = &HandleList->Handles[i];
+
+        handleJson = PhCreateJsonObject();
+        if (!handleJson)
+        {
+            PhFreeJsonObject(jsonArray);
+            return NULL;
+        }
+
+        PhAddJsonObjectUInt64(handleJson, "handleValue", HandleToUlong(handleInfo->HandleValue));
+        PhAddJsonObjectUInt64(handleJson, "handleType", handleInfo->HandleType);
+        PhAddJsonObjectUInt64(handleJson, "accessMask", handleInfo->AccessMask);
+        PhAddJsonObjectUInt64(handleJson, "processId", HandleToUlong(handleInfo->ProcessId));
+
+        if (!McpAddUtf16JsonField(handleJson, "objectName", handleInfo->ObjectName))
+        {
+            PhFreeJsonObject(handleJson);
+            PhFreeJsonObject(jsonArray);
+            return NULL;
+        }
+
+        PhAddJsonArrayObject(jsonArray, handleJson);
     }
 
     return jsonArray;

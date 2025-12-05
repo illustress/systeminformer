@@ -75,8 +75,54 @@
     "numberOfHandles": {
       "type": "integer",
       "description": "Number of handles"
+    },
+    "peakWorkingSetSize": {
+      "type": "integer",
+      "description": "Peak working set size in bytes"
+    },
+    "peakVirtualSize": {
+      "type": "integer",
+      "description": "Peak virtual size in bytes"
+    },
+    "peakPageFileUsage": {
+      "type": "integer",
+      "description": "Peak page file usage in bytes"
+    },
+    "pageFaultCount": {
+      "type": "integer",
+      "description": "Page fault count"
+    },
+    "virtualSize": {
+      "type": "integer",
+      "description": "Virtual size in bytes"
+    },
+    "pageFileUsage": {
+      "type": "integer",
+      "description": "Page file usage in bytes"
+    },
+    "readOperationCount": {
+      "type": "integer",
+      "description": "I/O read operation count"
+    },
+    "writeOperationCount": {
+      "type": "integer",
+      "description": "I/O write operation count"
+    },
+    "readTransferCount": {
+      "type": "integer",
+      "description": "I/O read transfer count in bytes"
+    },
+    "writeTransferCount": {
+      "type": "integer",
+      "description": "I/O write transfer count in bytes"
+    },
+    "environment": {
+      "type": "array",
+      "description": "Environment variables (only included if includeEnvironment parameter is set)",
+      "items": {
+        "type": "string"
+      }
     }
   },
   "required": ["processId", "processName"]
 }
-

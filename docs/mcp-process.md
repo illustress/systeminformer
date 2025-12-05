@@ -9,7 +9,11 @@ The System Informer MCP server exposes process inspection capabilities through t
 The initial implementation (MVP) provides:
 
 - **Process enumeration**: List all running processes
-- **Process details**: Get detailed information about specific processes
+- **Process details**: Get detailed information about specific processes (with optional environment variables)
+- **Thread enumeration**: List all threads for a process
+- **Module enumeration**: List all loaded modules/DLLs for a process
+- **Memory region enumeration**: List all memory regions for a process
+- **Handle enumeration**: List all open handles for a process
 - **JSON-RPC 2.0**: Standard protocol over stdio
 - **JSON schemas**: Validated response formats
 
@@ -18,7 +22,6 @@ The initial implementation (MVP) provides:
 - Network connection introspection
 - Service control operations
 - Write operations (terminate, suspend, resume, etc.)
-- Thread, module, memory region, or handle enumeration
 - Authentication and authorization
 - Multi-transport support
 
@@ -39,10 +42,11 @@ The initial implementation (MVP) provides:
    - Outputs schema-compliant JSON
 
 3. **Tool Handlers** (`tool_handlers.c`)
-   - Parse MCP request parameters
+   - Parse MCP request parameters using shared helpers
    - Invoke SDK wrapper functions
    - Serialize results
    - Package JSON-RPC responses
+   - Shared parameter parsing helpers ensure consistent validation across all tools
 
 ### Server Loop
 
@@ -80,20 +84,53 @@ The Content-Length header specifies the exact number of bytes in the JSON body. 
 - `PhGetProcessImageFileName*()` - Get executable path
 - `PhGetProcessCommandLine()` - Get command line
 - `PhGetProcessPriorityClass()` - Get priority class
+- `PhGetProcessEnvironment()` - Get process environment block (requires PROCESS_VM_READ)
+- `PhEnumProcessEnvironmentVariables()` - Enumerate environment variables
+
+### Thread Operations
+
+- `PhOpenProcess()` - Open process handle (PROCESS_QUERY_INFORMATION | PROCESS_VM_READ)
+- `PhEnumNextThread()` - Enumerate threads with callback
+- `PhGetThreadBasicInformation()` - Get thread basic info
+- `PhGetThreadTimes()` - Get thread CPU times
+
+### Module Operations
+
+- `PhEnumProcessModulesEx()` - Enumerate process modules with callback
+- Supports mapped file name resolution via flags
+
+### Memory Operations
+
+- `PhQueryMemoryItemList()` - Query memory regions with flags
+  - `PH_QUERY_MEMORY_REGION_TYPE` - Include region type information
+  - `PH_QUERY_MEMORY_WS_COUNTERS` - Include working set counters
+
+### Handle Operations
+
+- `PhEnumHandlesGeneric()` - Primary method for handle enumeration (process-specific with snapshot)
+- `PhEnumProcessHandles()` - Fallback method (Windows 8+, process-specific)
+- `PhGetHandleInformation()` - Get handle object name and type
+- May require `SeDebugPrivilege` for cross-process handle enumeration
 
 ### Data Structures
 
 - `PH_PROCESS_ITEM` - System Informer process structure
 - `MCP_PROCESS_INFO` - Neutral process structure for serialization
+- `MCP_THREAD_LIST`, `MCP_MODULE_LIST`, `MCP_MEMORY_LIST`, `MCP_HANDLE_LIST` - Container structures
+- `MCP_THREAD_INFO`, `MCP_MODULE_INFO`, `MCP_MEMORY_REGION_INFO`, `MCP_HANDLE_INFO` - Per-record structures
 
 ## Schema Validation
 
 JSON schemas are located in `tools/McpServer/schemas/`:
 
-- `process_info.json` - Individual process schema
+- `process_info.json` - Individual process schema (includes enhanced fields: peak memory, page faults, I/O counters, optional environment array)
 - `process_list.json` - Process list array schema
+- `thread_info.json` - Thread information schema
+- `module_info.json` - Module/DLL information schema
+- `memory_region_info.json` - Memory region information schema
+- `handle_info.json` - Handle information schema
 
-Schemas follow JSON Schema Draft 7 and can be validated using standard tools.
+Schemas follow JSON Schema Draft 7 and can be validated using standard tools. Schemas are automatically copied to the output directory during build.
 
 ## Example Usage
 
@@ -115,9 +152,62 @@ Schemas follow JSON Schema Draft 7 and can be validated using standard tools.
   "jsonrpc": "2.0",
   "method": "get_process_details",
   "params": {
-    "processId": 1234
+    "processId": 1234,
+    "includeEnvironment": false
   },
   "id": 2
+}
+```
+
+### List Threads
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "list_threads",
+  "params": {
+    "processId": 1234
+  },
+  "id": 3
+}
+```
+
+### List Modules
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "list_modules",
+  "params": {
+    "processId": 1234
+  },
+  "id": 4
+}
+```
+
+### List Memory Regions
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "list_memory_regions",
+  "params": {
+    "processId": 1234
+  },
+  "id": 5
+}
+```
+
+### List Handles
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "list_handles",
+  "params": {
+    "processId": 1234
+  },
+  "id": 6
 }
 ```
 
@@ -174,16 +264,34 @@ $request | .\McpServer.exe
 **Example using a proper MCP client:**
 The server is designed to work with standard MCP clients that handle Content-Length framing automatically. Direct pipe testing requires manual header construction.
 
+## Access Rights and Privileges
+
+### Process Access Rights
+
+Most operations require:
+- `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ` (preferred)
+- Falls back to `PROCESS_QUERY_LIMITED_INFORMATION` when full access is unavailable
+
+### Thread Access Rights
+
+- `THREAD_QUERY_INFORMATION` - Required for thread enumeration
+
+### Handle Enumeration
+
+- Primary: `PhEnumHandlesGeneric` with snapshot (process-specific, requires `PROCESS_QUERY_INFORMATION`)
+- Fallback: `PhEnumProcessHandles` (Windows 8+, requires `PROCESS_QUERY_INFORMATION`)
+- May require `SeDebugPrivilege` for cross-process handle enumeration
+- Returns `STATUS_PRIVILEGE_NOT_HELD` if access is denied
+
+### Environment Variables
+
+- Requires `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ` access
+- Only included when `includeEnvironment` parameter is explicitly set to `true`
+- Can be large, so opt-in design avoids unnecessary performance cost
+
 ## Future Enhancements
 
-1. **Additional Tools**
-
-   - `list_threads` - Enumerate process threads
-   - `list_modules` - List loaded DLLs
-   - `list_memory_regions` - Memory region information
-   - `list_handles` - Open handles enumeration
-
-2. **Filtering and Pagination**
+1. **Filtering and Pagination**
 
    - Filter by process name, user, session
    - Limit result count

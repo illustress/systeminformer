@@ -21,12 +21,36 @@ set(SOURCES
 )
 source_group("Source Files" FILES ${SOURCES})
 
+set(SCHEMAS
+    "schemas/process_info.json"
+    "schemas/process_list.json"
+    "schemas/thread_info.json"
+    "schemas/module_info.json"
+    "schemas/memory_region_info.json"
+    "schemas/handle_info.json"
+)
+source_group("Schemas" FILES ${SCHEMAS})
+
 set(ALL_FILES
     ${HEADERS}
     ${SOURCES}
+    ${SCHEMAS}
 )
 
 si_add_executable(McpServer ${ALL_FILES})
+
+# Copy schemas to output directory alongside executable at build time
+# Use POST_BUILD so generator expressions ($<CONFIG>) are evaluated correctly
+foreach(SCHEMA ${SCHEMAS})
+    get_filename_component(SCHEMA_NAME ${SCHEMA} NAME)
+    add_custom_command(TARGET McpServer POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:McpServer>/schemas"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/${SCHEMA}"
+            "$<TARGET_FILE_DIR:McpServer>/schemas/${SCHEMA_NAME}"
+        COMMENT "Copying schema ${SCHEMA_NAME} to output directory"
+    )
+endforeach()
 
 # Override subsystem to CONSOLE (si_add_executable sets it to WINDOWS)
 # Remove the WINDOWS subsystem and add CONSOLE
