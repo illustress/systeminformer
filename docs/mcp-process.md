@@ -269,6 +269,7 @@ The server is designed to work with standard MCP clients that handle Content-Len
 ### Process Access Rights
 
 Most operations require:
+
 - `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ` (preferred)
 - Falls back to `PROCESS_QUERY_LIMITED_INFORMATION` when full access is unavailable
 
@@ -297,13 +298,13 @@ Most operations require:
    - Limit result count
    - Cursor-based pagination
 
-3. **Security**
+2. **Security**
 
    - Authentication tokens
    - Role-based access control
    - Audit logging
 
-4. **Transport Options**
+3. **Transport Options**
    - HTTP/HTTPS server
    - WebSocket support
    - Named pipes
