@@ -1192,6 +1192,327 @@ static NTSTATUS McpToolGetWindowTree(
     return STATUS_SUCCESS;
 }
 
+// Tool handler: query_module_exports
+static NTSTATUS McpToolQueryModuleExports(
+    _In_ PVOID RequestParams,
+    _Out_ PVOID* Response
+    )
+{
+    NTSTATUS status;
+    HANDLE processId;
+    PVOID baseAddress = NULL;
+    PPH_STRING modulePath = NULL;
+    MCP_MODULE_EXPORT_LIST exportList;
+    PVOID resultObject = NULL;
+    PVOID modulePathObj;
+
+    memset(&exportList, 0, sizeof(exportList));
+
+    // Step 1: Parse parameters
+    status = McpParseProcessIdParam(RequestParams, &processId);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    status = McpParseHexAddressParam(RequestParams, "baseAddress", &baseAddress);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    modulePathObj = PhGetJsonObject(RequestParams, "modulePath");
+    if (modulePathObj)
+    {
+        modulePath = PhGetJsonObjectString(modulePathObj);
+    }
+
+    // Step 2: Query exports
+    status = McpQueryModuleExports(processId, baseAddress, modulePath, &exportList);
+    if (modulePath)
+        PhDereferenceObject(modulePath);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    // Step 3: Serialize to JSON
+    resultObject = McpSerializeModuleExportList(&exportList);
+
+    // Free export list
+    McpFreeModuleExportList(&exportList);
+
+    if (!resultObject)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    *Response = resultObject;
+    return STATUS_SUCCESS;
+}
+
+// Tool handler: query_module_imports
+static NTSTATUS McpToolQueryModuleImports(
+    _In_ PVOID RequestParams,
+    _Out_ PVOID* Response
+    )
+{
+    NTSTATUS status;
+    HANDLE processId;
+    PVOID baseAddress = NULL;
+    PPH_STRING modulePath = NULL;
+    BOOLEAN includeDelayImports = FALSE;
+    MCP_MODULE_IMPORT_LIST importList;
+    PVOID resultObject = NULL;
+    PVOID modulePathObj;
+
+    memset(&importList, 0, sizeof(importList));
+
+    // Step 1: Parse parameters
+    status = McpParseProcessIdParam(RequestParams, &processId);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    status = McpParseHexAddressParam(RequestParams, "baseAddress", &baseAddress);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    modulePathObj = PhGetJsonObject(RequestParams, "modulePath");
+    if (modulePathObj)
+    {
+        modulePath = PhGetJsonObjectString(modulePathObj);
+    }
+
+    includeDelayImports = McpParseBooleanParam(RequestParams, "includeDelayImports", FALSE);
+
+    // Step 2: Query imports
+    status = McpQueryModuleImports(processId, baseAddress, modulePath, includeDelayImports, &importList);
+    if (modulePath)
+        PhDereferenceObject(modulePath);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    // Step 3: Serialize to JSON
+    resultObject = McpSerializeModuleImportList(&importList);
+
+    // Free import list
+    McpFreeModuleImportList(&importList);
+
+    if (!resultObject)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    *Response = resultObject;
+    return STATUS_SUCCESS;
+}
+
+// Tool handler: capture_thread_stack
+static NTSTATUS McpToolCaptureThreadStack(
+    _In_ PVOID RequestParams,
+    _Out_ PVOID* Response
+    )
+{
+    NTSTATUS status;
+    HANDLE processId;
+    HANDLE threadId = NULL;
+    ULONG maxFrames = 64;
+    BOOLEAN includeSymbols = FALSE;
+    MCP_STACK_TRACE_LIST stackTraceList;
+    PVOID resultObject = NULL;
+    PVOID threadIdObj;
+    PVOID maxFramesObj;
+    ULONGLONG threadIdValue;
+
+    memset(&stackTraceList, 0, sizeof(stackTraceList));
+
+    // Step 1: Parse parameters
+    status = McpParseProcessIdParam(RequestParams, &processId);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    threadIdObj = PhGetJsonObject(RequestParams, "threadId");
+    if (threadIdObj)
+    {
+        threadIdValue = PhGetJsonUInt64Object(threadIdObj);
+        if (threadIdValue > ULONG_MAX)
+            return STATUS_INVALID_PARAMETER;
+        threadId = UlongToHandle((ULONG)threadIdValue);
+    }
+
+    maxFramesObj = PhGetJsonObject(RequestParams, "maxFrames");
+    if (maxFramesObj)
+    {
+        ULONG parsedMaxFrames = (ULONG)PhGetJsonUInt64Object(maxFramesObj);
+        if (parsedMaxFrames > 0 && parsedMaxFrames <= 256)
+        {
+            maxFrames = parsedMaxFrames;
+        }
+    }
+
+    includeSymbols = McpParseBooleanParam(RequestParams, "includeSymbols", FALSE);
+
+    // Step 2: Capture stack trace
+    status = McpCaptureThreadStack(processId, threadId, maxFrames, includeSymbols, &stackTraceList);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    // Step 3: Serialize to JSON
+    resultObject = McpSerializeStackTraceList(&stackTraceList);
+
+    // Free stack trace list
+    McpFreeStackTraceList(&stackTraceList);
+
+    if (!resultObject)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    *Response = resultObject;
+    return STATUS_SUCCESS;
+}
+
+// Tool handler: monitor_process_events
+static NTSTATUS McpToolMonitorProcessEvents(
+    _In_ PVOID RequestParams,
+    _Out_ PVOID* Response
+    )
+{
+    NTSTATUS status;
+    PPH_STRING nameFilter = NULL;
+    ULONG sessionFilter = 0;
+    PPH_STRING* eventTypes = NULL;
+    ULONG eventTypeCount = 0;
+    ULONG durationSeconds = 60;
+    MCP_PROCESS_EVENT_LIST eventList;
+    PVOID resultObject = NULL;
+    PVOID filtersObj;
+    PVOID nameFilterObj;
+    PVOID sessionFilterObj;
+    PVOID eventTypesObj;
+    PVOID durationObj;
+    ULONG i;
+
+    memset(&eventList, 0, sizeof(eventList));
+
+    // Step 1: Parse parameters
+    filtersObj = PhGetJsonObject(RequestParams, "filters");
+    if (filtersObj)
+    {
+        nameFilterObj = PhGetJsonObject(filtersObj, "nameFilter");
+        if (nameFilterObj)
+        {
+            nameFilter = PhGetJsonObjectString(nameFilterObj);
+        }
+
+        sessionFilterObj = PhGetJsonObject(filtersObj, "sessionFilter");
+        if (sessionFilterObj)
+        {
+            sessionFilter = (ULONG)PhGetJsonUInt64Object(sessionFilterObj);
+        }
+
+        eventTypesObj = PhGetJsonObject(filtersObj, "eventTypes");
+        if (eventTypesObj && PhGetJsonObjectType(eventTypesObj) == PH_JSON_OBJECT_TYPE_ARRAY)
+        {
+            ULONG arrayLength = PhGetJsonArrayLength(eventTypesObj);
+            if (arrayLength > 0)
+            {
+                eventTypes = PhAllocate(arrayLength * sizeof(PPH_STRING));
+                if (eventTypes)
+                {
+                    for (i = 0; i < arrayLength; i++)
+                    {
+                        PVOID eventTypeObj = PhGetJsonArrayIndexObject(eventTypesObj, i);
+                        if (eventTypeObj)
+                        {
+                            eventTypes[eventTypeCount] = PhGetJsonObjectString(eventTypeObj);
+                            if (eventTypes[eventTypeCount])
+                                eventTypeCount++;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    durationObj = PhGetJsonObject(RequestParams, "duration");
+    if (durationObj)
+    {
+        ULONG parsedDuration = (ULONG)PhGetJsonUInt64Object(durationObj);
+        if (parsedDuration > 0 && parsedDuration <= 3600)
+        {
+            durationSeconds = parsedDuration;
+        }
+    }
+
+    // Step 2: Monitor process events
+    status = McpMonitorProcessEvents(nameFilter, sessionFilter, sessionFilterObj != NULL, eventTypes, eventTypeCount, durationSeconds, &eventList);
+    
+    // Cleanup event types
+    if (eventTypes)
+    {
+        for (i = 0; i < eventTypeCount; i++)
+        {
+            if (eventTypes[i])
+                PhDereferenceObject(eventTypes[i]);
+        }
+        PhFree(eventTypes);
+    }
+    if (nameFilter)
+        PhDereferenceObject(nameFilter);
+
+    if (!NT_SUCCESS(status))
+        return status;
+
+    // Step 3: Serialize to JSON
+    resultObject = McpSerializeProcessEventList(&eventList);
+
+    // Free event list
+    McpFreeProcessEventList(&eventList);
+
+    if (!resultObject)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    *Response = resultObject;
+    return STATUS_SUCCESS;
+}
+
+// Tool handler: dump_token_info
+static NTSTATUS McpToolDumpTokenInfo(
+    _In_ PVOID RequestParams,
+    _Out_ PVOID* Response
+    )
+{
+    NTSTATUS status;
+    HANDLE processId;
+    BOOLEAN includeGroups = FALSE;
+    BOOLEAN includePrivileges = FALSE;
+    BOOLEAN includeAppContainer = FALSE;
+    MCP_TOKEN_INFO tokenInfo;
+    PVOID resultObject = NULL;
+    PVOID flagsObj;
+
+    memset(&tokenInfo, 0, sizeof(tokenInfo));
+
+    // Step 1: Parse parameters
+    status = McpParseProcessIdParam(RequestParams, &processId);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    flagsObj = PhGetJsonObject(RequestParams, "flags");
+    if (flagsObj)
+    {
+        includeGroups = McpParseBooleanParam(flagsObj, "includeGroups", FALSE);
+        includePrivileges = McpParseBooleanParam(flagsObj, "includePrivileges", FALSE);
+        includeAppContainer = McpParseBooleanParam(flagsObj, "includeAppContainer", FALSE);
+    }
+
+    // Step 2: Dump token info
+    status = McpDumpTokenInfo(processId, includeGroups, includePrivileges, includeAppContainer, &tokenInfo);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    // Step 3: Serialize to JSON
+    resultObject = McpSerializeTokenInfo(&tokenInfo);
+
+    // Free token info
+    McpFreeTokenInfo(&tokenInfo);
+
+    if (!resultObject)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    *Response = resultObject;
+    return STATUS_SUCCESS;
+}
+
 VOID McpRegisterAllTools(
     VOID
     )
@@ -1298,5 +1619,35 @@ VOID McpRegisterAllTools(
     registration.Name = "get_window_tree";
     registration.Description = "Return top-level windows, styles, titles, and Z-order for GUI processes";
     registration.Handler = McpToolGetWindowTree;
+    McpServerRegisterTool(&registration);
+
+    // Register query_module_exports
+    registration.Name = "query_module_exports";
+    registration.Description = "Dump export table (name/ordinal/address) from a module";
+    registration.Handler = McpToolQueryModuleExports;
+    McpServerRegisterTool(&registration);
+
+    // Register query_module_imports
+    registration.Name = "query_module_imports";
+    registration.Description = "List imported DLLs and their functions from a module";
+    registration.Handler = McpToolQueryModuleImports;
+    McpServerRegisterTool(&registration);
+
+    // Register capture_thread_stack
+    registration.Name = "capture_thread_stack";
+    registration.Description = "Capture stack traces for one or all threads in a process (requires SeDebugPrivilege, KPH recommended)";
+    registration.Handler = McpToolCaptureThreadStack;
+    McpServerRegisterTool(&registration);
+
+    // Register monitor_process_events
+    registration.Name = "monitor_process_events";
+    registration.Description = "Subscribe to process start/exit notifications (with filters, polling-based)";
+    registration.Handler = McpToolMonitorProcessEvents;
+    McpServerRegisterTool(&registration);
+
+    // Register dump_token_info
+    registration.Name = "dump_token_info";
+    registration.Description = "Return process security token data (integrity level, privileges, groups, AppContainer)";
+    registration.Handler = McpToolDumpTokenInfo;
     McpServerRegisterTool(&registration);
 }

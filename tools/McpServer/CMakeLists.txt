@@ -35,6 +35,11 @@ set(SCHEMAS
     "schemas/service_info.json"
     "schemas/window_info.json"
     "schemas/module_search_result.json"
+    "schemas/module_export_info.json"
+    "schemas/module_import_info.json"
+    "schemas/stack_trace_info.json"
+    "schemas/process_event_info.json"
+    "schemas/token_info.json"
 )
 source_group("Schemas" FILES ${SCHEMAS})
 

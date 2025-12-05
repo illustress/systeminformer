@@ -1,0 +1,41 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "title": "Process Event Information",
+  "description": "Process creation or exit event information",
+  "properties": {
+    "events": {
+      "type": "array",
+      "description": "Array of process events",
+      "items": {
+        "type": "object",
+        "properties": {
+          "eventType": {
+            "type": "string",
+            "enum": ["create", "exit"],
+            "description": "Event type: 'create' for process creation, 'exit' for process termination"
+          },
+          "processId": {
+            "type": "integer",
+            "description": "Process ID"
+          },
+          "processName": {
+            "type": "string",
+            "description": "Process name"
+          },
+          "parentProcessId": {
+            "type": "integer",
+            "description": "Parent process ID"
+          },
+          "createTime": {
+            "type": "integer",
+            "description": "Process creation time (FILETIME, 100-nanosecond intervals since 1601-01-01)"
+          }
+        },
+        "required": ["eventType", "processId", "processName", "parentProcessId", "createTime"]
+      }
+    }
+  },
+  "required": ["events"]
+}
+

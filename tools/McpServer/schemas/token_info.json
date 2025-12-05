@@ -1,0 +1,112 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "title": "Token Information",
+  "description": "Security token information for a process",
+  "properties": {
+    "userSid": {
+      "type": "string",
+      "description": "User SID"
+    },
+    "userName": {
+      "type": ["string", "null"],
+      "description": "User name, or null if not resolved"
+    },
+    "ownerSid": {
+      "type": "string",
+      "description": "Owner SID"
+    },
+    "ownerName": {
+      "type": ["string", "null"],
+      "description": "Owner name, or null if not resolved"
+    },
+    "primaryGroupSid": {
+      "type": "string",
+      "description": "Primary group SID"
+    },
+    "primaryGroupName": {
+      "type": ["string", "null"],
+      "description": "Primary group name, or null if not resolved"
+    },
+    "groups": {
+      "type": ["array", "null"],
+      "description": "Array of group SIDs (null if includeGroups was false)",
+      "items": {
+        "type": "object",
+        "properties": {
+          "sid": {
+            "type": "string",
+            "description": "Group SID"
+          },
+          "name": {
+            "type": ["string", "null"],
+            "description": "Group name, or null if not resolved"
+          },
+          "attributes": {
+            "type": "integer",
+            "description": "Group attributes (SE_GROUP_* flags)"
+          }
+        },
+        "required": ["sid", "attributes"]
+      }
+    },
+    "privileges": {
+      "type": ["array", "null"],
+      "description": "Array of privileges (null if includePrivileges was false)",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Privilege name (e.g., 'SeDebugPrivilege')"
+          },
+          "attributes": {
+            "type": "integer",
+            "description": "Privilege attributes (SE_PRIVILEGE_ENABLED, etc.)"
+          }
+        },
+        "required": ["name", "attributes"]
+      }
+    },
+    "integrityLevel": {
+      "type": "integer",
+      "description": "Integrity level (PH_INTEGRITY_LEVEL enum)"
+    },
+    "integrityLevelString": {
+      "type": "string",
+      "description": "Integrity level string (e.g., 'S-1-16-8192' for Medium)"
+    },
+    "elevationType": {
+      "type": "integer",
+      "description": "Token elevation type (TOKEN_ELEVATION_TYPE enum)"
+    },
+    "isElevated": {
+      "type": "boolean",
+      "description": "Whether token is elevated"
+    },
+    "appContainerSid": {
+      "type": ["string", "null"],
+      "description": "AppContainer SID (Windows 8+), or null if not AppContainer or Windows < 8"
+    },
+    "capabilities": {
+      "type": ["array", "null"],
+      "description": "Array of AppContainer capabilities (Windows 8+), or null if not AppContainer or Windows < 8",
+      "items": {
+        "type": "object",
+        "properties": {
+          "sid": {
+            "type": "string",
+            "description": "Capability SID"
+          },
+          "attributes": {
+            "type": "integer",
+            "description": "Capability attributes"
+          }
+        },
+        "required": ["sid", "attributes"]
+      }
+    }
+  },
+  "required": ["userSid", "ownerSid", "primaryGroupSid", "integrityLevel", "integrityLevelString", "elevationType", "isElevated"]
+}
+
