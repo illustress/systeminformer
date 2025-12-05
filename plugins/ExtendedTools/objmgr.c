@@ -1585,7 +1585,7 @@ NTSTATUS EtObjectManagerOpenHandle(
         case EtObjectAlpcPort:
             {
                 static PH_INITONCE initOnce = PH_INITONCE_INIT;
-                static typeof(&NtAlpcConnectPortEx) NtAlpcConnectPortEx_I = NULL;
+                static PVOID NtAlpcConnectPortEx_I = NULL;
                 LARGE_INTEGER timeout;
 
                 if (PhBeginInitOnce(&initOnce))
@@ -1602,7 +1602,21 @@ NTSTATUS EtObjectManagerOpenHandle(
                 {
                     if (NtAlpcConnectPortEx_I)
                     {
-                        status = NtAlpcConnectPortEx_I(
+                        typedef NTSTATUS (NTAPI *PNTALPCCONNECTPORTEX)(
+                            _Out_ PHANDLE PortHandle,
+                            _In_ POBJECT_ATTRIBUTES ConnectionPortObjectAttributes,
+                            _In_opt_ POBJECT_ATTRIBUTES ClientPortObjectAttributes,
+                            _In_opt_ PALPC_PORT_ATTRIBUTES PortAttributes,
+                            _In_ ULONG Flags,
+                            _In_opt_ PSECURITY_DESCRIPTOR ServerSecurityRequirements,
+                            _Inout_updates_bytes_to_opt_(*BufferLength, *BufferLength) PPORT_MESSAGE ConnectionMessage,
+                            _Inout_opt_ PSIZE_T BufferLength,
+                            _Inout_opt_ PALPC_MESSAGE_ATTRIBUTES OutMessageAttributes,
+                            _Inout_opt_ PALPC_MESSAGE_ATTRIBUTES InMessageAttributes,
+                            _In_opt_ PLARGE_INTEGER Timeout
+                            );
+
+                        status = ((PNTALPCCONNECTPORTEX)NtAlpcConnectPortEx_I)(
                             Handle,
                             &objectAttributes,
                             NULL,
@@ -1755,7 +1769,7 @@ NTSTATUS EtObjectManagerOpenHandle(
         case EtObjectWindowStation:
             {
                 static PH_INITONCE initOnce = PH_INITONCE_INIT;
-                static typeof(&NtUserOpenWindowStation) NtUserOpenWindowStation_I = NULL;
+                static PVOID NtUserOpenWindowStation_I = NULL;
                 HANDLE windowStationHandle;
 
                 if (PhBeginInitOnce(&initOnce))
@@ -1766,7 +1780,12 @@ NTSTATUS EtObjectManagerOpenHandle(
 
                 if (NtUserOpenWindowStation_I)
                 {
-                    if (windowStationHandle = NtUserOpenWindowStation_I(&objectAttributes, DesiredAccess))
+                    typedef HWINSTA (NTAPI *PNTUSEROPENWINDOWSTATION)(
+                        _In_ POBJECT_ATTRIBUTES ObjectAttributes,
+                        _In_ ACCESS_MASK DesiredAccess
+                        );
+
+                    if (windowStationHandle = ((PNTUSEROPENWINDOWSTATION)NtUserOpenWindowStation_I)(&objectAttributes, DesiredAccess))
                     {
                         *Handle = windowStationHandle;
                         status = STATUS_SUCCESS;
@@ -1808,7 +1827,7 @@ NTSTATUS EtObjectManagerOpenHandle(
         case EtObjectMemoryPartition:
             {
                 static PH_INITONCE initOnce = PH_INITONCE_INIT;
-                static typeof(&NtOpenPartition) NtOpenPartition_I = NULL;
+                static PVOID NtOpenPartition_I = NULL;
 
                 if (PhBeginInitOnce(&initOnce))
                 {
@@ -1818,14 +1837,20 @@ NTSTATUS EtObjectManagerOpenHandle(
 
                 if (NtOpenPartition_I)
                 {
-                    status = NtOpenPartition_I(Handle, DesiredAccess, &objectAttributes);
+                    typedef NTSTATUS (NTAPI *PNTOPENPARTITION)(
+                        _Out_ PHANDLE PartitionHandle,
+                        _In_ ACCESS_MASK DesiredAccess,
+                        _In_ POBJECT_ATTRIBUTES ObjectAttributes
+                        );
+
+                    status = ((PNTOPENPARTITION)NtOpenPartition_I)(Handle, DesiredAccess, &objectAttributes);
                 }
             }
             break;
         case EtObjectCpuPartition:
             {
                 static PH_INITONCE initOnce = PH_INITONCE_INIT;
-                static typeof(&NtOpenCpuPartition) NtOpenCpuPartition_I = NULL;
+                static PVOID NtOpenCpuPartition_I = NULL;
 
                 if (PhBeginInitOnce(&initOnce))
                 {
@@ -1835,7 +1860,13 @@ NTSTATUS EtObjectManagerOpenHandle(
 
                 if (NtOpenCpuPartition_I)
                 {
-                    status = NtOpenCpuPartition_I(Handle, DesiredAccess, &objectAttributes);
+                    typedef NTSTATUS (NTAPI *PNTOPENCPUPARTITION)(
+                        _Out_ PHANDLE CpuPartitionHandle,
+                        _In_ ACCESS_MASK DesiredAccess,
+                        _In_opt_ POBJECT_ATTRIBUTES ObjectAttributes
+                        );
+
+                    status = ((PNTOPENCPUPARTITION)NtOpenCpuPartition_I)(Handle, DesiredAccess, &objectAttributes);
                 }
             }
             break;

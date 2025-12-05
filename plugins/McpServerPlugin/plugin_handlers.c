@@ -42,6 +42,154 @@ BOOLEAN PhPrivilegeCheck(
 #include "../../tools/thirdparty/jsonc/json_object.h"
 #include "plugin_handlers.h"
 
+// Local copies of configuration and enum name tables required by this plugin.
+// These prevent unresolved externals when linking against the CMake-based build,
+// while runtime Windows version checks use PhWindowsVersion (SDK callback).
+ULONG WindowsVersion = WINDOWS_ANCIENT;
+
+CONST PH_STRINGREF PhKThreadStateNames[] =
+{
+    PH_STRINGREF_INIT(L"Initialized"),
+    PH_STRINGREF_INIT(L"Ready"),
+    PH_STRINGREF_INIT(L"Running"),
+    PH_STRINGREF_INIT(L"Standby"),
+    PH_STRINGREF_INIT(L"Terminated"),
+    PH_STRINGREF_INIT(L"Waiting"),
+    PH_STRINGREF_INIT(L"Transition"),
+    PH_STRINGREF_INIT(L"DeferredReady"),
+    PH_STRINGREF_INIT(L"GateWait"),
+    PH_STRINGREF_INIT(L"WaitingForProcessInSwap"),
+};
+
+CONST PH_STRINGREF PhKWaitReasonNames[] =
+{
+    PH_STRINGREF_INIT(L"Executive"),
+    PH_STRINGREF_INIT(L"FreePage"),
+    PH_STRINGREF_INIT(L"PageIn"),
+    PH_STRINGREF_INIT(L"PoolAllocation"),
+    PH_STRINGREF_INIT(L"DelayExecution"),
+    PH_STRINGREF_INIT(L"Suspended"),
+    PH_STRINGREF_INIT(L"UserRequest"),
+    PH_STRINGREF_INIT(L"WrExecutive"),
+    PH_STRINGREF_INIT(L"WrFreePage"),
+    PH_STRINGREF_INIT(L"WrPageIn"),
+    PH_STRINGREF_INIT(L"WrPoolAllocation"),
+    PH_STRINGREF_INIT(L"WrDelayExecution"),
+    PH_STRINGREF_INIT(L"WrSuspended"),
+    PH_STRINGREF_INIT(L"WrUserRequest"),
+    PH_STRINGREF_INIT(L"WrEventPair"),
+    PH_STRINGREF_INIT(L"WrQueue"),
+    PH_STRINGREF_INIT(L"WrLpcReceive"),
+    PH_STRINGREF_INIT(L"WrLpcReply"),
+    PH_STRINGREF_INIT(L"WrVirtualMemory"),
+    PH_STRINGREF_INIT(L"WrPageOut"),
+    PH_STRINGREF_INIT(L"WrRendezvous"),
+    PH_STRINGREF_INIT(L"WrKeyedEvent"),
+    PH_STRINGREF_INIT(L"WrTerminated"),
+    PH_STRINGREF_INIT(L"WrProcessInSwap"),
+    PH_STRINGREF_INIT(L"WrCpuRateControl"),
+    PH_STRINGREF_INIT(L"WrCalloutStack"),
+    PH_STRINGREF_INIT(L"WrKernel"),
+    PH_STRINGREF_INIT(L"WrResource"),
+    PH_STRINGREF_INIT(L"WrPushLock"),
+    PH_STRINGREF_INIT(L"WrMutex"),
+    PH_STRINGREF_INIT(L"WrQuantumEnd"),
+    PH_STRINGREF_INIT(L"WrDispatchInt"),
+    PH_STRINGREF_INIT(L"WrPreempted"),
+    PH_STRINGREF_INIT(L"WrYieldExecution"),
+    PH_STRINGREF_INIT(L"WrFastMutex"),
+    PH_STRINGREF_INIT(L"WrGuardedMutex"),
+    PH_STRINGREF_INIT(L"WrRundown"),
+    PH_STRINGREF_INIT(L"WrAlertByThreadId"),
+    PH_STRINGREF_INIT(L"WrDeferredPreempt"),
+    PH_STRINGREF_INIT(L"WrPhysicalFault"),
+    PH_STRINGREF_INIT(L"WrIoRing"),
+    PH_STRINGREF_INIT(L"WrMdlCache"),
+    PH_STRINGREF_INIT(L"WrRcu"),
+};
+
+// Helper: Map thread state and wait reason codes to human-readable names.
+static PPH_STRING McpGetThreadStateString(
+    _In_ ULONG ThreadState
+    )
+{
+    static const PCWSTR threadStateNames[] =
+    {
+        L"Initialized",
+        L"Ready",
+        L"Running",
+        L"Standby",
+        L"Terminated",
+        L"Waiting",
+        L"Transition",
+        L"DeferredReady",
+        L"GateWait",
+        L"WaitingForProcessInSwap"
+    };
+
+    if (ThreadState >= ARRAYSIZE(threadStateNames))
+        return NULL;
+
+    return PhCreateString(threadStateNames[ThreadState]);
+}
+
+static PPH_STRING McpGetWaitReasonString(
+    _In_ ULONG WaitReason
+    )
+{
+    static const PCWSTR waitReasonNames[] =
+    {
+        L"Executive",
+        L"FreePage",
+        L"PageIn",
+        L"PoolAllocation",
+        L"DelayExecution",
+        L"Suspended",
+        L"UserRequest",
+        L"WrExecutive",
+        L"WrFreePage",
+        L"WrPageIn",
+        L"WrPoolAllocation",
+        L"WrDelayExecution",
+        L"WrSuspended",
+        L"WrUserRequest",
+        L"WrEventPair",
+        L"WrQueue",
+        L"WrLpcReceive",
+        L"WrLpcReply",
+        L"WrVirtualMemory",
+        L"WrPageOut",
+        L"WrRendezvous",
+        L"WrKeyedEvent",
+        L"WrTerminated",
+        L"WrProcessInSwap",
+        L"WrCpuRateControl",
+        L"WrCalloutStack",
+        L"WrKernel",
+        L"WrResource",
+        L"WrPushLock",
+        L"WrMutex",
+        L"WrQuantumEnd",
+        L"WrDispatchInt",
+        L"WrPreempted",
+        L"WrYieldExecution",
+        L"WrFastMutex",
+        L"WrGuardedMutex",
+        L"WrRundown",
+        L"WrAlertByThreadId",
+        L"WrDeferredPreempt",
+        L"WrPhysicalFault",
+        L"WrIoRing",
+        L"WrMdlCache",
+        L"WrRcu"
+    };
+
+    if (WaitReason >= ARRAYSIZE(waitReasonNames))
+        return NULL;
+
+    return PhCreateString(waitReasonNames[WaitReason]);
+}
+
 // Type definitions for handlers (matching tools/McpServer/mcp_process_api.h)
 typedef struct _MCP_PROCESS_INFO
 {
@@ -5885,9 +6033,8 @@ PVOID HandleQueryThreadWaits(
                     PhAddJsonObjectUInt64(waitObject, "threadState", threads[i].ThreadState);
 
                     // Add thread state string.
-                    if (threads[i].ThreadState < (ULONG)MaximumThreadState && PhKThreadStateNames[threads[i].ThreadState].Buffer)
                     {
-                        PPH_STRING stateString = PhCreateString2(&PhKThreadStateNames[threads[i].ThreadState]);
+                        PPH_STRING stateString = McpGetThreadStateString(threads[i].ThreadState);
                         if (stateString)
                         {
                             McpAddUtf16JsonField(waitObject, "threadStateString", stateString);
@@ -5898,17 +6045,12 @@ PVOID HandleQueryThreadWaits(
                             PhAddJsonObject(waitObject, "threadStateString", "");
                         }
                     }
-                    else
-                    {
-                        PhAddJsonObject(waitObject, "threadStateString", "");
-                    }
 
                     PhAddJsonObjectUInt64(waitObject, "waitReason", threads[i].WaitReason);
 
                     // Add wait reason string.
-                    if (threads[i].WaitReason < (ULONG)MaximumWaitReason && PhKWaitReasonNames[threads[i].WaitReason].Buffer)
                     {
-                        PPH_STRING reasonString = PhCreateString2(&PhKWaitReasonNames[threads[i].WaitReason]);
+                        PPH_STRING reasonString = McpGetWaitReasonString(threads[i].WaitReason);
                         if (reasonString)
                         {
                             McpAddUtf16JsonField(waitObject, "waitReasonString", reasonString);
@@ -5918,10 +6060,6 @@ PVOID HandleQueryThreadWaits(
                         {
                             PhAddJsonObject(waitObject, "waitReasonString", "");
                         }
-                    }
-                    else
-                    {
-                        PhAddJsonObject(waitObject, "waitReasonString", "");
                     }
 
                     PhAddJsonObjectUInt64(waitObject, "waitTime", threads[i].WaitTime);
@@ -5950,9 +6088,8 @@ PVOID HandleQueryThreadWaits(
                 PhAddJsonObjectUInt64(waitObject, "threadState", threads[i].ThreadState);
 
                 // Add thread state string.
-                if (threads[i].ThreadState < MaximumThreadState && PhKThreadStateNames[threads[i].ThreadState].Buffer)
                 {
-                    PPH_STRING stateString = PhCreateString2(&PhKThreadStateNames[threads[i].ThreadState]);
+                    PPH_STRING stateString = McpGetThreadStateString(threads[i].ThreadState);
                     if (stateString)
                     {
                         McpAddUtf16JsonField(waitObject, "threadStateString", stateString);
@@ -5963,17 +6100,12 @@ PVOID HandleQueryThreadWaits(
                         PhAddJsonObject(waitObject, "threadStateString", "");
                     }
                 }
-                else
-                {
-                    PhAddJsonObject(waitObject, "threadStateString", "");
-                }
 
                 PhAddJsonObjectUInt64(waitObject, "waitReason", threads[i].WaitReason);
 
                 // Add wait reason string.
-                if (threads[i].WaitReason < MaximumWaitReason && PhKWaitReasonNames[threads[i].WaitReason].Buffer)
                 {
-                    PPH_STRING reasonString = PhCreateString2(&PhKWaitReasonNames[threads[i].WaitReason]);
+                    PPH_STRING reasonString = McpGetWaitReasonString(threads[i].WaitReason);
                     if (reasonString)
                     {
                         McpAddUtf16JsonField(waitObject, "waitReasonString", reasonString);
@@ -5983,10 +6115,6 @@ PVOID HandleQueryThreadWaits(
                     {
                         PhAddJsonObject(waitObject, "waitReasonString", "");
                     }
-                }
-                else
-                {
-                    PhAddJsonObject(waitObject, "waitReasonString", "");
                 }
 
                 PhAddJsonObjectUInt64(waitObject, "waitTime", threads[i].WaitTime);
@@ -6337,7 +6465,7 @@ PVOID HandleDumpTokenInfo(
     if (includeAppContainer)
     {
         // Check Windows version (Windows 8+).
-        if (WindowsVersion >= WINDOWS_8)
+        if (PhWindowsVersion >= WINDOWS_8)
         {
             PH_TOKEN_APPCONTAINER appContainer;
 
@@ -6479,7 +6607,7 @@ PVOID HandleListPerformanceCounters(
     PhAddJsonObjectUInt64(resultObject, "updateIntervalMs", 1000);
 
     // Step 7: Extract network counters if Windows 11+.
-    if (WindowsVersion >= WINDOWS_11_24H2)
+    if (PhWindowsVersion >= WINDOWS_11_24H2)
     {
         PhAddJsonObjectUInt64(resultObject, "bytesSent", processItem->NetworkCounters.BytesOut);
         PhAddJsonObjectUInt64(resultObject, "bytesReceived", processItem->NetworkCounters.BytesIn);
