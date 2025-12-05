@@ -82,37 +82,39 @@ target_link_options(TestListProcesses PRIVATE /SUBSYSTEM:CONSOLE)
 add_dependencies(TestListProcesses McpServerSimple)
 
 # CheckKsiDriver - Test tool to check if KPH driver is loaded
-add_executable(CheckKsiDriver
-    "CheckKsiDriver.c"
-)
-
-target_link_options(CheckKsiDriver PRIVATE /SUBSYSTEM:CONSOLE)
-
-target_include_directories(CheckKsiDriver PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}"
-    "${SI_ROOT}/phnt/include"
-    "${SI_ROOT}/phlib/include"
-    "${SI_ROOT}/kphlib/include"
-    "${SI_ROOT}/SystemInformer/include"
-)
-
-target_link_libraries(CheckKsiDriver
-    phnt
-    phlib
-    kphlib_um
-    SystemInformerSdk
-    ntdll
-    winhttp
-    psapi
-)
-
-add_dependencies(CheckKsiDriver SystemInformerSdk)
-
-add_custom_command(TARGET CheckKsiDriver POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "$<TARGET_FILE:SystemInformerSdk>"
-        "$<TARGET_FILE_DIR:CheckKsiDriver>/SystemInformerSdk.dll"
-    COMMENT "Copying SystemInformerSdk.dll to output directory"
-    DEPENDS SystemInformerSdk
-)
+# Note: SystemInformerSdk target doesn't exist in current build, so this is disabled
+# Uncomment and fix dependencies if SystemInformerSdk is added to the build
+#add_executable(CheckKsiDriver
+#    "CheckKsiDriver.c"
+#)
+#
+#target_link_options(CheckKsiDriver PRIVATE /SUBSYSTEM:CONSOLE)
+#
+#target_include_directories(CheckKsiDriver PRIVATE
+#    "${CMAKE_CURRENT_SOURCE_DIR}"
+#    "${SI_ROOT}/phnt/include"
+#    "${SI_ROOT}/phlib/include"
+#    "${SI_ROOT}/kphlib/include"
+#    "${SI_ROOT}/SystemInformer/include"
+#)
+#
+#target_link_libraries(CheckKsiDriver
+#    phnt
+#    phlib
+#    kphlib_um
+#    SystemInformerSdk
+#    ntdll
+#    winhttp
+#    psapi
+#)
+#
+#add_dependencies(CheckKsiDriver SystemInformerSdk)
+#
+#add_custom_command(TARGET CheckKsiDriver POST_BUILD
+#    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+#        "$<TARGET_FILE:SystemInformerSdk>"
+#        "$<TARGET_FILE_DIR:CheckKsiDriver>/SystemInformerSdk.dll"
+#    COMMENT "Copying SystemInformerSdk.dll to output directory"
+#    DEPENDS SystemInformerSdk
+#)
 
