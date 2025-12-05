@@ -255,12 +255,23 @@ Lists all loaded modules/DLLs for a specific process.
 
 ### `list_memory_regions`
 
-Lists all memory regions for a specific process.
+Lists all memory regions for a specific process with optional pagination, filtering, and condensed output.
 
 **Parameters:**
 - `processId` (required, integer): Process ID (PID)
+- `page` (optional, integer, default: `1`): 1-based page number
+- `pageSize` (optional, integer, default: `100`, max: `1000`): Number of regions per page
+- `filters` (optional, object):
+  - `protection` (array): Allowed protection flags. Accepts numeric values or symbolic names such as `PAGE_READONLY`, `PAGE_READWRITE`, etc.
+  - `state` (array): Allowed state values (numeric or symbolic `MEM_COMMIT`, `MEM_RESERVE`, `MEM_FREE`)
+  - `type` (array): Allowed type values (numeric or symbolic `MEM_PRIVATE`, `MEM_MAPPED`, `MEM_IMAGE`)
+  - `minSize` / `maxSize` (integer): Minimum/maximum region size in bytes
+- `format` (optional, string): `"full"` (default) or `"condensed"` (omits `type` and `workingSetSize`)
+- `summary` (optional, boolean, default: `false`): If `true`, returns aggregated statistics instead of the region list
 
-**Response:** Array of memory region information objects (see `schemas/memory_region_info.json`)
+**Response:** Object containing pagination metadata (`page`, `pageSize`, `count`, `totalCount`) plus either:
+- `regions`: Array of memory region information objects (see `schemas/memory_region_info.json`) when `summary` is `false`
+- Summary fields (`totalRegions`, `sampledRegions`, `totalSize`, `totalWorkingSetSize`, `protectionDistribution`, `stateDistribution`, `typeDistribution`) when `summary` is `true`
 
 **Example Request:**
 ```json
@@ -268,7 +279,15 @@ Lists all memory regions for a specific process.
   "jsonrpc": "2.0",
   "method": "list_memory_regions",
   "params": {
-    "processId": 1234
+    "processId": 1234,
+    "page": 2,
+    "pageSize": 50,
+    "filters": {
+      "protection": ["PAGE_EXECUTE_READ"],
+      "state": ["MEM_COMMIT"],
+      "minSize": 4096
+    },
+    "format": "condensed"
   },
   "id": 5
 }
@@ -674,4 +693,3 @@ Tool handlers use shared helper functions (`McpParseProcessIdParam`, `McpParseBo
 - Additional transports (HTTP, WebSocket)
 - Process termination and other write operations
 - Real-time monitoring and event notifications
-

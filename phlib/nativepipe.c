@@ -950,22 +950,26 @@ NTSTATUS PhDefaultNpAcl(
         if (NT_SUCCESS(PhGetTokenAppContainerSid(NtCurrentThreadEffectiveToken(), &tokenAppContainer)))
         {
             if (RtlGetAppContainerSidType_Import())
-    #ifdef _MSC_VER
-            typedef VOID (NTAPI *PRTL_GET_APP_CONTAINER_SID_TYPE)(_In_ PSID, _Out_ PAPPCONTAINER_SID_TYPE);
-            ((PRTL_GET_APP_CONTAINER_SID_TYPE)RtlGetAppContainerSidType_Import())(tokenAppContainer.AppContainer.Sid, &appContainerSidType);
+            {
+#ifdef _MSC_VER
+                typedef VOID (NTAPI *PRTL_GET_APP_CONTAINER_SID_TYPE)(_In_ PSID, _Out_ PAPPCONTAINER_SID_TYPE);
+                ((PRTL_GET_APP_CONTAINER_SID_TYPE)RtlGetAppContainerSidType_Import())(tokenAppContainer.AppContainer.Sid, &appContainerSidType);
 #else
-            RtlGetAppContainerSidType_Import()(tokenAppContainer.AppContainer.Sid, &appContainerSidType);
+                RtlGetAppContainerSidType_Import()(tokenAppContainer.AppContainer.Sid, &appContainerSidType);
 #endif
+            }
 
             if (appContainerSidType == ChildAppContainerSidType)
             {
                 if (RtlGetAppContainerParent_Import())
+                {
 #ifdef _MSC_VER
                     typedef VOID (NTAPI *PRTL_GET_APP_CONTAINER_PARENT)(_In_ PSID, _Out_ PSID*);
                     ((PRTL_GET_APP_CONTAINER_PARENT)RtlGetAppContainerParent_Import())(tokenAppContainer.AppContainer.Sid, &appContainerSidParent);
 #else
                     RtlGetAppContainerParent_Import()(tokenAppContainer.AppContainer.Sid, &appContainerSidParent);
 #endif
+                }
             }
         }
 
