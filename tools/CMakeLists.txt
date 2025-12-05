@@ -7,3 +7,4 @@
 add_subdirectory(thirdparty)
 add_subdirectory(peview)
 add_subdirectory(McpServer)
+add_subdirectory(McpServerSimple)
