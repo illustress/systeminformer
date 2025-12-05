@@ -1,0 +1,29 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "title": "Module Search Match",
+  "description": "A match from module search",
+  "properties": {
+    "processId": {
+      "type": "integer",
+      "description": "Process ID"
+    },
+    "processName": {
+      "type": "string",
+      "description": "Process name"
+    },
+    "moduleInfo": {
+      "$ref": "module_info.json"
+    },
+    "versionInfo": {
+      "type": "string",
+      "description": "Module version information (if available)"
+    },
+    "companyName": {
+      "type": "string",
+      "description": "Company name (if available)"
+    }
+  },
+  "required": ["processId", "moduleInfo"]
+}
+

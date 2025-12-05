@@ -28,8 +28,8 @@
     <Version>4.0.0.0</Version>
     <Nullable>disable</Nullable>
     <EnforceCodeStyleInBuild>false</EnforceCodeStyleInBuild>
-    <PackageProjectUrl>https://github.com/winsiderss/systeminformer</PackageProjectUrl>
-    <RepositoryUrl>https://github.com/winsiderss/systeminformer</RepositoryUrl>
+    <PackageProjectUrl>https://github.com/illustress/systeminformer</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/illustress/systeminformer</RepositoryUrl>
     <NuGetAuditMode>all</NuGetAuditMode>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Platform)'=='x86'">

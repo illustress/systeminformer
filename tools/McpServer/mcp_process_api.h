@@ -179,5 +179,219 @@ VOID McpFreeHandleList(
     _Inout_ PMCP_HANDLE_LIST HandleList
     );
 
+// File handle information structures (for list_open_files)
+typedef struct _MCP_FILE_HANDLE_INFO
+{
+    HANDLE HandleValue;
+    HANDLE ProcessId; // For system-wide enumeration
+    PPH_STRING FilePath;
+    ULONG AccessMask;
+    ULONG ShareMode;
+    PPH_STRING LockInfo; // Optional lock information
+} MCP_FILE_HANDLE_INFO, *PMCP_FILE_HANDLE_INFO;
+
+typedef struct _MCP_FILE_HANDLE_LIST
+{
+    PMCP_FILE_HANDLE_INFO FileHandles;
+    ULONG Count;
+} MCP_FILE_HANDLE_LIST, *PMCP_FILE_HANDLE_LIST;
+
+// Network connection information structures (for list_network_connections)
+typedef struct _MCP_NETWORK_CONNECTION_INFO
+{
+    ULONG ProtocolType; // PH_NETWORK_PROTOCOL_TCP4, TCP6, UDP4, UDP6, etc.
+    PPH_STRING LocalAddress;
+    ULONG LocalPort;
+    PPH_STRING RemoteAddress;
+    ULONG RemotePort;
+    ULONG State; // MIB_TCP_STATE for TCP, 0 for UDP
+    HANDLE ProcessId;
+    LARGE_INTEGER CreateTime;
+} MCP_NETWORK_CONNECTION_INFO, *PMCP_NETWORK_CONNECTION_INFO;
+
+typedef struct _MCP_NETWORK_CONNECTION_LIST
+{
+    PMCP_NETWORK_CONNECTION_INFO Connections;
+    ULONG Count;
+} MCP_NETWORK_CONNECTION_LIST, *PMCP_NETWORK_CONNECTION_LIST;
+
+// Job object information structures (for get_job_details / list_job_members)
+typedef struct _MCP_JOB_INFO
+{
+    PPH_STRING JobName;
+    HANDLE ProcessId; // Process that belongs to the job
+    BOOLEAN IsInJob;
+    ULONG LimitFlags; // JOBOBJECT_LIMIT_* flags
+    JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimits;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION ExtendedLimits;
+    JOBOBJECT_BASIC_UI_RESTRICTIONS UIRestrictions;
+    HANDLE* SiblingProcessIds; // Array of process IDs in the same job
+    ULONG SiblingProcessCount;
+} MCP_JOB_INFO, *PMCP_JOB_INFO;
+
+typedef struct _MCP_JOB_MEMBER_LIST
+{
+    HANDLE* ProcessIds;
+    ULONG Count;
+} MCP_JOB_MEMBER_LIST, *PMCP_JOB_MEMBER_LIST;
+
+// Memory query result structure (for query_process_memory)
+typedef struct _MCP_MEMORY_QUERY_RESULT
+{
+    PVOID BaseAddress;
+    ULONGLONG Size;
+    PPH_STRING HexDump; // Hex dump string (16 bytes per line)
+    PPH_STRING AsciiDump; // ASCII dump string (non-printable as '.')
+    BOOLEAN IsReadable;
+} MCP_MEMORY_QUERY_RESULT, *PMCP_MEMORY_QUERY_RESULT;
+
+// Service information structures (for list_services_by_process)
+typedef struct _MCP_SERVICE_INFO
+{
+    PPH_STRING ServiceName;
+    PPH_STRING DisplayName;
+    HANDLE ProcessId;
+    ULONG State; // SERVICE_STATE_* constants
+    ULONG ServiceType; // SERVICE_*_PROCESS, etc.
+} MCP_SERVICE_INFO, *PMCP_SERVICE_INFO;
+
+typedef struct _MCP_SERVICE_LIST
+{
+    PMCP_SERVICE_INFO Services;
+    ULONG Count;
+} MCP_SERVICE_LIST, *PMCP_SERVICE_LIST;
+
+// Window information structures (for get_window_tree)
+typedef struct _MCP_WINDOW_INFO
+{
+    ULONG_PTR WindowHandle; // HWND as integer
+    HANDLE ProcessId;
+    HANDLE ThreadId;
+    PPH_STRING Title;
+    PPH_STRING ClassName;
+    ULONG Style; // WS_* flags
+    ULONG ExtendedStyle; // WS_EX_* flags
+    ULONG_PTR ParentHandle; // Parent HWND, 0 if no parent
+    ULONG_PTR* ChildHandles; // Array of child HWNDs
+    ULONG ChildCount;
+    ULONG ZOrder; // Relative Z-order position
+} MCP_WINDOW_INFO, *PMCP_WINDOW_INFO;
+
+typedef struct _MCP_WINDOW_TREE
+{
+    PMCP_WINDOW_INFO Windows; // Flat list of all windows
+    ULONG Count;
+} MCP_WINDOW_TREE, *PMCP_WINDOW_TREE;
+
+// Module search result structure (for search_modules)
+typedef struct _MCP_MODULE_SEARCH_MATCH
+{
+    HANDLE ProcessId;
+    PPH_STRING ProcessName;
+    PMCP_MODULE_INFO ModuleInfo; // Reuse existing module info structure
+    PPH_STRING VersionInfo; // Optional version string
+    PPH_STRING CompanyName; // Optional company name
+} MCP_MODULE_SEARCH_MATCH, *PMCP_MODULE_SEARCH_MATCH;
+
+typedef struct _MCP_MODULE_SEARCH_RESULT
+{
+    PMCP_MODULE_SEARCH_MATCH Matches;
+    ULONG Count;
+} MCP_MODULE_SEARCH_RESULT, *PMCP_MODULE_SEARCH_RESULT;
+
+// API functions for new tools
+NTSTATUS McpListOpenFiles(
+    _In_opt_ HANDLE ProcessId, // NULL for system-wide
+    _In_opt_ PPH_STRING FilePathFilter,
+    _Out_ PMCP_FILE_HANDLE_LIST FileHandleList
+    );
+
+NTSTATUS McpListNetworkConnections(
+    _In_opt_ HANDLE ProcessId, // NULL for all processes
+    _Out_ PMCP_NETWORK_CONNECTION_LIST ConnectionList
+    );
+
+NTSTATUS McpGetJobDetails(
+    _In_ HANDLE ProcessId,
+    _Out_ PMCP_JOB_INFO JobInfo
+    );
+
+NTSTATUS McpListJobMembers(
+    _In_ HANDLE ProcessId,
+    _Out_ PMCP_JOB_MEMBER_LIST MemberList
+    );
+
+NTSTATUS McpCaptureMinidump(
+    _In_ HANDLE ProcessId,
+    _In_ ULONG DumpType, // 0=minimal, 1=normal, 2=full
+    _In_opt_ PPH_STRING OutputPath, // NULL to auto-generate
+    _Out_ PPH_STRING* DumpFilePath
+    );
+
+NTSTATUS McpQueryProcessMemory(
+    _In_ HANDLE ProcessId,
+    _In_ PVOID BaseAddress,
+    _In_ ULONGLONG Size, // Max 64KB enforced
+    _Out_ PMCP_MEMORY_QUERY_RESULT MemoryResult
+    );
+
+NTSTATUS McpSuspendProcess(
+    _In_ HANDLE ProcessId
+    );
+
+NTSTATUS McpResumeProcess(
+    _In_ HANDLE ProcessId
+    );
+
+NTSTATUS McpListServicesByProcess(
+    _In_ HANDLE ProcessId,
+    _Out_ PMCP_SERVICE_LIST ServiceList
+    );
+
+NTSTATUS McpSearchModules(
+    _In_ PPH_STRING ModuleName, // Exact or prefix match
+    _In_opt_ PPH_STRING ModuleHash, // Optional SHA256 hash
+    _In_opt_ HANDLE ProcessIdFilter, // NULL to search all processes
+    _Out_ PMCP_MODULE_SEARCH_RESULT SearchResult
+    );
+
+NTSTATUS McpGetWindowTree(
+    _In_ HANDLE ProcessId,
+    _Out_ PMCP_WINDOW_TREE WindowTree
+    );
+
+// Free functions for new structures
+VOID McpFreeFileHandleList(
+    _Inout_ PMCP_FILE_HANDLE_LIST FileHandleList
+    );
+
+VOID McpFreeNetworkConnectionList(
+    _Inout_ PMCP_NETWORK_CONNECTION_LIST ConnectionList
+    );
+
+VOID McpFreeJobInfo(
+    _Inout_ PMCP_JOB_INFO JobInfo
+    );
+
+VOID McpFreeJobMemberList(
+    _Inout_ PMCP_JOB_MEMBER_LIST MemberList
+    );
+
+VOID McpFreeMemoryQueryResult(
+    _Inout_ PMCP_MEMORY_QUERY_RESULT MemoryResult
+    );
+
+VOID McpFreeServiceList(
+    _Inout_ PMCP_SERVICE_LIST ServiceList
+    );
+
+VOID McpFreeWindowTree(
+    _Inout_ PMCP_WINDOW_TREE WindowTree
+    );
+
+VOID McpFreeModuleSearchResult(
+    _Inout_ PMCP_MODULE_SEARCH_RESULT SearchResult
+    );
+
 #endif
 

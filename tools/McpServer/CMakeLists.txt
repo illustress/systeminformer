@@ -28,6 +28,13 @@ set(SCHEMAS
     "schemas/module_info.json"
     "schemas/memory_region_info.json"
     "schemas/handle_info.json"
+    "schemas/file_handle_info.json"
+    "schemas/network_connection_info.json"
+    "schemas/job_info.json"
+    "schemas/memory_query_result.json"
+    "schemas/service_info.json"
+    "schemas/window_info.json"
+    "schemas/module_search_result.json"
 )
 source_group("Schemas" FILES ${SCHEMAS})
 

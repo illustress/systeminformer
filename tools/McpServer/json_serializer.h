@@ -38,5 +38,37 @@ PVOID McpSerializeHandleList(
     _In_ PMCP_HANDLE_LIST HandleList
     );
 
+PVOID McpSerializeFileHandleList(
+    _In_ PMCP_FILE_HANDLE_LIST FileHandleList
+    );
+
+PVOID McpSerializeNetworkConnectionList(
+    _In_ PMCP_NETWORK_CONNECTION_LIST ConnectionList
+    );
+
+PVOID McpSerializeJobInfo(
+    _In_ PMCP_JOB_INFO JobInfo
+    );
+
+PVOID McpSerializeJobMemberList(
+    _In_ PMCP_JOB_MEMBER_LIST MemberList
+    );
+
+PVOID McpSerializeMemoryQueryResult(
+    _In_ PMCP_MEMORY_QUERY_RESULT MemoryResult
+    );
+
+PVOID McpSerializeServiceList(
+    _In_ PMCP_SERVICE_LIST ServiceList
+    );
+
+PVOID McpSerializeWindowTree(
+    _In_ PMCP_WINDOW_TREE WindowTree
+    );
+
+PVOID McpSerializeModuleSearchResult(
+    _In_ PMCP_MODULE_SEARCH_RESULT SearchResult
+    );
+
 #endif
 

@@ -170,7 +170,7 @@ namespace CustomBuildTool
                     else
                     {
                         Program.PrintColorMessage(Program.CreateConsoleHyperlink(
-                            $"https://github.com/winsiderss/systeminformer/commit/{Build.BuildCommitHash}",
+                            $"https://github.com/illustress/systeminformer/commit/{Build.BuildCommitHash}",
                             Build.BuildCommitHash[..8]), ConsoleColor.Blue, false);
                     }
 
@@ -1639,8 +1639,8 @@ namespace CustomBuildTool
                     {
                         ["documents"] = new JsonObject
                         {
-                            ["*"] = $"https://raw.githubusercontent.com/winsiderss/systeminformer/{Build.BuildCommitHash}/*",
-                            [$"{Path.Join([Build.BuildWorkingFolder, "\\"])}*"] = $"https://raw.githubusercontent.com/winsiderss/systeminformer/{Build.BuildCommitHash}/*"
+                            ["*"] = $"https://raw.githubusercontent.com/illustress/systeminformer/{Build.BuildCommitHash}/*",
+                            [$"{Path.Join([Build.BuildWorkingFolder, "\\"])}*"] = $"https://raw.githubusercontent.com/illustress/systeminformer/{Build.BuildCommitHash}/*"
                         }
                     };
 

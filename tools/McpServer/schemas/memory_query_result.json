@@ -1,0 +1,30 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "title": "Memory Query Result",
+  "description": "Result of a memory query operation",
+  "properties": {
+    "baseAddress": {
+      "type": "string",
+      "description": "Base address (hex string)"
+    },
+    "size": {
+      "type": "integer",
+      "description": "Size of memory read in bytes"
+    },
+    "hexDump": {
+      "type": "string",
+      "description": "Hex dump string (16 bytes per line)"
+    },
+    "asciiDump": {
+      "type": "string",
+      "description": "ASCII dump string (non-printable characters as '.')"
+    },
+    "isReadable": {
+      "type": "integer",
+      "description": "Whether memory was readable (1) or not (0)"
+    }
+  },
+  "required": ["baseAddress", "size", "isReadable"]
+}
+

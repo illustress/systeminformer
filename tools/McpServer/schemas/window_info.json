@@ -1,0 +1,53 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "title": "Window Information",
+  "description": "Information about a window",
+  "properties": {
+    "windowHandle": {
+      "type": "integer",
+      "description": "Window handle (HWND as integer)"
+    },
+    "processId": {
+      "type": "integer",
+      "description": "Process ID owning the window"
+    },
+    "threadId": {
+      "type": "integer",
+      "description": "Thread ID owning the window"
+    },
+    "title": {
+      "type": "string",
+      "description": "Window title"
+    },
+    "className": {
+      "type": "string",
+      "description": "Window class name"
+    },
+    "style": {
+      "type": "integer",
+      "description": "Window style (WS_* flags)"
+    },
+    "extendedStyle": {
+      "type": "integer",
+      "description": "Extended window style (WS_EX_* flags)"
+    },
+    "parentHandle": {
+      "type": "integer",
+      "description": "Parent window handle (0 if no parent)"
+    },
+    "childHandles": {
+      "type": "array",
+      "description": "Array of child window handles",
+      "items": {
+        "type": "integer"
+      }
+    },
+    "zOrder": {
+      "type": "integer",
+      "description": "Z-order position (relative)"
+    }
+  },
+  "required": ["windowHandle", "processId", "threadId"]
+}
+

@@ -97,10 +97,28 @@ You can verify the server is working by asking Cursor questions like:
 
 ### Step 5: Using the MCP Tools
 
-Once configured, Cursor will automatically use the MCP server when you ask questions about system processes. The server provides two main tools:
+Once configured, Cursor will automatically use the MCP server when you ask questions about system processes. The server provides 17 tools for comprehensive system inspection:
 
+**Core Process Tools:**
 1. **`list_processes`** - Lists all running processes (with optional filtering)
 2. **`get_process_details`** - Gets detailed information about a specific process
+3. **`list_threads`** - Lists all threads for a process
+4. **`list_modules`** - Lists all loaded modules/DLLs for a process
+5. **`list_memory_regions`** - Lists all memory regions for a process
+6. **`list_handles`** - Lists all open handles for a process
+
+**Advanced Tools:**
+7. **`list_open_files`** - Enumerates file handles with paths and access information
+8. **`list_network_connections`** - Lists active TCP/UDP network connections
+9. **`get_job_details`** - Gets job object information for a process
+10. **`list_job_members`** - Lists all processes in the same job object
+11. **`capture_minidump`** - Generates process memory dumps
+12. **`query_process_memory`** - Reads process memory with hex/ASCII dumps
+13. **`suspend_process`** - Suspends all threads of a process (admin required)
+14. **`resume_process`** - Resumes all threads of a process (admin required)
+15. **`list_services_by_process`** - Maps services to their hosting processes
+16. **`search_modules`** - Finds processes with specific loaded modules
+17. **`get_window_tree`** - Gets window information for GUI processes
 
 See the [Available Tools](#available-tools) section below for detailed information about each tool.
 
@@ -275,6 +293,330 @@ Lists all open handles for a specific process.
 - May require `SeDebugPrivilege` for cross-process handle enumeration
 - Returns `STATUS_PRIVILEGE_NOT_HELD` if access is denied due to insufficient privileges
 
+### `list_open_files`
+
+Enumerates file handles for a process or system-wide, including file paths, access masks, share modes, and lock information.
+
+**Parameters:**
+- `processId` (optional, integer): Process ID (PID). If omitted, enumerates system-wide (requires `SeDebugPrivilege`)
+- `filePathFilter` (optional, string): Filter file handles by path substring (case-insensitive)
+
+**Response:** Array of file handle information objects (see `schemas/file_handle_info.json`)
+
+**Example Request:**
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "list_open_files",
+  "params": {
+    "processId": 1234,
+    "filePathFilter": "C:\\Windows"
+  },
+  "id": 7
+}
+```
+
+**Access Rights & Privileges:**
+- Process-specific enumeration: Requires `PROCESS_QUERY_INFORMATION`
+- System-wide enumeration: Requires `SeDebugPrivilege`
+- Returns `STATUS_PRIVILEGE_NOT_HELD` if system-wide enumeration is attempted without privileges
+
+### `list_network_connections`
+
+Lists active TCP/UDP network connections owned by a process or all processes.
+
+**Parameters:**
+- `processId` (optional, integer): Process ID (PID). If omitted, lists connections for all processes
+
+**Response:** Array of network connection information objects (see `schemas/network_connection_info.json`)
+
+**Example Request:**
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "list_network_connections",
+  "params": {
+    "processId": 1234
+  },
+  "id": 8
+}
+```
+
+**Response Fields:**
+- `protocol`: Connection protocol (TCP4, TCP6, UDP4, UDP6)
+- `localAddress`, `localPort`: Local endpoint
+- `remoteAddress`, `remotePort`: Remote endpoint (if connected)
+- `state`: Connection state (for TCP: LISTENING, ESTABLISHED, TIME_WAIT, etc.)
+
+### `get_job_details`
+
+Gets job object information for a process, including limits, UI restrictions, and membership.
+
+**Parameters:**
+- `processId` (required, integer): Process ID (PID)
+
+**Response:** Job information object (see `schemas/job_info.json`)
+
+**Example Request:**
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "get_job_details",
+  "params": {
+    "processId": 1234
+  },
+  "id": 9
+}
+```
+
+**Response Fields:**
+- `jobId`: Job object ID
+- `name`: Job object name (if available)
+- `limits`: Job limits (CPU, memory, etc.)
+- `uiRestrictions`: UI restrictions (desktop access, etc.)
+- `memberProcessIds`: Array of process IDs in the job
+
+**Note:** Requires KPH (KSystemInformer) for full functionality. Falls back gracefully if KPH is unavailable.
+
+### `list_job_members`
+
+Lists all processes that belong to the same job object as the specified process.
+
+**Parameters:**
+- `processId` (required, integer): Process ID (PID)
+
+**Response:** Array of process IDs in the same job object
+
+**Example Request:**
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "list_job_members",
+  "params": {
+    "processId": 1234
+  },
+  "id": 10
+}
+```
+
+**Note:** Returns empty array if the process is not in a job object.
+
+### `capture_minidump`
+
+Generates a minidump file for a target process. Supports minimal, normal, and full dump types.
+
+**Parameters:**
+- `processId` (required, integer): Process ID (PID)
+- `dumpType` (optional, integer): Dump type (0=minimal, 1=normal, 2=full). Default: 1 (normal)
+- `outputPath` (optional, string): Output file path. If omitted, generates path in temp directory with timestamp
+
+**Response:** Object with `dumpFilePath` field containing the path to the generated dump file
+
+**Example Request:**
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "capture_minidump",
+  "params": {
+    "processId": 1234,
+    "dumpType": 2,
+    "outputPath": "C:\\dumps\\process_1234.dmp"
+  },
+  "id": 11
+}
+```
+
+**Dump Types:**
+- **0 (Minimal)**: Basic process information, thread stacks, loaded modules
+- **1 (Normal)**: Includes handle data, unloaded modules, memory info, thread info
+- **2 (Full)**: Complete memory dump with all process memory
+
+**Access Rights:** Requires `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_DUMP`
+
+**Note:** Some dump types may require administrator privileges.
+
+### `query_process_memory`
+
+Reads a specified virtual address range from a process and returns both hex dump and ASCII representation.
+
+**Parameters:**
+- `processId` (required, integer): Process ID (PID)
+- `baseAddress` (required, string): Base address in hex format (e.g., "0x7FF123456789")
+- `size` (optional, integer): Number of bytes to read (default: 256, max: 65536)
+
+**Response:** Memory query result object (see `schemas/memory_query_result.json`)
+
+**Example Request:**
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "query_process_memory",
+  "params": {
+    "processId": 1234,
+    "baseAddress": "0x7FF123456789",
+    "size": 512
+  },
+  "id": 12
+}
+```
+
+**Response Fields:**
+- `baseAddress`: The base address queried (hex string)
+- `size`: Number of bytes read
+- `hexDump`: Hex dump formatted as 16 bytes per line
+- `asciiDump`: ASCII representation (non-printable characters shown as '.')
+
+**Access Rights:** Requires `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ`
+**Size Limit:** Maximum 64KB per query to prevent resource exhaustion
+
+### `suspend_process`
+
+Suspends all threads of a process. This is a write operation that requires administrator privileges.
+
+**Parameters:**
+- `processId` (required, integer): Process ID (PID)
+
+**Response:** Object with `success` field set to `true` on success
+
+**Example Request:**
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "suspend_process",
+  "params": {
+    "processId": 1234
+  },
+  "id": 13
+}
+```
+
+**Access Rights & Privileges:**
+- Requires `PROCESS_SUSPEND_RESUME` access
+- Requires administrator privileges (elevated process)
+- Returns `STATUS_PRIVILEGE_NOT_HELD` if not elevated
+
+### `resume_process`
+
+Resumes all threads of a process. This is a write operation that requires administrator privileges.
+
+**Parameters:**
+- `processId` (required, integer): Process ID (PID)
+
+**Response:** Object with `success` field set to `true` on success
+
+**Example Request:**
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "resume_process",
+  "params": {
+    "processId": 1234
+  },
+  "id": 14
+}
+```
+
+**Access Rights & Privileges:**
+- Requires `PROCESS_SUSPEND_RESUME` access
+- Requires administrator privileges (elevated process)
+- Returns `STATUS_PRIVILEGE_NOT_HELD` if not elevated
+
+### `list_services_by_process`
+
+Maps Windows services to their hosting processes. Useful for identifying which services are running in service hosts (svchost.exe, w3wp.exe, etc.).
+
+**Parameters:**
+- `processId` (required, integer): Process ID (PID)
+
+**Response:** Array of service information objects (see `schemas/service_info.json`)
+
+**Example Request:**
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "list_services_by_process",
+  "params": {
+    "processId": 1234
+  },
+  "id": 15
+}
+```
+
+**Response Fields:**
+- `serviceName`: Service internal name
+- `displayName`: Service display name
+- `processId`: Process ID hosting the service
+- `status`: Service status (RUNNING, STOPPED, etc.)
+- `serviceType`: Service type (WIN32_SHARE_PROCESS, etc.)
+
+### `search_modules`
+
+Finds all processes that have a specific module loaded. Supports name/prefix matching and optional hash verification.
+
+**Parameters:**
+- `moduleName` (required, string): Module name or prefix to search for (case-insensitive)
+- `moduleHash` (optional, string): SHA256 hash to verify (if provided, only exact hash matches are returned)
+- `processIdFilter` (optional, integer): Limit search to a specific process ID
+
+**Response:** Array of module search result objects (see `schemas/module_search_result.json`)
+
+**Example Request:**
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "search_modules",
+  "params": {
+    "moduleName": "kernel32",
+    "processIdFilter": 1234
+  },
+  "id": 16
+}
+```
+
+**Response Fields:**
+- `processId`: Process ID with matching module
+- `processName`: Process name
+- `fileName`: Full path to module file
+- `baseAddress`: Module base address (hex string)
+- `size`: Module size in bytes
+- `version`: Module version information
+- `company`: Module company name
+
+**Note:** Searches both module base name and full file name. If `processIdFilter` is provided, only that process is searched; otherwise, all processes are enumerated.
+
+### `get_window_tree`
+
+Gets window information for GUI processes, including top-level windows, styles, titles, class names, and Z-order.
+
+**Parameters:**
+- `processId` (required, integer): Process ID (PID)
+
+**Response:** Array of window information objects (see `schemas/window_info.json`)
+
+**Example Request:**
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "get_window_tree",
+  "params": {
+    "processId": 1234
+  },
+  "id": 17
+}
+```
+
+**Response Fields:**
+- `windowHandle`: Window handle (hex string)
+- `title`: Window title text
+- `className`: Window class name
+- `style`: Window style flags
+- `exStyle`: Extended window style flags
+- `processId`: Process ID owning the window
+- `threadId`: Thread ID owning the window
+- `parentHandle`: Parent window handle (if any)
+- `childHandles`: Array of child window handles
+- `zOrder`: Approximate Z-order position
+
 ## JSON Schemas
 
 Schemas are located in the `schemas/` directory:
@@ -284,6 +626,13 @@ Schemas are located in the `schemas/` directory:
 - `module_info.json` - Schema for module/DLL information
 - `memory_region_info.json` - Schema for memory region information
 - `handle_info.json` - Schema for handle information
+- `file_handle_info.json` - Schema for file handle information
+- `network_connection_info.json` - Schema for network connection information
+- `job_info.json` - Schema for job object information
+- `memory_query_result.json` - Schema for memory query results
+- `service_info.json` - Schema for service information
+- `window_info.json` - Schema for window information
+- `module_search_result.json` - Schema for module search results
 
 Schemas are automatically copied to the output directory alongside the executable during build.
 
@@ -301,17 +650,18 @@ The main server loop (`mcp_server.c`) handles JSON-RPC protocol, reads from stdi
 
 Tool handlers use shared helper functions (`McpParseProcessIdParam`, `McpParseBooleanParam`) to ensure consistent parameter parsing and validation across all tools. This ensures uniform behavior and makes testing easier.
 
-## Limitations (MVP)
+## Limitations
 
-- Read-only operations only (no process termination, suspension, etc.)
-- Process information only (no threads, modules, memory regions, handles yet)
 - No authentication
 - Single transport (stdio only)
+- Memory queries limited to 64KB per request
+- Some operations require administrator privileges (clearly documented per tool)
 
 ## Future Enhancements
 
-- Additional tools: `list_threads`, `list_modules`, `list_memory_regions`, `list_handles`
 - Filtering and pagination for large result sets
 - Authentication and authorization
 - Additional transports (HTTP, WebSocket)
+- Process termination and other write operations
+- Real-time monitoring and event notifications
 

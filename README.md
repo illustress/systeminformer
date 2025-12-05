@@ -1,17 +1,17 @@
 <p align="center">
     <a href="https://systeminformer.com">
-        <img src="https://github.com/winsiderss/systeminformer/raw/master/SystemInformer/resources/systeminformer-128x128.png"/>
+        <img src="https://github.com/illustress/systeminformer/raw/master/SystemInformer/resources/systeminformer-128x128.png"/>
     </a>
     <h1 align="center">System Informer</h1>
     <h5 align="center">A free, powerful, multi-purpose tool that helps you monitor system resources, debug software and detect malware.</h5>
     <h6 align="center">Brought to you by Winsider Seminars & Solutions, Inc.</h6>
 </p>
 <p align="center">
-    <a href="https://github.com/winsiderss/systeminformer/actions/workflows/msbuild.yml">
-        <img src="https://img.shields.io/github/actions/workflow/status/winsiderss/systeminformer/msbuild.yml?branch=master&style=for-the-badge"/>
+    <a href="https://github.com/illustress/systeminformer/actions/workflows/msbuild.yml">
+        <img src="https://img.shields.io/github/actions/workflow/status/illustress/systeminformer/msbuild.yml?branch=master&style=for-the-badge"/>
     </a>
-    <a href="https://github.com/winsiderss/systeminformer/graphs/contributors">
-        <img src="https://img.shields.io/github/contributors/winsiderss/systeminformer.svg?style=for-the-badge&color=blue"/>
+    <a href="https://github.com/illustress/systeminformer/graphs/contributors">
+        <img src="https://img.shields.io/github/contributors/illustress/systeminformer.svg?style=for-the-badge&color=blue"/>
     </a>
     <a href="https://opensource.org/licenses/MIT">
         <img src="https://img.shields.io/badge/license-MIT-blue.svg?style=for-the-badge&color=blue"/>
@@ -21,8 +21,8 @@
     <a href="https://systeminformer.com/downloads">
         <img src="https://img.shields.io/github/downloads/winsiderss/si-builds/total.svg?style=for-the-badge&color=blue"/>
     </a>
-    <a href="https://somsubhra.github.io/github-release-stats/?username=winsiderss&repository=systeminformer">
-        <img src="https://img.shields.io/github/downloads/winsiderss/systeminformer/total.svg?style=for-the-badge&color=blue&label="/>
+    <a href="https://somsubhra.github.io/github-release-stats/?username=illustress&repository=systeminformer">
+        <img src="https://img.shields.io/github/downloads/illustress/systeminformer/total.svg?style=for-the-badge&color=blue&label="/>
     </a>
     <a href="https://sourceforge.net/projects/processhacker/files/stats/timeline?period=monthly">
         <img src="https://img.shields.io/sourceforge/dt/processhacker.svg?style=for-the-badge&color=blue&label="/>
@@ -81,7 +81,7 @@ having trouble building.
 ## Enhancements/Bugs
 
 Please use the
-[GitHub issue tracker](https://github.com/winsiderss/systeminformer/issues) for
+[GitHub issue tracker](https://github.com/illustress/systeminformer/issues) for
 reporting problems or suggesting new features.
 
 ## Settings

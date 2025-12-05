@@ -1,0 +1,42 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "title": "Network Connection Information",
+  "description": "Information about a network connection",
+  "properties": {
+    "protocolType": {
+      "type": "integer",
+      "description": "Protocol type (TCP4, TCP6, UDP4, UDP6, etc.)"
+    },
+    "localAddress": {
+      "type": "string",
+      "description": "Local IP address"
+    },
+    "localPort": {
+      "type": "integer",
+      "description": "Local port number"
+    },
+    "remoteAddress": {
+      "type": "string",
+      "description": "Remote IP address (empty for UDP)"
+    },
+    "remotePort": {
+      "type": "integer",
+      "description": "Remote port number (0 for UDP)"
+    },
+    "state": {
+      "type": "integer",
+      "description": "Connection state (MIB_TCP_STATE for TCP, 0 for UDP)"
+    },
+    "processId": {
+      "type": "integer",
+      "description": "Process ID owning the connection"
+    },
+    "createTime": {
+      "type": "string",
+      "description": "Connection creation time (ISO 8601 format)"
+    }
+  },
+  "required": ["protocolType", "localAddress", "localPort", "processId"]
+}
+

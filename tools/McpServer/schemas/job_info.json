@@ -1,0 +1,114 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "title": "Job Object Information",
+  "description": "Information about a job object",
+  "properties": {
+    "jobName": {
+      "type": "string",
+      "description": "Job object name"
+    },
+    "processId": {
+      "type": "integer",
+      "description": "Process ID that belongs to the job"
+    },
+    "isInJob": {
+      "type": "integer",
+      "description": "Whether process is in a job (1) or not (0)"
+    },
+    "limitFlags": {
+      "type": "integer",
+      "description": "Job limit flags (JOBOBJECT_LIMIT_*)"
+    },
+    "basicLimits": {
+      "type": "object",
+      "description": "Basic job limits",
+      "properties": {
+        "perProcessUserTimeLimit": {
+          "type": "integer",
+          "description": "Per-process user time limit (100-nanosecond intervals)"
+        },
+        "perJobUserTimeLimit": {
+          "type": "integer",
+          "description": "Per-job user time limit (100-nanosecond intervals)"
+        },
+        "limitFlags": {
+          "type": "integer",
+          "description": "Limit flags"
+        },
+        "minimumWorkingSetSize": {
+          "type": "integer",
+          "description": "Minimum working set size"
+        },
+        "maximumWorkingSetSize": {
+          "type": "integer",
+          "description": "Maximum working set size"
+        },
+        "activeProcessLimit": {
+          "type": "integer",
+          "description": "Active process limit"
+        },
+        "affinity": {
+          "type": "integer",
+          "description": "Processor affinity mask"
+        },
+        "priorityClass": {
+          "type": "integer",
+          "description": "Priority class"
+        },
+        "schedulingClass": {
+          "type": "integer",
+          "description": "Scheduling class"
+        }
+      }
+    },
+    "extendedLimits": {
+      "type": "object",
+      "description": "Extended job limits",
+      "properties": {
+        "basicLimitInformation": {
+          "$ref": "#/properties/basicLimits"
+        },
+        "ioInfo": {
+          "type": "object",
+          "description": "I/O accounting information"
+        },
+        "processMemoryLimit": {
+          "type": "integer",
+          "description": "Process memory limit"
+        },
+        "jobMemoryLimit": {
+          "type": "integer",
+          "description": "Job memory limit"
+        },
+        "peakProcessMemoryUsed": {
+          "type": "integer",
+          "description": "Peak process memory used"
+        },
+        "peakJobMemoryUsed": {
+          "type": "integer",
+          "description": "Peak job memory used"
+        }
+      }
+    },
+    "uiRestrictions": {
+      "type": "object",
+      "description": "UI restrictions",
+      "properties": {
+        "uIRestrictionsClass": {
+          "type": "integer",
+          "description": "UI restrictions class"
+        }
+      }
+    },
+    "siblingProcessIds": {
+      "type": "array",
+      "description": "Array of process IDs in the same job",
+      "items": {
+        "type": "integer"
+      }
+    }
+  },
+  "required": ["processId", "isInJob"]
+}
+
