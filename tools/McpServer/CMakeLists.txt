@@ -12,6 +12,75 @@ set(HEADERS
 )
 source_group("Header Files" FILES ${HEADERS})
 
+set(TOOL_HEADERS
+    "tools/common.h"
+    "tools/process.h"
+    "tools/thread.h"
+    "tools/module.h"
+    "tools/memory.h"
+    "tools/handle.h"
+    "tools/network.h"
+    "tools/job.h"
+    "tools/service.h"
+    "tools/window.h"
+    "tools/control.h"
+    "tools/security.h"
+    "tools/performance.h"
+    "tools/apc.h"
+)
+source_group("Tools\\Header Files" FILES ${TOOL_HEADERS})
+
+set(TOOL_SOURCES
+    "tools/common.c"
+    "tools/process.c"
+    "tools/thread.c"
+    "tools/module.c"
+    "tools/memory.c"
+    "tools/handle.c"
+    "tools/network.c"
+    "tools/job.c"
+    "tools/service.c"
+    "tools/window.c"
+    "tools/control.c"
+    "tools/security.c"
+    "tools/performance.c"
+    "tools/apc.c"
+)
+source_group("Tools\\Source Files" FILES ${TOOL_SOURCES})
+
+set(API_HEADERS
+    "tools/process_api.h"
+    "tools/thread_api.h"
+    "tools/module_api.h"
+    "tools/memory_api.h"
+    "tools/handle_api.h"
+    "tools/network_api.h"
+    "tools/job_api.h"
+    "tools/service_api.h"
+    "tools/window_api.h"
+    "tools/control_api.h"
+    "tools/security_api.h"
+    "tools/performance_api.h"
+    "tools/apc_api.h"
+)
+source_group("Tools\\API Headers" FILES ${API_HEADERS})
+
+set(SERIALIZER_HEADERS
+    "tools/process_serializer.h"
+    "tools/thread_serializer.h"
+    "tools/module_serializer.h"
+    "tools/memory_serializer.h"
+    "tools/handle_serializer.h"
+    "tools/network_serializer.h"
+    "tools/job_serializer.h"
+    "tools/service_serializer.h"
+    "tools/window_serializer.h"
+    "tools/security_serializer.h"
+    "tools/performance_serializer.h"
+    "tools/apc_serializer.h"
+)
+source_group("Tools\\Serializer Headers" FILES ${SERIALIZER_HEADERS})
+
 set(SOURCES
     "main.c"
     "mcp_server.c"
@@ -50,6 +119,10 @@ source_group("Schemas" FILES ${SCHEMAS})
 
 set(ALL_FILES
     ${HEADERS}
+    ${TOOL_HEADERS}
+    ${TOOL_SOURCES}
+    ${API_HEADERS}
+    ${SERIALIZER_HEADERS}
     ${SOURCES}
     ${SCHEMAS}
 )

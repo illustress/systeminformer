@@ -106,5 +106,19 @@ PVOID McpSerializeApcList(
     _In_ PMCP_APC_LIST ApcList
     );
 
+// Include category serializer headers
+#include "tools/process_serializer.h"
+#include "tools/thread_serializer.h"
+#include "tools/module_serializer.h"
+#include "tools/memory_serializer.h"
+#include "tools/handle_serializer.h"
+#include "tools/network_serializer.h"
+#include "tools/job_serializer.h"
+#include "tools/service_serializer.h"
+#include "tools/window_serializer.h"
+#include "tools/security_serializer.h"
+#include "tools/performance_serializer.h"
+#include "tools/apc_serializer.h"
+
 #endif
 
