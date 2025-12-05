@@ -522,15 +522,20 @@ VOID PhEnumProcessItems(
     PPH_HASH_ENTRY entry;
     PPH_PROCESS_ITEM processItem;
 
+    PhTrace("PhEnumProcessItems: ENTER, PhProcessHashSetCount=%lu", PhProcessHashSetCount);
+
     if (!ProcessItems)
     {
         *NumberOfProcessItems = PhProcessHashSetCount;
+        PhTrace("PhEnumProcessItems: EXIT (count only), returning count=%lu", PhProcessHashSetCount);
         return;
     }
 
     PhAcquireQueuedLockShared(&PhProcessHashSetLock);
 
     numberOfProcessItems = PhProcessHashSetCount;
+    PhTrace("PhEnumProcessItems: hash set count=%lu, allocating array for %lu items", numberOfProcessItems, numberOfProcessItems);
+    
     processItems = PhAllocate(sizeof(PPH_PROCESS_ITEM) * numberOfProcessItems);
 
     for (i = 0; i < PH_HASH_SET_SIZE(PhProcessHashSet); i++)
@@ -545,18 +550,25 @@ VOID PhEnumProcessItems(
 
     PhReleaseQueuedLockShared(&PhProcessHashSetLock);
 
+    PhTrace("PhEnumProcessItems: enumerated %lu processes from hash set (expected %lu)", count, numberOfProcessItems);
+
     *ProcessItems = processItems;
     *NumberOfProcessItems = numberOfProcessItems;
+    
+    PhTrace("PhEnumProcessItems: EXIT, returning %lu processes", numberOfProcessItems);
 }
 
 VOID PhpAddProcessItem(
     _In_ _Assume_refs_(1) PPH_PROCESS_ITEM ProcessItem
     )
 {
+    ULONG countBefore = PhProcessHashSetCount;
+    
     PhTrace(
-        "Adding process item: %ls (%lu)",
+        "PhpAddProcessItem: Adding process item: %ls (PID=%lu), hash set count before=%lu",
         PhGetString(ProcessItem->ProcessName),
-        HandleToUlong(ProcessItem->ProcessId)
+        HandleToUlong(ProcessItem->ProcessId),
+        countBefore
         );
 
     PhAddEntryHashSet(
@@ -566,6 +578,8 @@ VOID PhpAddProcessItem(
         PhHashProcessItem(ProcessItem)
         );
     PhProcessHashSetCount++;
+    
+    PhTrace("PhpAddProcessItem: Process added, hash set count after=%lu", PhProcessHashSetCount);
 }
 
 VOID PhpRemoveProcessItem(
@@ -2411,11 +2425,13 @@ VOID PhProcessProviderUpdate(
     PhTotalHandles = 0;
     PhTotalCpuQueueLength = 0;
 
+    PhTrace("PhProcessProviderUpdate: calling PhEnumProcesses(), current hash set count=%lu", PhProcessHashSetCount);
     if (!NT_SUCCESS(status = PhEnumProcesses(&processes)))
     {
         PhTraceFuncExit("Failed to enumerate processes: %lu %!STATUS!", runCount, status);
         return;
     }
+    PhTrace("PhProcessProviderUpdate: PhEnumProcesses() succeeded, processing process list");
 
     // Notes on cycle-based CPU usage:
     //
@@ -2634,6 +2650,10 @@ VOID PhProcessProviderUpdate(
 
     // Look for new processes and update existing ones.
     process = PH_FIRST_PROCESS(processes);
+    ULONG newProcessCount = 0;
+    ULONG existingProcessCount = 0;
+
+    PhTrace("PhProcessProviderUpdate: starting to process process list, hash set count before=%lu", PhProcessHashSetCount);
 
     while (process)
     {
@@ -2643,6 +2663,7 @@ VOID PhProcessProviderUpdate(
 
         if (!processItem)
         {
+            newProcessCount++;
             PPH_PROCESS_RECORD processRecord;
             BOOLEAN isSuspended;
             BOOLEAN isPartiallySuspended;
@@ -2704,9 +2725,12 @@ VOID PhProcessProviderUpdate(
             PhUpdateProcessItemServices(processItem);
 
             // Add the process item to the hashtable.
+            PhTrace("PhProcessProviderUpdate: adding new process PID=%lu to hash set (count before=%lu)", 
+                HandleToUlong(process->UniqueProcessId), PhProcessHashSetCount);
             PhAcquireQueuedLockExclusive(&PhProcessHashSetLock);
             PhpAddProcessItem(processItem);
             PhReleaseQueuedLockExclusive(&PhProcessHashSetLock);
+            PhTrace("PhProcessProviderUpdate: process added, hash set count after=%lu", PhProcessHashSetCount);
 
             // Raise the process added event.
             PhInvokeCallback(PhGetGeneralCallback(GeneralCallbackProcessProviderAddedEvent), processItem);
@@ -2717,6 +2741,7 @@ VOID PhProcessProviderUpdate(
         }
         else
         {
+            existingProcessCount++;
             BOOLEAN modified = FALSE;
             BOOLEAN isSuspended;
             BOOLEAN isPartiallySuspended;
@@ -3359,6 +3384,9 @@ VOID PhProcessProviderUpdate(
             }
         }
     }
+
+    PhTrace("PhProcessProviderUpdate: finished processing process list - new=%lu, existing=%lu, total hash set count=%lu", 
+        newProcessCount, existingProcessCount, PhProcessHashSetCount);
 
     if (PhProcessInformation)
         PhFree(PhProcessInformation);

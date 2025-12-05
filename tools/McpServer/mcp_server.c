@@ -12,6 +12,7 @@
 #include <thirdparty.h>
 #include <errno.h>
 #include <stdio.h>
+#include <excpt.h>
 
 #include "mcp_server.h"
 #include "tool_handlers.h"
@@ -1229,6 +1230,12 @@ static NTSTATUS McpProcessRequest(
         }
         status = resultObject ? STATUS_SUCCESS : STATUS_NO_MEMORY;
     }
+    else if (utf8Method && _stricmp(utf8Method, "notifications/initialized") == 0)
+    {
+        MCP_DEBUG_PRINTF("McpProcessRequest: handling notifications/initialized");
+        // Handle initialized notification - no response needed for notifications
+        status = STATUS_SUCCESS;
+    }
     else if (utf8Method && _stricmp(utf8Method, "tools/list") == 0)
     {
         MCP_DEBUG_PRINTF("McpProcessRequest: handling tools/list");
@@ -1328,7 +1335,95 @@ static NTSTATUS McpProcessRequest(
                     // Extract arguments from params.
                     PVOID arguments = PhGetJsonObject(paramsObject, "arguments");
                     MCP_DEBUG_PRINTF("McpProcessRequest: invoking tool=%s via tools/call", tool->Name);
-                    status = tool->Handler(arguments, &resultObject);
+                    
+                    // Step 1: Wrap tool handler in exception handler to prevent crashes
+                    __try
+                    {
+                        status = tool->Handler(arguments, &resultObject);
+                    }
+                    __except(EXCEPTION_EXECUTE_HANDLER)
+                    {
+                        MCP_DEBUG_PRINTF(
+                            "McpProcessRequest: exception 0x%08X in tool=%s handler",
+                            GetExceptionCode(),
+                            tool->Name
+                            );
+                        status = STATUS_UNSUCCESSFUL;
+                        if (resultObject)
+                        {
+                            PhFreeJsonObject(resultObject);
+                            resultObject = NULL;
+                        }
+                        // Send error response for exceptions
+                        if (!isNotification && !builtResponse)
+                        {
+                            builtResponse = McpCreateErrorResponse(-32603, "Internal error: exception in tool handler", idObject);
+                        }
+                    }
+                    
+                    // Step 2: Wrap tool result in MCP content format (Issue #10)
+                    // MCP protocol requires tool responses to be wrapped in content array with type="text"
+                    if (NT_SUCCESS(status) && resultObject)
+                    {
+                        PVOID wrappedResult = NULL;
+                        PVOID contentArray = NULL;
+                        PVOID contentItem = NULL;
+                        PPH_STRING resultJsonString = NULL;
+                        PPH_BYTES resultUtf8 = NULL;
+                        
+                        MCP_DEBUG_PRINTF("McpProcessRequest: wrapping tool result in MCP content format");
+                        
+                        // Step 2a: Serialize tool result to JSON string
+                        resultJsonString = McpJsonObjectToString(resultObject);
+                        if (resultJsonString)
+                        {
+                            // Step 2b: Convert to UTF-8
+                            resultUtf8 = PhConvertUtf16ToUtf8Ex(resultJsonString->Buffer, resultJsonString->Length);
+                            PhDereferenceObject(resultJsonString);
+                        }
+                        
+                        if (resultUtf8)
+                        {
+                            // Step 2c: Create MCP content structure
+                            wrappedResult = PhCreateJsonObject();
+                            contentArray = PhCreateJsonArray();
+                            contentItem = PhCreateJsonObject();
+                            
+                            if (wrappedResult && contentArray && contentItem)
+                            {
+                                // Build content item with type="text" and text=<tool result as string>
+                                PhAddJsonObject(contentItem, "type", "text");
+                                PhAddJsonObject2(contentItem, "text", resultUtf8->Buffer, resultUtf8->Length);
+                                
+                                // Add content item to array
+                                PhAddJsonArrayObject(contentArray, contentItem);
+                                
+                                // Add content array to result
+                                PhAddJsonObjectValue(wrappedResult, "content", contentArray);
+                                
+                                // Replace resultObject with wrapped version
+                                PhFreeJsonObject(resultObject);
+                                resultObject = wrappedResult;
+                                MCP_DEBUG_PRINTF("McpProcessRequest: successfully wrapped tool result in content format");
+                            }
+                            else
+                            {
+                                MCP_DEBUG_PRINTF("McpProcessRequest: failed to create content structure objects");
+                                if (wrappedResult) PhFreeJsonObject(wrappedResult);
+                                if (contentArray) PhFreeJsonObject(contentArray);
+                                if (contentItem) PhFreeJsonObject(contentItem);
+                                // Keep original resultObject on failure
+                            }
+                            
+                            PhDereferenceObject(resultUtf8);
+                        }
+                        else
+                        {
+                            MCP_DEBUG_PRINTF("McpProcessRequest: failed to convert tool result to UTF-8");
+                            // Keep original resultObject on failure
+                        }
+                    }
+                    
                     MCP_DEBUG_PRINTF(
                         "McpProcessRequest: tool=%s completed with status=0x%08X",
                         tool->Name,
@@ -1364,7 +1459,95 @@ static NTSTATUS McpProcessRequest(
         {
             // Call tool handler.
             MCP_DEBUG_PRINTF("McpProcessRequest: invoking direct tool=%s", tool->Name);
-            status = tool->Handler(paramsObject, &resultObject);
+            
+            // Step 1: Wrap tool handler in exception handler to prevent crashes
+            __try
+            {
+                status = tool->Handler(paramsObject, &resultObject);
+            }
+            __except(EXCEPTION_EXECUTE_HANDLER)
+            {
+                MCP_DEBUG_PRINTF(
+                    "McpProcessRequest: exception 0x%08X in direct tool=%s handler",
+                    GetExceptionCode(),
+                    tool->Name
+                    );
+                status = STATUS_UNSUCCESSFUL;
+                if (resultObject)
+                {
+                    PhFreeJsonObject(resultObject);
+                    resultObject = NULL;
+                }
+                // Send error response for exceptions
+                if (!isNotification && !builtResponse)
+                {
+                    builtResponse = McpCreateErrorResponse(-32603, "Internal error: exception in tool handler", idObject);
+                }
+            }
+            
+            // Step 2: Wrap tool result in MCP content format (Issue #10)
+            // MCP protocol requires tool responses to be wrapped in content array with type="text"
+            if (NT_SUCCESS(status) && resultObject)
+            {
+                PVOID wrappedResult = NULL;
+                PVOID contentArray = NULL;
+                PVOID contentItem = NULL;
+                PPH_STRING resultJsonString = NULL;
+                PPH_BYTES resultUtf8 = NULL;
+                
+                MCP_DEBUG_PRINTF("McpProcessRequest: wrapping direct tool result in MCP content format");
+                
+                // Step 2a: Serialize tool result to JSON string
+                resultJsonString = McpJsonObjectToString(resultObject);
+                if (resultJsonString)
+                {
+                    // Step 2b: Convert to UTF-8
+                    resultUtf8 = PhConvertUtf16ToUtf8Ex(resultJsonString->Buffer, resultJsonString->Length);
+                    PhDereferenceObject(resultJsonString);
+                }
+                
+                if (resultUtf8)
+                {
+                    // Step 2c: Create MCP content structure
+                    wrappedResult = PhCreateJsonObject();
+                    contentArray = PhCreateJsonArray();
+                    contentItem = PhCreateJsonObject();
+                    
+                    if (wrappedResult && contentArray && contentItem)
+                    {
+                        // Build content item with type="text" and text=<tool result as string>
+                        PhAddJsonObject(contentItem, "type", "text");
+                        PhAddJsonObject2(contentItem, "text", resultUtf8->Buffer, resultUtf8->Length);
+                        
+                        // Add content item to array
+                        PhAddJsonArrayObject(contentArray, contentItem);
+                        
+                        // Add content array to result
+                        PhAddJsonObjectValue(wrappedResult, "content", contentArray);
+                        
+                        // Replace resultObject with wrapped version
+                        PhFreeJsonObject(resultObject);
+                        resultObject = wrappedResult;
+                        MCP_DEBUG_PRINTF("McpProcessRequest: successfully wrapped direct tool result in content format");
+                    }
+                    else
+                    {
+                        MCP_DEBUG_PRINTF("McpProcessRequest: failed to create content structure objects for direct tool");
+                        if (wrappedResult) PhFreeJsonObject(wrappedResult);
+                        if (contentArray) PhFreeJsonObject(contentArray);
+                        if (contentItem) PhFreeJsonObject(contentItem);
+                        // Keep original resultObject on failure
+                    }
+                    
+                    PhDereferenceObject(resultUtf8);
+                }
+                else
+                {
+                    MCP_DEBUG_PRINTF("McpProcessRequest: failed to convert direct tool result to UTF-8");
+                    // Keep original resultObject on failure
+                }
+            }
+            
             MCP_DEBUG_PRINTF(
                 "McpProcessRequest: direct tool=%s status=0x%08X",
                 tool->Name,
