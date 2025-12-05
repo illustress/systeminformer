@@ -27,7 +27,7 @@ static HANDLE PhpMemPrvLogHandle = NULL;
 static BOOLEAN PhpMemPrvLogCleanupRegistered = FALSE;
 
 // Cleanup function to close the log handle at process exit
-static VOID PhpMemPrvLogCleanup(
+static VOID __cdecl PhpMemPrvLogCleanup(
     VOID
     )
 {
